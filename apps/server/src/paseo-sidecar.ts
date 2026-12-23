@@ -297,7 +297,13 @@ export class PaseoSidecar implements WorkerBackend {
 
   async start(): Promise<void> {
     this.stopping = false;
-    await this.connectOnce();
+    const connectPromise = this.connectOnce();
+    // Bound startup wait so HTTP/WS control plane comes up even when Paseo is offline;
+    // DaemonClient continues connecting/reconnecting in the background.
+    const { promise: timeoutPromise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, 500);
+    await Promise.race([connectPromise, timeoutPromise]);
+    clearTimeout(timer);
   }
 
   async stop(): Promise<void> {
@@ -349,9 +355,13 @@ export class PaseoSidecar implements WorkerBackend {
         },
       });
 
-      await daemon.connect();
-      const api = createPaseoApi(daemon);
       this.daemon = daemon;
+      await daemon.connect();
+      if (this.stopping) {
+        await daemon.close().catch(() => {});
+        return;
+      }
+      const api = createPaseoApi(daemon);
       this.api = api;
       this.connected = true;
       this.lastError = null;
@@ -360,6 +370,7 @@ export class PaseoSidecar implements WorkerBackend {
       await this.syncExistingAgents();
       this.callbacks.onStateChanged();
     } catch (err) {
+      if (this.stopping) return;
       this.connected = false;
       this.lastError = err instanceof Error ? err.message : String(err);
       this.callbacks.onStateChanged();

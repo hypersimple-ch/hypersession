@@ -232,8 +232,6 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
     toolExecutor,
     getState,
     async start() {
-      await backend.start();
-
       server = Bun.serve<undefined>({
         hostname: config.host,
         port: config.port,
@@ -381,10 +379,25 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
           }
 
           // Production static web shell serving when apps/web/dist exists
-          if (fs.existsSync(webDistDir)) {
-            const safeRel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+          if (
+            (req.method === "GET" || req.method === "HEAD") &&
+            !url.pathname.startsWith("/api/") &&
+            url.pathname !== "/ws" &&
+            fs.existsSync(webDistDir)
+          ) {
+            let decodedPath: string;
+            try {
+              decodedPath = decodeURIComponent(url.pathname);
+            } catch {
+              return jsonResponse({ error: "Bad request" }, 400);
+            }
+            const safeRel = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
             const candidate = path.resolve(webDistDir, safeRel);
-            if (candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            if (
+              candidate.startsWith(webDistDir + path.sep) &&
+              fs.existsSync(candidate) &&
+              fs.statSync(candidate).isFile()
+            ) {
               return new Response(Bun.file(candidate));
             }
             const indexPath = path.join(webDistDir, "index.html");
@@ -409,6 +422,14 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
         },
       });
 
+      try {
+        await backend.start();
+      } catch (err) {
+        server.stop(true);
+        server = null;
+        throw err;
+      }
+
       return server;
     },
     async stop() {
@@ -428,7 +449,10 @@ if (import.meta.main) {
     `[hypersession] listening on http://${srv.hostname}:${srv.port} (paseo=${app.config.paseoUrl})`,
   );
 
+  let stopping = false;
   const shutdown = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
     await app.stop();
     process.exit(0);
   };

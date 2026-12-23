@@ -1,16 +1,20 @@
 {
   "name": "hypersession",
   "private": true,
+  "bin": {
+    "hypersession": "./scripts/launch.ts"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "scripts": {
-    "dev": "bun --filter '*' dev",
+    "start": "bun scripts/launch.ts",
+    "dev": "bun scripts/launch.ts --dev",
     "dev:server": "bun --filter @hypersession/server dev",
     "dev:web": "bun --filter @hypersession/web dev",
     "build": "bun --filter @hypersession/web build",
-    "typecheck": "bun run --filter '*' typecheck",
+    "typecheck": "bun run --filter '*' typecheck && tsc --noEmit",
     "test": "bun test",
     "check": "bun run typecheck && bun test"
   },
