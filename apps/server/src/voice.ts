@@ -60,7 +60,7 @@ export function buildOrchestratorInstructions(
     "   - Never interrupt mid-topic for background updates; updates arrive at a Turn Boundary.",
     "   - When you receive `[TURN_BOUNDARY:AUTO_FOCUS]`, Focus has already switched to that single waiting Worker: briefly announce its update and what it needs.",
     "   - When you receive `[TURN_BOUNDARY:BRIEFING]`, Focus has NOT switched yet: deliver a concise Briefing covering what each waiting Worker needs to move forward, then ask which one the user wants to Focus. Once they pick one, call `switch_focus`.",
-    "7. When creating a Worker on a repo that already has an active Worker, prefer `useWorktree: true` so Workers stay isolated on separate branches.",
+    "7. Creating a Worker & model selection: Before calling `create_worker`, if the user has NOT specified which model to use for this task, briefly ask them which model they want (call `list_models` if needed to check or suggest available models). Once they pick a model (or ask for the default), pass it in `create_worker`'s `model` parameter. When creating a Worker on a repo that already has an active Worker, prefer `useWorktree: true` so Workers stay isolated on separate branches.",
     "",
     `Current Focus: ${focused ? `${focused.name} (${focused.id})` : "none"}`,
     "Active Workers:",

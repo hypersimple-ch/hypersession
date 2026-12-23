@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import type { AvailableModel } from "@hypersession/shared";
 import { PaseoFrame } from "./components/PaseoFrame.tsx";
 import { VoiceHud } from "./components/VoiceHud.tsx";
 import { WorkerSidebar } from "./components/WorkerSidebar.tsx";
@@ -9,6 +10,8 @@ export function App() {
   const [newWorkerOpen, setNewWorkerOpen] = useState(false);
   const [workerName, setWorkerName] = useState("");
   const [projectQuery, setProjectQuery] = useState("");
+  const [modelQuery, setModelQuery] = useState("");
+  const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
   const [initialPrompt, setInitialPrompt] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -44,6 +47,22 @@ export function App() {
     return socket.state?.workers.find((w) => w.id === id) ?? null;
   }, [socket.state]);
 
+  useEffect(() => {
+    if (!newWorkerOpen || !socket.state?.paseo.connected) return;
+    let cancelled = false;
+    fetch("/api/models?limit=200")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("Failed to load models"))))
+      .then((data: { models?: AvailableModel[] }) => {
+        if (!cancelled && Array.isArray(data.models)) {
+          setAvailableModels(data.models);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [newWorkerOpen, socket.state?.paseo.connected]);
+
   const handleDispatch = useCallback(async (workerId: string, message: string) => {
     await fetch(`/api/workers/${encodeURIComponent(workerId)}/dispatch`, {
       method: "POST",
@@ -69,8 +88,9 @@ export function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: workerName.trim(),
+          ...(workerName.trim() ? { name: workerName.trim() } : {}),
           project: projectQuery.trim(),
+          model: modelQuery.trim() || undefined,
           prompt: initialPrompt.trim() || undefined,
           focus: true,
         }),
@@ -126,12 +146,11 @@ export function App() {
           >
             <h3>New Worker</h3>
             <label>
-              Task name
+              Task name (optional)
               <input
-                required
                 value={workerName}
                 onChange={(e) => setWorkerName(e.target.value)}
-                placeholder="e.g. Button polish"
+                placeholder="Auto-named by omp/Paseo if left blank"
               />
             </label>
             <label>
@@ -147,6 +166,22 @@ export function App() {
                 {(socket.state?.projects ?? []).map((p) => (
                   <option key={p.path} value={p.name}>
                     {p.path}
+                  </option>
+                ))}
+              </datalist>
+            </label>
+            <label>
+              Model (optional)
+              <input
+                list="available-models"
+                value={modelQuery}
+                onChange={(e) => setModelQuery(e.target.value)}
+                placeholder="Default model (or search e.g. Claude Sonnet 5.6)"
+              />
+              <datalist id="available-models">
+                {availableModels.map((m) => (
+                  <option key={m.fullId} value={m.id}>
+                    {m.label}
                   </option>
                 ))}
               </datalist>

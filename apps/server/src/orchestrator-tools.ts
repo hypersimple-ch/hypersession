@@ -35,19 +35,48 @@ export const ORCHESTRATOR_TOOLS: OrchestratorToolDefinition[] = [
   },
   {
     type: "function",
+    name: "list_models",
+    description:
+      "List available coding-agent models from Paseo (filterable by query such as 'claude', 'sonnet', 'opus', 'gemini', 'gpt'). Use this to check or suggest models when creating a Worker.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Optional search filter on model name or ID (e.g. 'claude', 'gemini', 'gpt').",
+        },
+        provider: {
+          type: "string",
+          description: "Optional Paseo provider name (defaults to configured provider).",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
     name: "create_worker",
     description:
-      "Spawn a new coding Worker on a configured project (auto-creates an isolated git worktree when another Worker already uses the same repo) and optionally switch Focus to it.",
+      "Spawn a new coding Worker on a configured project (auto-creates an isolated git worktree when another Worker already uses the same repo) and optionally switch Focus to it. Ask the user which model to use first unless they already specified one.",
     parameters: {
       type: "object",
       properties: {
         name: {
           type: "string",
-          description: "Short human-readable task name for this Worker (e.g. 'Button polish').",
+          description:
+            "Optional short human-readable task name for this Worker (e.g. 'Button polish'). Omit to let omp/Paseo auto-name the session.",
         },
         project: {
           type: "string",
           description: "Repository name or absolute path (fuzzy matched against configured projects).",
+        },
+        model: {
+          type: "string",
+          description:
+            "Model ID or name to use for this Worker (e.g. 'codingpass-openai/claude-sonnet-5-6' or 'Claude Sonnet 5.6').",
+        },
+        provider: {
+          type: "string",
+          description: "Optional Paseo agent provider (defaults to configured provider, e.g. 'omp').",
         },
         prompt: {
           type: "string",
@@ -66,7 +95,7 @@ export const ORCHESTRATOR_TOOLS: OrchestratorToolDefinition[] = [
           description: "Whether to immediately switch UI Focus to the new Worker (default true).",
         },
       },
-      required: ["name", "project"],
+      required: ["project"],
     },
   },
   {
@@ -260,10 +289,21 @@ export class OrchestratorToolExecutor {
         return { projects: this.deps.getProjects() };
       }
 
+      case "list_models": {
+        const query = typeof args.query === "string" ? args.query : undefined;
+        const provider = typeof args.provider === "string" ? args.provider : undefined;
+        const models = await this.deps.backend.listModels({
+          provider,
+          query,
+          limit: 20,
+        });
+        return { models };
+      }
+
       case "create_worker": {
-        const workerName = String(args.name ?? "").trim();
+        const rawName = typeof args.name === "string" ? args.name.trim() : "";
+        const workerName = rawName || undefined;
         const projectQuery = String(args.project ?? "").trim();
-        if (!workerName) throw new Error("Worker name is required.");
         const project = resolveProject(projectQuery, this.deps.getProjects());
         if (!project) {
           throw new Error(
@@ -273,6 +313,8 @@ export class OrchestratorToolExecutor {
         const worker = await this.deps.backend.createWorker({
           name: workerName,
           repoPath: project.path,
+          provider: typeof args.provider === "string" ? args.provider : undefined,
+          model: typeof args.model === "string" ? args.model : undefined,
           prompt: typeof args.prompt === "string" ? args.prompt : undefined,
           useWorktree: typeof args.useWorktree === "boolean" ? args.useWorktree : undefined,
           branchName: typeof args.branchName === "string" ? args.branchName : undefined,

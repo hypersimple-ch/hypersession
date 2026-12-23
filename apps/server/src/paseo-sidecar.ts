@@ -7,6 +7,7 @@ import {
 } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type {
+  AvailableModel,
   DispatchMode,
   PaseoConnectionStatus,
   PendingQuestion,
@@ -20,12 +21,19 @@ import type { HypersessionDb } from "./db.ts";
 import type { TurnSummarizer } from "./summarizer.ts";
 
 export interface CreateWorkerRequest {
-  name: string;
+  name?: string;
   repoPath: string;
   prompt?: string;
   provider?: string;
+  model?: string;
   useWorktree?: boolean;
   branchName?: string;
+}
+
+export interface ListModelsOptions {
+  provider?: string;
+  query?: string;
+  limit?: number;
 }
 
 export interface AnswerQuestionRequest {
@@ -50,6 +58,7 @@ export interface WorkerBackend {
   start(): Promise<void>;
   stop(): Promise<void>;
   getConnectionStatus(): PaseoConnectionStatus;
+  listModels(options?: ListModelsOptions): Promise<AvailableModel[]>;
   createWorker(input: CreateWorkerRequest): Promise<Worker>;
   dispatchToWorker(worker: Worker, message: string, mode?: DispatchMode): Promise<void>;
   answerWorkerQuestion(input: AnswerQuestionRequest): Promise<void>;
@@ -90,6 +99,91 @@ function slugifyBranch(name: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
   return `hs/${slug || "worker"}-${Date.now().toString(36).slice(-4)}`;
+}
+
+function modelPriorityScore(model: AvailableModel): number {
+  let score = 0;
+  if (model.isDefault) score -= 100;
+  if (model.id.includes(":batch") || model.id.includes(":tee")) score += 50;
+  if (model.id.startsWith("openrouter/")) score += 20;
+  return score;
+}
+
+function normalizeModelQuery(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+export function sortAvailableModels(models: AvailableModel[]): AvailableModel[] {
+  return [...models].sort((a, b) => modelPriorityScore(a) - modelPriorityScore(b));
+}
+
+export function filterAvailableModels(
+  models: AvailableModel[],
+  query?: string,
+  limit?: number,
+): AvailableModel[] {
+  const sorted = sortAvailableModels(models);
+  const trimmed = query?.trim().toLowerCase();
+  let matched = sorted;
+  if (trimmed) {
+    const tokens = normalizeModelQuery(trimmed);
+    matched = sorted.filter((m) => {
+      const hay = `${m.id} ${m.label} ${m.fullId}`.toLowerCase();
+      if (hay.includes(trimmed)) return true;
+      if (tokens.length === 0) return false;
+      const hayNorm = normalizeModelQuery(hay).join(" ");
+      return tokens.every((t) => hay.includes(t) || hayNorm.includes(t));
+    });
+  }
+  return typeof limit === "number" && limit > 0 ? matched.slice(0, limit) : matched;
+}
+
+export function resolveModelFromList(
+  baseProvider: string,
+  models: AvailableModel[],
+  requestedModel?: string,
+): string {
+  const sorted = sortAvailableModels(models);
+  const trimmed = requestedModel?.trim();
+
+  if (!trimmed) {
+    const fallback = sorted[0];
+    if (!fallback) {
+      throw new Error(`No models available for Paseo provider "${baseProvider}".`);
+    }
+    return fallback.fullId;
+  }
+
+  const lower = trimmed.toLowerCase();
+  const prefix = `${baseProvider.toLowerCase()}/`;
+  const withoutProvider = lower.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+  const withoutProviderLower = withoutProvider.toLowerCase();
+
+  const exactId = sorted.find(
+    (m) => m.fullId.toLowerCase() === lower || m.id.toLowerCase() === withoutProviderLower,
+  );
+  if (exactId) return exactId.fullId;
+
+  const exactLabel = sorted.find((m) => m.label.toLowerCase() === withoutProviderLower);
+  if (exactLabel) return exactLabel.fullId;
+
+  const fuzzy = filterAvailableModels(sorted, withoutProvider, 1)[0];
+  if (fuzzy) return fuzzy.fullId;
+
+  if (sorted.length === 0 && withoutProvider.includes("/")) {
+    return `${baseProvider}/${withoutProvider}`;
+  }
+
+  const examples = sorted
+    .slice(0, 5)
+    .map((m) => `${m.label} (${m.id})`)
+    .join(", ");
+  throw new Error(
+    `No model matching "${trimmed}" for provider "${baseProvider}".${examples ? ` Available examples: ${examples}` : ""}`,
+  );
 }
 
 function extractTextFromTimelineItem(item: Record<string, unknown>): string | null {
@@ -178,6 +272,10 @@ export class PaseoSidecar implements WorkerBackend {
   private readonly recentTranscript = new Map<
     string,
     Array<{ role: "user" | "assistant" | "system"; text: string }>
+  >();
+  private readonly modelCache = new Map<
+    string,
+    { fetchedAt: number; models: AvailableModel[] }
   >();
 
   constructor(
@@ -617,16 +715,71 @@ export class PaseoSidecar implements WorkerBackend {
     }
   }
 
+  private extractBaseProvider(rawProvider?: string): string {
+    const value = rawProvider?.trim() || this.config.paseoDefaultProvider;
+    const slash = value.indexOf("/");
+    return slash > 0 ? value.slice(0, slash) : value;
+  }
+
+  private async fetchModelsForProvider(baseProvider: string): Promise<AvailableModel[]> {
+    const cached = this.modelCache.get(baseProvider);
+    if (cached && Date.now() - cached.fetchedAt < 60_000) {
+      return cached.models;
+    }
+
+    const { api } = this.requireConnected();
+    const result = await api.providers.listModels(baseProvider);
+    const rawModels = Array.isArray(result.models) ? result.models : [];
+    const models: AvailableModel[] = rawModels
+      .filter((m) => typeof m?.id === "string" && m.id.trim().length > 0)
+      .map((m) => ({
+        id: m.id,
+        provider: baseProvider,
+        fullId: `${baseProvider}/${m.id}`,
+        label: typeof m.label === "string" && m.label.trim() ? m.label.trim() : m.id,
+        isDefault: "isDefault" in m && Boolean(m.isDefault),
+      }));
+
+    this.modelCache.set(baseProvider, { fetchedAt: Date.now(), models });
+    return models;
+  }
+
+  async listModels(options: ListModelsOptions = {}): Promise<AvailableModel[]> {
+    const baseProvider = this.extractBaseProvider(options.provider);
+    const models = await this.fetchModelsForProvider(baseProvider);
+    return filterAvailableModels(models, options.query, options.limit);
+  }
+
+  private async resolveProviderModel(
+    requestedProvider?: string,
+    requestedModel?: string,
+  ): Promise<string> {
+    const rawProvider = requestedProvider?.trim() || this.config.paseoDefaultProvider;
+    const trimmedModel = requestedModel?.trim();
+
+    if (!trimmedModel && rawProvider.includes("/")) {
+      return rawProvider;
+    }
+
+    const baseProvider = this.extractBaseProvider(rawProvider);
+    const models = await this.fetchModelsForProvider(baseProvider);
+    return resolveModelFromList(baseProvider, models, trimmedModel);
+  }
+
   async createWorker(input: CreateWorkerRequest): Promise<Worker> {
     const { api } = this.requireConnected();
-    const provider = input.provider?.trim() || this.config.paseoDefaultProvider;
+    const providerModel = await this.resolveProviderModel(input.provider, input.model);
+    const explicitName = input.name?.trim() || undefined;
+    const fallbackName = path.basename(input.repoPath) || "worker";
 
     // Automatically isolate with a git worktree if another active Worker already uses the same repo.
     const existingOnRepo = this.db
       .listWorkers(false)
       .some((w) => path.resolve(w.repoPath) === path.resolve(input.repoPath));
     const useWorktree = input.useWorktree ?? existingOnRepo;
-    const branchName = useWorktree ? input.branchName || slugifyBranch(input.name) : null;
+    const branchName = useWorktree
+      ? input.branchName || slugifyBranch(explicitName ?? fallbackName)
+      : null;
 
     const clientMessageId = input.prompt ? `hs-${crypto.randomUUID()}` : undefined;
     if (clientMessageId) {
@@ -635,9 +788,9 @@ export class PaseoSidecar implements WorkerBackend {
 
     const createOptions: Parameters<PaseoApi["agents"]["create"]>[0] = {
       cwd: input.repoPath,
-      title: input.name,
+      ...(explicitName ? { title: explicitName } : {}),
       config: {
-        provider,
+        provider: providerModel,
       },
       ...(input.prompt ? { prompt: input.prompt, clientMessageId } : {}),
       ...(useWorktree && branchName
@@ -654,11 +807,11 @@ export class PaseoSidecar implements WorkerBackend {
     const worker = this.db.upsertWorker({
       paseoAgentId: handle.id,
       workspaceId: handle.workspaceId,
-      name: input.name,
+      name: explicitName ?? fallbackName,
       repoPath: input.repoPath,
       worktreePath: useWorktree ? handle.cwd : null,
       branchName,
-      provider,
+      provider: providerModel,
       status: input.prompt ? "running" : "idle",
     });
 

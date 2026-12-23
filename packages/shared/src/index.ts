@@ -102,6 +102,14 @@ export interface ConfiguredProject {
   isGitRepo: boolean;
 }
 
+export interface AvailableModel {
+  id: string;
+  provider: string;
+  fullId: string;
+  label: string;
+  isDefault?: boolean;
+}
+
 export interface PaseoConnectionStatus {
   connected: boolean;
   url: string;

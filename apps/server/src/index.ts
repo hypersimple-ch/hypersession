@@ -208,13 +208,15 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
             } satisfies ServerMessage),
           );
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[hypersession] tool_call "${msg.name}" failed:`, message);
           ws.send(
             JSON.stringify({
               type: "tool_result",
               callId: msg.callId,
               ok: false,
               result: null,
-              error: err instanceof Error ? err.message : String(err),
+              error: message,
             } satisfies ServerMessage),
           );
         }
@@ -259,6 +261,23 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
 
           if (url.pathname === "/api/state" && req.method === "GET") {
             return jsonResponse(getState());
+          }
+
+          if (url.pathname === "/api/models" && req.method === "GET") {
+            try {
+              const provider = url.searchParams.get("provider") ?? undefined;
+              const query = url.searchParams.get("q") ?? undefined;
+              const rawLimit = Number(url.searchParams.get("limit") ?? "100");
+              const limit =
+                Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 100;
+              const models = await backend.listModels({ provider, query, limit });
+              return jsonResponse({ models });
+            } catch (err) {
+              return jsonResponse(
+                { error: err instanceof Error ? err.message : String(err) },
+                500,
+              );
+            }
           }
 
           if (url.pathname === "/api/voice/session" && req.method === "POST") {
@@ -328,10 +347,9 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
               const result = await toolExecutor.execute("create_worker", body);
               return jsonResponse(result, 201);
             } catch (err) {
-              return jsonResponse(
-                { error: err instanceof Error ? err.message : String(err) },
-                400,
-              );
+              const message = err instanceof Error ? err.message : String(err);
+              console.error("[hypersession] POST /api/workers failed:", message);
+              return jsonResponse({ error: message }, 400);
             }
           }
 

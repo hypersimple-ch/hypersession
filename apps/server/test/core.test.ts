@@ -11,14 +11,38 @@ import type { ServerConfig } from "../src/config.ts";
 import { HypersessionDb } from "../src/db.ts";
 import { createHypersessionApp } from "../src/index.ts";
 import { OrchestratorToolExecutor } from "../src/orchestrator-tools.ts";
-import type {
-  AnswerQuestionRequest,
-  ArchiveWorkerResult,
-  CreateWorkerRequest,
-  WorkerBackend,
+import {
+  filterAvailableModels,
+  resolveModelFromList,
+  type AnswerQuestionRequest,
+  type ArchiveWorkerResult,
+  type CreateWorkerRequest,
+  type ListModelsOptions,
+  type WorkerBackend,
 } from "../src/paseo-sidecar.ts";
 import { TurnSummarizer } from "../src/summarizer.ts";
 import { createVoiceSession } from "../src/voice.ts";
+
+const STUB_MODELS: AvailableModel[] = [
+  {
+    id: "codingpass-openai/claude-sonnet-5-6",
+    provider: "omp",
+    fullId: "omp/codingpass-openai/claude-sonnet-5-6",
+    label: "Claude Sonnet 5.6",
+  },
+  {
+    id: "openrouter/anthropic/claude-sonnet-5.6:batch",
+    provider: "omp",
+    fullId: "omp/openrouter/anthropic/claude-sonnet-5.6:batch",
+    label: "Claude Sonnet 5.6 (batch)",
+  },
+  {
+    id: "codingpass-openai/gemini-4-neon",
+    provider: "omp",
+    fullId: "omp/codingpass-openai/gemini-4-neon",
+    label: "Gemini 4 Neon",
+  },
+];
 
 class StubWorkerBackend implements WorkerBackend {
   dispatches: Array<{ workerId: string; message: string; mode: DispatchMode }> = [];
@@ -44,19 +68,26 @@ class StubWorkerBackend implements WorkerBackend {
     };
   }
 
+  async listModels(options: ListModelsOptions = {}): Promise<AvailableModel[]> {
+    return filterAvailableModels(STUB_MODELS, options.query, options.limit);
+  }
+
   async createWorker(input: CreateWorkerRequest): Promise<Worker> {
     const existingOnRepo = this.db
       .listWorkers(false)
       .some((w) => w.repoPath === input.repoPath);
     const useWorktree = input.useWorktree ?? existingOnRepo;
+    const baseProvider = input.provider ?? "omp";
+    const resolvedProvider = resolveModelFromList(baseProvider, STUB_MODELS, input.model);
+    const resolvedName = input.name?.trim() || input.repoPath.split("/").pop() || "worker";
     const worker = this.db.upsertWorker({
       paseoAgentId: `paseo-${crypto.randomUUID().slice(0, 8)}`,
       workspaceId: `ws-${crypto.randomUUID().slice(0, 6)}`,
-      name: input.name,
+      name: resolvedName,
       repoPath: input.repoPath,
-      worktreePath: useWorktree ? `/tmp/wt/${input.name}` : null,
-      branchName: useWorktree ? input.branchName ?? `hs/${input.name}` : null,
-      provider: input.provider ?? "omp",
+      worktreePath: useWorktree ? `/tmp/wt/${resolvedName}` : null,
+      branchName: useWorktree ? input.branchName ?? `hs/${resolvedName}` : null,
+      provider: resolvedProvider,
       status: input.prompt ? "running" : "idle",
     });
     this.onStateChanged();
@@ -217,12 +248,20 @@ describe("OrchestratorToolExecutor", () => {
       onStateChanged: () => {},
     });
 
+    const listed = (await executor.execute("list_models", { query: "gemini" })) as {
+      models: AvailableModel[];
+    };
+    expect(listed.models).toHaveLength(1);
+    expect(listed.models[0]!.id).toBe("codingpass-openai/gemini-4-neon");
+
     const createdA = (await executor.execute("create_worker", {
       name: "Button",
       project: "hypersession",
+      model: "Gemini 4 Neon",
       prompt: "Build primary button",
     })) as { worker: Worker };
     expect(createdA.worker.worktreePath).toBeNull();
+    expect(createdA.worker.provider).toBe("omp/codingpass-openai/gemini-4-neon");
     expect(db.getFocus().workerId).toBe(createdA.worker.id);
 
     const createdB = (await executor.execute("create_worker", {
@@ -253,6 +292,21 @@ describe("OrchestratorToolExecutor", () => {
     expect(queue.list()).toHaveLength(0);
 
     db.close();
+  });
+
+  test("resolves provider/model preferring non-openrouter non-batch models and errors on unknown model", () => {
+    expect(resolveModelFromList("omp", STUB_MODELS)).toBe(
+      "omp/codingpass-openai/claude-sonnet-5-6",
+    );
+    expect(resolveModelFromList("omp", STUB_MODELS, "claude sonnet 5.6")).toBe(
+      "omp/codingpass-openai/claude-sonnet-5-6",
+    );
+    expect(
+      resolveModelFromList("omp", STUB_MODELS, "omp/codingpass-openai/gemini-4-neon"),
+    ).toBe("omp/codingpass-openai/gemini-4-neon");
+    expect(() => resolveModelFromList("omp", STUB_MODELS, "nonexistent-model-xyz")).toThrow(
+      /No model matching/,
+    );
   });
 });
 
@@ -421,12 +475,24 @@ describe("Hypersession HTTP + WS Server", () => {
         },
       });
 
+      const modelsResp = (await fetch(`${base}/api/models?q=claude`).then((r) => r.json())) as {
+        models: AvailableModel[];
+      };
+      expect(modelsResp.models[0]?.id).toBe("codingpass-openai/claude-sonnet-5-6");
+
       const created = await fetch(`${base}/api/workers`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "Nav", project: "demo", prompt: "Fix nav" }),
+        body: JSON.stringify({
+          project: "demo",
+          model: "Claude Sonnet 5.6",
+          prompt: "Fix nav",
+        }),
       });
       expect(created.status).toBe(201);
+      const createdJson = (await created.json()) as { worker: Worker };
+      expect(createdJson.worker.name).toBe("demo");
+      expect(createdJson.worker.provider).toBe("omp/codingpass-openai/claude-sonnet-5-6");
 
       const state = (await fetch(`${base}/api/state`).then((r) => r.json())) as {
         workers: Worker[];
