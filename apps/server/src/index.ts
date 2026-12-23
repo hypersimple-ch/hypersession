@@ -333,6 +333,8 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
                 500,
               );
             }
+          }
+
           if (url.pathname === "/api/conversation" && req.method === "GET") {
             return jsonResponse({ conversation: db.listConversationMessages() });
           }
