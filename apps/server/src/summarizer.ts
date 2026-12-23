@@ -113,12 +113,12 @@ export class TurnSummarizer {
                   },
                   summary: {
                     type: "string",
-                    description: "1-2 concise sentences summarizing what the Worker did or hit.",
+                    description: "1 ultra-short sentence (max 15 words) of what the Worker did or hit.",
                   },
                   needs_from_user: {
                     type: ["string", "null"],
                     description:
-                      "Concise description of what the user must decide/review/answer for this Worker to move forward, or null if purely informational.",
+                      "Ultra-short phrase (max 10 words) of what the user must decide/answer, or null if informational.",
                   },
                 },
                 required: ["status", "summary", "needs_from_user"],
@@ -129,7 +129,7 @@ export class TurnSummarizer {
             {
               role: "system",
               content:
-                "You summarize coding-agent Worker turns for a voice Orchestrator. Be terse, concrete, and match the user's conversation language when clear. Never invent file paths or results.",
+                "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.",
             },
             {
               role: "user",

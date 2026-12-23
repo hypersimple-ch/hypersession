@@ -359,6 +359,7 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
     host: "127.0.0.1",
     dbPath: ":memory:",
     voiceProvider: "elevenlabs",
+    voiceSpeed: 1.15,
     elevenLabsApiKey: "xi-test-key",
     elevenLabsRealtimeModel: "eleven_realtime_v1_max",
     elevenLabsRealtimeVoice: "brian",
@@ -410,19 +411,31 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
   });
 
   test("mints OpenAI Realtime ephemeral client secret when openai provider is selected", async () => {
+    let seenBody: Record<string, unknown> = {};
     const session = await createVoiceSession({
       provider: "openai",
       config: baseConfig,
       workers: [],
       focusedWorkerId: null,
       tools: [],
-      fetchImpl: (async () =>
-        new Response(JSON.stringify({ value: "ek_test_secret", expires_at: 9999 }), {
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(JSON.stringify({ value: "ek_test_secret", expires_at: 9999 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
-        })) as unknown as typeof fetch,
+        });
+      }) as unknown as typeof fetch,
     });
 
+    expect(seenBody).toMatchObject({
+      session: {
+        audio: {
+          output: {
+            speed: 1.15,
+          },
+        },
+      },
+    });
     expect(session.provider).toBe("openai");
     if (session.provider === "openai") {
       expect(session.clientSecret).toBe("ek_test_secret");
@@ -437,6 +450,7 @@ describe("Hypersession HTTP + WS Server", () => {
       host: "127.0.0.1",
       dbPath: ":memory:",
       voiceProvider: "elevenlabs",
+      voiceSpeed: 1.15,
       elevenLabsApiKey: "xi-demo",
       elevenLabsRealtimeModel: "eleven_realtime_v1_max",
       elevenLabsRealtimeVoice: "brian",

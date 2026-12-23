@@ -227,12 +227,12 @@ export function buildTurnBoundaryPrompt(decision: TurnBoundaryDecision): string 
     const needs = item.needsFromUser
       ? ` Besoin pour avancer : ${item.needsFromUser}`
       : "";
-    return `[TURN_BOUNDARY:AUTO_FOCUS] Le Focus vient de basculer automatiquement sur "${item.workerName}" (${item.reason}). Résumé : ${item.summary}.${needs} Annonce brièvement la situation à l'utilisateur pour reprendre sur ce Worker.`;
+    return `[TURN_BOUNDARY:AUTO_FOCUS] Focus basculé sur "${item.workerName}" (${item.reason}). Résumé : ${item.summary}.${needs} Annonce-le en 1 phrase très courte (max 15 mots), sans préambule.`;
   }
 
   const lines = decision.items.map((item) => {
     const needs = item.needsFromUser ? ` — besoin : ${item.needsFromUser}` : "";
     return `- ${item.workerName} [${item.reason}]: ${item.summary}${needs}`;
   });
-  return `[TURN_BOUNDARY:BRIEFING] Plusieurs Workers attendent dans l'Attention Queue. Le Focus n'a PAS encore changé. Fais un Briefing concis expliquant ce que chaque Worker a besoin pour avancer, puis demande sur lequel l'utilisateur veut basculer :\n${lines.join("\n")}`;
+  return `[TURN_BOUNDARY:BRIEFING] Plusieurs Workers attendent (Focus inchangé). Briefing ultra-court : 1 bribe par Worker (nom + besoin), puis demande en 3-5 mots sur lequel passer :\n${lines.join("\n")}`;
 }
