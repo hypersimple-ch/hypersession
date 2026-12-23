@@ -1264,3 +1264,27 @@ select {
     border-left: 0;
   }
 }
+
+/* Voice standby pills and button */
+.pill-sleep {
+  color: var(--fg-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border-accent);
+}
+
+.pill-warn {
+  color: var(--status-warning);
+  background: var(--status-warning-tint);
+  border: 1px solid var(--status-warning);
+}
+
+.btn-sleep {
+  color: var(--fg);
+  background: var(--surface-2);
+  border: 1px solid var(--border-accent);
+}
+
+.btn-sleep:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--accent);
+}

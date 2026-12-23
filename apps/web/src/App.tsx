@@ -63,6 +63,7 @@ export function App() {
 
   const voice = useVoiceSession({
     defaultProvider: socket.state?.voice.defaultProvider,
+    idleSleepMs: socket.state?.voice.idleSleepMs,
     executeToolCall: socket.executeToolCall,
     onTurnBoundary: socket.triggerTurnBoundary,
     onCommitMessage: socket.upsertConversationMessage,

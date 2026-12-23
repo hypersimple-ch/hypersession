@@ -18,7 +18,11 @@ import { ORCHESTRATOR_TOOLS, OrchestratorToolExecutor } from "./orchestrator-too
 import { PaseoSidecar, type WorkerBackend } from "./paseo-sidecar.ts";
 import { discoverProjects } from "./projects.ts";
 import { TurnSummarizer } from "./summarizer.ts";
-import { createVoiceSession, getVoiceProviderStatus } from "./voice.ts";
+import {
+  createVoiceSession,
+  getVoiceProviderStatus,
+  sanitizeConversationHistory,
+} from "./voice.ts";
 
 export interface HypersessionApp {
   config: ServerConfig;
@@ -42,6 +46,7 @@ export interface CreateAppOptions {
     onManualUserMessage: (worker: { id: string; name: string }, text: string) => void;
   }) => WorkerBackend;
   projectsOverride?: ConfiguredProject[];
+  voiceFetchImpl?: typeof fetch;
 }
 
 function corsHeaders(): Record<string, string> {
@@ -358,6 +363,8 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
             try {
               const body = (await req.json().catch(() => ({}))) as {
                 provider?: string;
+                resumedFromSleep?: unknown;
+                conversationHistory?: unknown;
               };
               const requestedProvider: VoiceProvider | undefined =
                 body.provider === "elevenlabs" || body.provider === "openai"
@@ -369,6 +376,10 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
                 workers: db.listWorkers(false),
                 focusedWorkerId: db.getFocus().workerId,
                 tools: ORCHESTRATOR_TOOLS,
+                attentionQueue: attentionQueue.list(),
+                resumedFromSleep: body.resumedFromSleep === true,
+                conversationHistory: sanitizeConversationHistory(body.conversationHistory),
+                fetchImpl: options.voiceFetchImpl,
               });
               return jsonResponse(session);
             } catch (err) {

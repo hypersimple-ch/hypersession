@@ -7,7 +7,7 @@ import type {
   Worker,
 } from "@hypersession/shared";
 import { AttentionQueueService } from "../src/attention-queue.ts";
-import type { ServerConfig } from "../src/config.ts";
+import { loadConfig, type ServerConfig } from "../src/config.ts";
 import { HypersessionDb } from "../src/db.ts";
 import { createHypersessionApp } from "../src/index.ts";
 import { OrchestratorToolExecutor } from "../src/orchestrator-tools.ts";
@@ -21,7 +21,12 @@ import {
   type WorkerBackend,
 } from "../src/paseo-sidecar.ts";
 import { TurnSummarizer } from "../src/summarizer.ts";
-import { createVoiceSession } from "../src/voice.ts";
+import {
+  buildOrchestratorInstructions,
+  createVoiceSession,
+  formatConversationHistory,
+  sanitizeConversationHistory,
+} from "../src/voice.ts";
 
 const STUB_MODELS: AvailableModel[] = [
   {
@@ -360,6 +365,7 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
     dbPath: ":memory:",
     voiceProvider: "elevenlabs",
     voiceSpeed: 1.15,
+    voiceIdleSleepMs: 30000,
     elevenLabsApiKey: "xi-test-key",
     elevenLabsRealtimeModel: "eleven_realtime_v1_max",
     elevenLabsRealtimeVoice: "brian",
@@ -450,16 +456,75 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
     }
     expect(seenBody.session?.audio?.input?.transcription?.model).toBe("gpt-4o-mini-transcribe");
   });
+
+  test("restores conversation history and attention queue into instructions when resuming from sleep", () => {
+    const instructions = buildOrchestratorInstructions([], null, {
+      resumedFromSleep: true,
+      attentionQueue: [
+        {
+          id: "att-1",
+          workerId: "w-1",
+          workerName: "Auth",
+          reason: "needs_input",
+          summary: "Waiting on OAuth redirect URI.",
+          needsFromUser: "Confirm callback URL",
+          createdAt: "2026-12-23T10:00:00.000Z",
+          updatedAt: "2026-12-23T10:00:00.000Z",
+        },
+      ],
+      conversationHistory: [
+        { role: "user", text: "Lance les tests sur Auth" },
+        { role: "tool", text: 'dispatch_to_worker({"worker":"Auth"}) => {"ok":true}' },
+        { role: "assistant", text: "C'est parti, Auth lance les tests." },
+      ],
+    });
+
+    expect(instructions).toContain("Pending Attention Queue:");
+    expect(instructions).toContain("Auth [needs_input]");
+    expect(instructions).toContain("Session resumed from idle standby");
+    expect(instructions).toContain("[User] Lance les tests sur Auth");
+    expect(instructions).toContain("[Orchestrator] C'est parti, Auth lance les tests.");
+  });
+
+  test("sanitizes and bounds conversation history keeping the most recent turns", () => {
+    const sanitized = sanitizeConversationHistory([
+      { role: "user", text: "  first  " },
+      { role: "invalid", text: "should drop" },
+      { role: "assistant", text: "   " },
+      { role: "assistant", text: "second" },
+    ]);
+    expect(sanitized).toHaveLength(2);
+    expect(sanitized[0]?.text).toBe("first");
+    expect(sanitized[1]?.text).toBe("second");
+
+    const formatted = formatConversationHistory(
+      [
+        { role: "user", text: "very old turn that should be dropped" },
+        { role: "assistant", text: "recent reply" },
+      ],
+      30,
+    );
+    expect(formatted).toBe("[Orchestrator] recent reply");
+  });
+
+  test("parses VOICE_IDLE_SLEEP_MS with default, custom, and disabled (0) values", () => {
+    expect(loadConfig({}).voiceIdleSleepMs).toBe(30000);
+    expect(loadConfig({ VOICE_IDLE_SLEEP_MS: "45000" }).voiceIdleSleepMs).toBe(45000);
+    expect(loadConfig({ VOICE_IDLE_SLEEP_MS: "0" }).voiceIdleSleepMs).toBe(0);
+    expect(loadConfig({ VOICE_IDLE_SLEEP_MS: "-10" }).voiceIdleSleepMs).toBe(30000);
+  });
 });
 
 describe("Hypersession HTTP + WS Server", () => {
-  test("serves state and executes tool calls over HTTP", async () => {
+  test("serves state, executes tool calls, and restores context on /api/voice/session resume", async () => {
+    let lastVoiceBody: Record<string, unknown> = {};
     const testConfig: ServerConfig = {
       port: 0,
       host: "127.0.0.1",
       dbPath: ":memory:",
       voiceProvider: "elevenlabs",
       voiceSpeed: 1.15,
+      voiceIdleSleepMs: 25000,
       elevenLabsApiKey: "xi-demo",
       elevenLabsRealtimeModel: "eleven_realtime_v1_max",
       elevenLabsRealtimeVoice: "brian",
@@ -483,6 +548,13 @@ describe("Hypersession HTTP + WS Server", () => {
       projectsOverride: [{ name: "demo", path: "/repo/demo", isGitRepo: true }],
       backendFactory: ({ db, attentionQueue, onStateChanged }) =>
         new StubWorkerBackend(db, attentionQueue, onStateChanged),
+      voiceFetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        lastVoiceBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({ value: "el_ek_resumed", expires_at: 9999 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
     });
 
     const srv = await app.start();
@@ -493,6 +565,7 @@ describe("Hypersession HTTP + WS Server", () => {
         ok: true,
         voice: {
           defaultProvider: "elevenlabs",
+          idleSleepMs: 25000,
           elevenlabs: { configured: true, model: "eleven_realtime_v1_max", voice: "brian" },
           openai: { configured: false },
         },
@@ -579,6 +652,31 @@ describe("Hypersession HTTP + WS Server", () => {
         conversation: unknown[];
       };
       expect(afterClear.conversation).toEqual([]);
+
+      const resumedResp = await fetch(`${base}/api/voice/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "elevenlabs",
+          resumedFromSleep: true,
+          conversationHistory: [
+            { role: "user", text: "Où en est Nav ?" },
+            { role: "assistant", text: "Nav travaille sur le fix." },
+          ],
+        }),
+      });
+      expect(resumedResp.status).toBe(200);
+      const resumedSession = (await resumedResp.json()) as {
+        clientSecret: string;
+        instructions: string;
+      };
+      expect(resumedSession.clientSecret).toBe("el_ek_resumed");
+      expect(resumedSession.instructions).toContain("Session resumed from idle standby");
+      expect(resumedSession.instructions).toContain("[User] Où en est Nav ?");
+      expect(resumedSession.instructions).toContain("demo");
+      expect((lastVoiceBody.session as { instructions?: string })?.instructions).toContain(
+        "[Orchestrator] Nav travaille sur le fix.",
+      );
     } finally {
       await app.stop();
     }

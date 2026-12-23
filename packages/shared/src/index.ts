@@ -12,6 +12,7 @@ export type VoiceProvider = "elevenlabs" | "openai";
 
 export interface VoiceProviderStatus {
   defaultProvider: VoiceProvider;
+  idleSleepMs: number;
   elevenlabs: {
     configured: boolean;
     model: string;
@@ -21,6 +22,20 @@ export interface VoiceProviderStatus {
     configured: boolean;
     model: string;
   };
+}
+
+export type VoiceConversationRole = "user" | "assistant" | "tool" | "context";
+
+export interface VoiceConversationTurn {
+  role: VoiceConversationRole;
+  text: string;
+  timestamp?: string;
+}
+
+export interface VoiceSessionRequest {
+  provider?: VoiceProvider;
+  resumedFromSleep?: boolean;
+  conversationHistory?: VoiceConversationTurn[];
 }
 
 export interface PendingQuestionOption {

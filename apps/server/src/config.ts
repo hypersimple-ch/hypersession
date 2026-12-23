@@ -40,6 +40,7 @@ export interface ServerConfig {
   dbPath: string;
   voiceProvider: VoiceProvider;
   voiceSpeed: number;
+  voiceIdleSleepMs: number;
   elevenLabsApiKey: string | null;
   elevenLabsRealtimeModel: string;
   elevenLabsRealtimeVoice: string;
@@ -96,6 +97,12 @@ function resolveDefaultVoiceProvider(
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const port = Number(env.PORT ?? "4310");
+  const rawIdleSleepMs =
+    env.VOICE_IDLE_SLEEP_MS !== undefined && env.VOICE_IDLE_SLEEP_MS.trim() !== ""
+      ? Number(env.VOICE_IDLE_SLEEP_MS)
+      : 30000;
+  const voiceIdleSleepMs =
+    Number.isFinite(rawIdleSleepMs) && rawIdleSleepMs >= 0 ? Math.floor(rawIdleSleepMs) : 30000;
   const elevenLabsApiKey = env.ELEVENLABS_API_KEY?.trim() || null;
   const openAiApiKey = env.OPENAI_API_KEY?.trim() || null;
 
@@ -112,6 +119,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       openAiApiKey,
     ),
     voiceSpeed: parseVoiceSpeed(env.VOICE_SPEED),
+    voiceIdleSleepMs,
     elevenLabsApiKey,
     elevenLabsRealtimeModel: env.ELEVENLABS_REALTIME_MODEL?.trim() || "eleven_realtime_v1_max",
     elevenLabsRealtimeVoice: env.ELEVENLABS_REALTIME_VOICE?.trim() || "brian",

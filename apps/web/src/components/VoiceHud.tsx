@@ -3,6 +3,7 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Moon,
   PhoneOff,
   Plus,
 } from "lucide-react";
@@ -34,19 +35,31 @@ export function VoiceHud({
 }: VoiceHudProps) {
   const queueCount = state?.attentionQueue.length ?? 0;
   const paseoConnected = state?.paseo.connected ?? false;
+  const isSessionActive =
+    voice.status === "connected" ||
+    voice.status === "sleeping" ||
+    voice.status === "waking";
+  const providerLocked =
+    voice.status === "connected" ||
+    voice.status === "connecting" ||
+    voice.status === "waking";
 
   const liveStatusText =
-    voice.status === "connected"
-      ? voice.speakingRole === "assistant"
-        ? "Orchestrator speaking"
-        : voice.speakingRole === "user"
-          ? "Listening…"
-          : voice.pttActive
-            ? "Push-to-talk live"
-            : voice.muted
-              ? "Muted — hold Space to talk"
-              : "Mic live"
-      : null;
+    voice.status === "sleeping"
+      ? "Standby — speak or hold Space to resume"
+      : voice.status === "waking"
+        ? "Waking voice session…"
+        : voice.status === "connected"
+          ? voice.speakingRole === "assistant"
+            ? "Orchestrator speaking"
+            : voice.speakingRole === "user"
+              ? "Listening…"
+              : voice.pttActive
+                ? "Push-to-talk live"
+                : voice.muted
+                  ? "Muted — hold Space to talk"
+                  : "Mic live"
+          : null;
 
   return (
     <header className="hud">
@@ -72,6 +85,17 @@ export function VoiceHud({
           />
           <span>Paseo</span>
         </span>
+        {voice.status === "sleeping" && (
+          <span
+            className="pill pill-sleep"
+            title="Realtime API connection paused during silence; speak or hold Space to resume with context"
+          >
+            Standby
+          </span>
+        )}
+        {voice.status === "waking" && (
+          <span className="pill pill-warn">Waking…</span>
+        )}
         {focusedWorker && (
           <span className="pill pill-focus" title={`Focused worker: ${focusedWorker.name}`}>
             {focusedWorker.name}
@@ -88,11 +112,13 @@ export function VoiceHud({
           <span className="hud-voice-status">
             <span
               className={`status-dot ${
-                voice.speakingRole === "assistant"
-                  ? "status-dot-running"
-                  : voice.muted && !voice.pttActive
-                    ? "status-dot-warning"
-                    : "status-dot-success"
+                voice.status === "sleeping"
+                  ? "status-dot-idle"
+                  : voice.status === "waking" || voice.speakingRole === "assistant"
+                    ? "status-dot-running"
+                    : voice.muted && !voice.pttActive
+                      ? "status-dot-warning"
+                      : "status-dot-success"
               }`}
               aria-hidden="true"
             />
@@ -123,7 +149,7 @@ export function VoiceHud({
           className="provider-select"
           aria-label="Voice provider"
           value={voice.provider}
-          disabled={voice.status === "connected" || voice.status === "connecting"}
+          disabled={providerLocked}
           onChange={(e) => voice.setProvider(e.target.value as VoiceProvider)}
         >
           <option value="elevenlabs">
@@ -134,12 +160,16 @@ export function VoiceHud({
           </option>
         </select>
 
-        {voice.status === "connected" ? (
+        {isSessionActive ? (
           <>
             <button
               type="button"
               className={`btn btn-sm ${
-                voice.muted && !voice.pttActive ? "btn-warning" : "btn-secondary"
+                voice.muted && !voice.pttActive
+                  ? "btn-warning"
+                  : voice.status === "sleeping"
+                    ? "btn-sleep"
+                    : "btn-secondary"
               }`}
               onClick={voice.toggleMute}
               title="Toggle Mute (hold Space to talk while muted)"
@@ -150,9 +180,44 @@ export function VoiceHud({
                 <Mic size={12} strokeWidth={1.5} aria-hidden="true" />
               )}
               <span>
-                {voice.pttActive ? "PTT Live" : voice.muted ? "Muted" : "Mic Live"}
+                {voice.pttActive
+                  ? "PTT Live"
+                  : voice.muted
+                    ? voice.status === "sleeping"
+                      ? "Standby · Muted"
+                      : "Muted"
+                    : voice.status === "sleeping"
+                      ? "Standby · Mic"
+                      : "Mic Live"}
               </span>
             </button>
+            {voice.status === "connected" && (
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={voice.sleep}
+                title="Pause Realtime API connection now (auto-resumes on speech)"
+              >
+                <Moon size={12} strokeWidth={1.5} aria-hidden="true" />
+                <span>Sleep</span>
+              </button>
+            )}
+            {voice.status === "sleeping" && (
+              <button
+                type="button"
+                className="btn btn-sm btn-default"
+                onClick={() => void voice.wake()}
+                title="Reconnect Realtime API now with conversation context"
+              >
+                <Mic size={12} strokeWidth={1.5} aria-hidden="true" />
+                <span>Wake</span>
+              </button>
+            )}
+            {voice.status === "waking" && (
+              <button type="button" className="btn btn-sm btn-default" disabled>
+                <span>Waking…</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm btn-outline"

@@ -127,17 +127,21 @@ export function OrchestratorConversation({
   const statusLabel =
     voiceStatus === "connecting"
       ? "Connecting…"
-      : voiceStatus === "connected"
-        ? speakingRole === "assistant"
-          ? "Speaking"
-          : speakingRole === "user"
-            ? "Listening"
-            : pttActive
-              ? "PTT active"
-              : muted
-                ? "Muted"
-                : "Listening"
-        : null;
+      : voiceStatus === "sleeping"
+        ? "Standby"
+        : voiceStatus === "waking"
+          ? "Waking…"
+          : voiceStatus === "connected"
+            ? speakingRole === "assistant"
+              ? "Speaking"
+              : speakingRole === "user"
+                ? "Listening"
+                : pttActive
+                  ? "PTT active"
+                  : muted
+                    ? "Muted"
+                    : "Listening"
+            : null;
 
   const statusDotClass =
     voiceStatus === "connected"
@@ -146,11 +150,13 @@ export function OrchestratorConversation({
         : muted && !pttActive
           ? "status-dot status-dot-warning"
           : "status-dot status-dot-success"
-      : voiceStatus === "connecting"
-        ? "status-dot status-dot-running"
-        : voiceStatus === "error"
-          ? "status-dot status-dot-danger"
-          : null;
+      : voiceStatus === "sleeping"
+        ? "status-dot status-dot-idle"
+        : voiceStatus === "connecting" || voiceStatus === "waking"
+          ? "status-dot status-dot-running"
+          : voiceStatus === "error"
+            ? "status-dot status-dot-danger"
+            : null;
 
   return (
     <aside className="conversation-pane" aria-label="Orchestrator conversation">
@@ -322,7 +328,9 @@ export function OrchestratorConversation({
       </div>
 
       <div className="conversation-footer">
-        {voiceStatus === "connected" ? (
+        {voiceStatus === "connected" ||
+        voiceStatus === "sleeping" ||
+        voiceStatus === "waking" ? (
           <form className="conv-composer" onSubmit={handleSubmit}>
             <textarea
               rows={1}
@@ -330,7 +338,11 @@ export function OrchestratorConversation({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Message Orchestrator…"
+              placeholder={
+                voiceStatus === "sleeping"
+                  ? "Message Orchestrator (auto-wakes)…"
+                  : "Message Orchestrator…"
+              }
               aria-label="Message Orchestrator"
             />
             <button
