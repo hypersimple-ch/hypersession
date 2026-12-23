@@ -200,8 +200,14 @@ export function buildPaseoAgentUrl(
   baseUrl: string,
   serverId: string,
   paseoAgentId: string,
+  workspaceId?: string | null,
 ): string {
   const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const trimmedWorkspaceId = workspaceId?.trim();
+  if (trimmedWorkspaceId) {
+    const openParam = encodeURIComponent(`agent:${paseoAgentId}`);
+    return `${normalizedBase}/h/${encodeURIComponent(serverId)}/workspace/${encodeURIComponent(trimmedWorkspaceId)}?open=${openParam}`;
+  }
   return `${normalizedBase}/h/${encodeURIComponent(serverId)}/agent/${encodeURIComponent(paseoAgentId)}`;
 }
 

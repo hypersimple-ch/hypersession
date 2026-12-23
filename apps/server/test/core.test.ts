@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { buildPaseoAgentUrl } from "@hypersession/shared";
 import type {
+  AvailableModel,
   DispatchMode,
   PaseoConnectionStatus,
   Worker,
@@ -435,5 +437,15 @@ describe("Hypersession HTTP + WS Server", () => {
     } finally {
       await app.stop();
     }
+  });
+
+  test("buildPaseoAgentUrl prefers direct workspace+agent route when workspaceId is present", () => {
+    expect(
+      buildPaseoAgentUrl("http://127.0.0.1:6767/", "srv_1", "agent-42", "wks_99"),
+    ).toBe("http://127.0.0.1:6767/h/srv_1/workspace/wks_99?open=agent%3Aagent-42");
+
+    expect(buildPaseoAgentUrl("http://127.0.0.1:6767", "srv_1", "agent-42", null)).toBe(
+      "http://127.0.0.1:6767/h/srv_1/agent/agent-42",
+    );
   });
 });
