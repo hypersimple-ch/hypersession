@@ -105,6 +105,12 @@ body,
   border-color: color-mix(in srgb, var(--accent) 50%, transparent);
 }
 
+.pill-sleep {
+  color: var(--muted);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+}
+
 .btn,
 .provider-select {
   padding: 6px 10px;
@@ -136,6 +142,12 @@ body,
 .btn-muted {
   border-color: var(--warn);
   color: var(--warn);
+}
+
+.btn-sleep {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--fg);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
 }
 
 .btn-amber {

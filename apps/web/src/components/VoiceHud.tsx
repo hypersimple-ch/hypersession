@@ -20,6 +20,14 @@ export function VoiceHud({
 }: VoiceHudProps) {
   const queueCount = state?.attentionQueue.length ?? 0;
   const paseoConnected = state?.paseo.connected ?? false;
+  const isSessionActive =
+    voice.status === "connected" ||
+    voice.status === "sleeping" ||
+    voice.status === "waking";
+  const providerLocked =
+    voice.status === "connected" ||
+    voice.status === "connecting" ||
+    voice.status === "waking";
 
   return (
     <header className="hud">
@@ -34,6 +42,17 @@ export function VoiceHud({
         >
           Paseo {paseoConnected ? "connected" : "waiting"}
         </span>
+        {voice.status === "sleeping" && (
+          <span
+            className="pill pill-sleep"
+            title="Realtime API connection paused during silence; speak or hold Space to resume with context"
+          >
+            Voice standby
+          </span>
+        )}
+        {voice.status === "waking" && (
+          <span className="pill pill-warn">Voice waking…</span>
+        )}
         {focusedWorker && (
           <span className="pill pill-focus">Focus: {focusedWorker.name}</span>
         )}
@@ -68,7 +87,7 @@ export function VoiceHud({
           className="provider-select"
           aria-label="Voice provider"
           value={voice.provider}
-          disabled={voice.status === "connected" || voice.status === "connecting"}
+          disabled={providerLocked}
           onChange={(e) => voice.setProvider(e.target.value as VoiceProvider)}
         >
           <option value="elevenlabs">
@@ -79,16 +98,55 @@ export function VoiceHud({
           </option>
         </select>
 
-        {voice.status === "connected" ? (
+        {isSessionActive ? (
           <>
             <button
               type="button"
-              className={`btn ${voice.muted && !voice.pttActive ? "btn-muted" : "btn-live"}`}
+              className={`btn ${
+                voice.muted && !voice.pttActive
+                  ? "btn-muted"
+                  : voice.status === "sleeping"
+                    ? "btn-sleep"
+                    : "btn-live"
+              }`}
               onClick={voice.toggleMute}
               title="Toggle Mute (hold Space to talk while muted)"
             >
-              {voice.pttActive ? "PTT Live" : voice.muted ? "Muted (Space)" : "Mic Live"}
+              {voice.pttActive
+                ? "PTT Live"
+                : voice.muted
+                  ? voice.status === "sleeping"
+                    ? "Standby · Muted"
+                    : "Muted (Space)"
+                  : voice.status === "sleeping"
+                    ? "Standby · Mic"
+                    : "Mic Live"}
             </button>
+            {voice.status === "connected" && (
+              <button
+                type="button"
+                className="btn"
+                onClick={voice.sleep}
+                title="Pause Realtime API connection now (auto-resumes on speech)"
+              >
+                Sleep
+              </button>
+            )}
+            {voice.status === "sleeping" && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void voice.wake()}
+                title="Reconnect Realtime API now with conversation context"
+              >
+                Wake
+              </button>
+            )}
+            {voice.status === "waking" && (
+              <button type="button" className="btn btn-primary" disabled>
+                Waking…
+              </button>
+            )}
             <button type="button" className="btn btn-danger" onClick={voice.disconnect}>
               Disconnect
             </button>

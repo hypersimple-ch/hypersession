@@ -1,7 +1,10 @@
 import type {
+  AttentionItem,
   ElevenLabsVoiceSessionResponse,
   OpenAiVoiceSessionResponse,
   OrchestratorToolDefinition,
+  VoiceConversationRole,
+  VoiceConversationTurn,
   VoiceProvider,
   VoiceProviderStatus,
   VoiceSessionResponse,
@@ -9,9 +12,26 @@ import type {
 } from "@hypersession/shared";
 import type { ServerConfig } from "./config.ts";
 
+const VALID_CONVERSATION_ROLES: Record<VoiceConversationRole, true> = {
+  user: true,
+  assistant: true,
+  tool: true,
+  context: true,
+};
+const MAX_HISTORY_ENTRIES = 40;
+const MAX_HISTORY_ENTRY_CHARS = 600;
+const DEFAULT_HISTORY_CHAR_BUDGET = 4000;
+
+export interface VoiceResumeContext {
+  attentionQueue?: AttentionItem[];
+  conversationHistory?: VoiceConversationTurn[];
+  resumedFromSleep?: boolean;
+}
+
 export function getVoiceProviderStatus(config: ServerConfig): VoiceProviderStatus {
   return {
     defaultProvider: config.voiceProvider,
+    idleSleepMs: config.voiceIdleSleepMs,
     elevenlabs: {
       configured: Boolean(config.elevenLabsApiKey),
       model: config.elevenLabsRealtimeModel,
@@ -22,6 +42,86 @@ export function getVoiceProviderStatus(config: ServerConfig): VoiceProviderStatu
       model: config.openAiRealtimeModel,
     },
   };
+}
+
+export function sanitizeConversationHistory(raw: unknown): VoiceConversationTurn[] {
+  if (!Array.isArray(raw)) return [];
+  const sanitized: VoiceConversationTurn[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const role = record.role;
+    if (
+      typeof role !== "string" ||
+      !Object.prototype.hasOwnProperty.call(VALID_CONVERSATION_ROLES, role)
+    ) {
+      continue;
+    }
+    const text = typeof record.text === "string" ? record.text.trim() : "";
+    if (!text) continue;
+    const clampedText =
+      text.length > MAX_HISTORY_ENTRY_CHARS
+        ? `${text.slice(0, MAX_HISTORY_ENTRY_CHARS - 1)}…`
+        : text;
+    sanitized.push({
+      role: role as VoiceConversationRole,
+      text: clampedText,
+      ...(typeof record.timestamp === "string" ? { timestamp: record.timestamp } : {}),
+    });
+  }
+  return sanitized.length > MAX_HISTORY_ENTRIES
+    ? sanitized.slice(-MAX_HISTORY_ENTRIES)
+    : sanitized;
+}
+
+export function formatConversationHistory(
+  history: VoiceConversationTurn[],
+  maxChars = DEFAULT_HISTORY_CHAR_BUDGET,
+): string {
+  if (history.length === 0 || maxChars <= 0) return "";
+  const labelFor = (role: VoiceConversationRole): string => {
+    switch (role) {
+      case "user":
+        return "User";
+      case "assistant":
+        return "Orchestrator";
+      case "tool":
+        return "Tool";
+      case "context":
+        return "Context";
+    }
+  };
+
+  const selected: string[] = [];
+  let usedChars = 0;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i]!;
+    const text = entry.text.trim();
+    if (!text) continue;
+    const line = `[${labelFor(entry.role)}] ${text}`;
+    const needed = line.length + (selected.length > 0 ? 1 : 0);
+    if (selected.length > 0 && usedChars + needed > maxChars) {
+      break;
+    }
+    if (needed > maxChars) {
+      selected.push(`${line.slice(0, Math.max(1, maxChars - 1))}…`);
+      break;
+    }
+    selected.push(line);
+    usedChars += needed;
+  }
+  selected.reverse();
+  return selected.join("\n");
+}
+
+export function buildAttentionQueueText(items: AttentionItem[]): string {
+  if (items.length === 0) return "";
+  return items
+    .map((item) => {
+      const needs = item.needsFromUser ? ` (needs: ${item.needsFromUser})` : "";
+      return `- ${item.workerName} [${item.reason}]: ${item.summary}${needs}`;
+    })
+    .join("\n");
 }
 
 export function buildWorkerSummaryText(
@@ -42,11 +142,14 @@ export function buildWorkerSummaryText(
 export function buildOrchestratorInstructions(
   workers: Worker[],
   focusedWorkerId: string | null,
+  context?: VoiceResumeContext,
 ): string {
   const focused = workers.find((w) => w.id === focusedWorkerId) ?? null;
   const workerLines = buildWorkerSummaryText(workers, focusedWorkerId);
+  const attentionText = buildAttentionQueueText(context?.attentionQueue ?? []);
+  const historyText = formatConversationHistory(context?.conversationHistory ?? []);
 
-  return [
+  const sections = [
     "You are the Orchestrator of a Hypersession: a voice-first coordinator managing multiple concurrent coding-agent Workers.",
     "Match the user's spoken language (French or English). Be terse, concrete, and conversational—short spoken turns, no filler.",
     "",
@@ -65,7 +168,23 @@ export function buildOrchestratorInstructions(
     `Current Focus: ${focused ? `${focused.name} (${focused.id})` : "none"}`,
     "Active Workers:",
     workerLines,
-  ].join("\n");
+  ];
+
+  if (attentionText) {
+    sections.push("", "Pending Attention Queue:", attentionText);
+  }
+
+  if (context?.resumedFromSleep || historyText) {
+    sections.push(
+      "",
+      "Session resumed from idle standby: continue the ongoing conversation seamlessly without greeting again or re-introducing yourself. Respond directly to what the user is saying now using the recent context and current Worker state.",
+    );
+    if (historyText) {
+      sections.push("Recent conversation context (oldest to newest):", historyText);
+    }
+  }
+
+  return sections.join("\n");
 }
 
 function toWebSocketBaseUrl(httpBaseUrl: string): string {
@@ -77,14 +196,29 @@ export async function createElevenLabsVoiceSession(params: {
   workers: Worker[];
   focusedWorkerId: string | null;
   tools: OrchestratorToolDefinition[];
+  attentionQueue?: AttentionItem[];
+  conversationHistory?: VoiceConversationTurn[];
+  resumedFromSleep?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<ElevenLabsVoiceSessionResponse> {
-  const { config, workers, focusedWorkerId, tools } = params;
+  const {
+    config,
+    workers,
+    focusedWorkerId,
+    tools,
+    attentionQueue,
+    conversationHistory,
+    resumedFromSleep,
+  } = params;
   if (!config.elevenLabsApiKey) {
     throw new Error("ELEVENLABS_API_KEY is not configured on the Hypersession server.");
   }
 
-  const instructions = buildOrchestratorInstructions(workers, focusedWorkerId);
+  const instructions = buildOrchestratorInstructions(workers, focusedWorkerId, {
+    attentionQueue,
+    conversationHistory,
+    resumedFromSleep,
+  });
   const fetchImpl = params.fetchImpl ?? fetch;
   const endpoint = `${config.elevenLabsApiBaseUrl}/v1/convai/realtime/client_secrets`;
 
@@ -164,14 +298,29 @@ export async function createOpenAiVoiceSession(params: {
   workers: Worker[];
   focusedWorkerId: string | null;
   tools: OrchestratorToolDefinition[];
+  attentionQueue?: AttentionItem[];
+  conversationHistory?: VoiceConversationTurn[];
+  resumedFromSleep?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<OpenAiVoiceSessionResponse> {
-  const { config, workers, focusedWorkerId, tools } = params;
+  const {
+    config,
+    workers,
+    focusedWorkerId,
+    tools,
+    attentionQueue,
+    conversationHistory,
+    resumedFromSleep,
+  } = params;
   if (!config.openAiApiKey) {
     throw new Error("OPENAI_API_KEY is not configured on the Hypersession server.");
   }
 
-  const instructions = buildOrchestratorInstructions(workers, focusedWorkerId);
+  const instructions = buildOrchestratorInstructions(workers, focusedWorkerId, {
+    attentionQueue,
+    conversationHistory,
+    resumedFromSleep,
+  });
   const fetchImpl = params.fetchImpl ?? fetch;
 
   const response = await fetchImpl("https://api.openai.com/v1/realtime/client_secrets", {
@@ -187,6 +336,9 @@ export async function createOpenAiVoiceSession(params: {
         instructions,
         audio: {
           input: {
+            transcription: {
+              model: "gpt-4o-mini-transcribe",
+            },
             turn_detection: {
               type: "semantic_vad",
             },
@@ -237,6 +389,9 @@ export async function createVoiceSession(params: {
   workers: Worker[];
   focusedWorkerId: string | null;
   tools: OrchestratorToolDefinition[];
+  attentionQueue?: AttentionItem[];
+  conversationHistory?: VoiceConversationTurn[];
+  resumedFromSleep?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<VoiceSessionResponse> {
   const provider = params.provider ?? params.config.voiceProvider;
