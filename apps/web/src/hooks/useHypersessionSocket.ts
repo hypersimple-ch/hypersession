@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ClientMessage,
   HypersessionState,
+  OrchestratorMessage,
   ServerMessage,
   TurnBoundaryDecision,
 } from "@hypersession/shared";
@@ -30,6 +31,8 @@ export interface HypersessionSocketHandle {
   setFocus: (workerId: string | null) => void;
   triggerTurnBoundary: () => void;
   acknowledgeAttention: (workerId: string) => void;
+  upsertConversationMessage: (message: OrchestratorMessage) => void;
+  clearConversation: () => void;
   executeToolCall: (name: string, argumentsJson: string) => Promise<unknown>;
 }
 
@@ -83,6 +86,9 @@ export function useHypersessionSocket(
         switch (msg.type) {
           case "state":
             setState(msg.state);
+            return;
+          case "conversation_updated":
+            setState((prev) => (prev ? { ...prev, conversation: msg.conversation } : prev));
             return;
           case "silent_context_sync":
             callbacksRef.current.onSilentContextSync?.({
@@ -157,6 +163,32 @@ export function useHypersessionSocket(
     [send],
   );
 
+  const upsertConversationMessage = useCallback(
+    (message: OrchestratorMessage) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        send({ type: "upsert_conversation_message", message });
+        return;
+      }
+      void fetch("/api/conversation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(message),
+      }).catch(() => {});
+    },
+    [send],
+  );
+
+  const clearConversation = useCallback(() => {
+    setState((prev) => (prev ? { ...prev, conversation: [] } : prev));
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      send({ type: "clear_conversation" });
+      return;
+    }
+    void fetch("/api/conversation", { method: "DELETE" }).catch(() => {});
+  }, [send]);
+
   const executeToolCall = useCallback(
     (name: string, argumentsJson: string): Promise<unknown> => {
       const ws = wsRef.current;
@@ -191,6 +223,8 @@ export function useHypersessionSocket(
     setFocus,
     triggerTurnBoundary,
     acknowledgeAttention,
+    upsertConversationMessage,
+    clearConversation,
     executeToolCall,
   };
 }

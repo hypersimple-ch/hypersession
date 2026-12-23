@@ -1,9 +1,20 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { ArrowUp, ExternalLink, GitBranch, Layers } from "lucide-react";
 import {
   buildPaseoAgentUrl,
   type PaseoConnectionStatus,
   type Worker,
+  type WorkerStatus,
 } from "@hypersession/shared";
+
+const STATUS_LABEL: Record<WorkerStatus, string> = {
+  idle: "Idle",
+  running: "Running",
+  needs_input: "Needs input",
+  completed: "Done",
+  failed: "Failed",
+  archived: "Archived",
+};
 
 interface PaseoFrameProps {
   worker: Worker | null;
@@ -24,7 +35,11 @@ function resolveLoopbackPaseoBaseUrl(rawUrl: string): string {
   try {
     const parsed = new URL(normalized);
     const pageHost = window.location.hostname;
-    if (LOOPBACK_HOST_MAP[parsed.hostname] && LOOPBACK_HOST_MAP[pageHost] && parsed.hostname !== pageHost) {
+    if (
+      LOOPBACK_HOST_MAP[parsed.hostname] &&
+      LOOPBACK_HOST_MAP[pageHost] &&
+      parsed.hostname !== pageHost
+    ) {
       parsed.hostname = pageHost;
       return parsed.toString().replace(/\/+$/, "");
     }
@@ -100,11 +115,12 @@ export function PaseoFrame({ worker, paseo, onDispatch }: PaseoFrameProps) {
     return (
       <main className="stage stage-empty">
         {bootstrapFrame}
-        <div className="empty-card">
-          <h2>No Worker in Focus</h2>
-          <p>
-            Select a Worker on the left or tell the Orchestrator to start one. When a background
-            Worker finishes at a Turn Boundary, Focus switches here automatically.
+        <div className="empty-state">
+          <Layers size={20} strokeWidth={1.5} className="icon-extra-muted" aria-hidden="true" />
+          <h2 className="empty-state-title">No worker in focus</h2>
+          <p className="empty-state-copy">
+            Select a worker on the left or ask the Orchestrator to start one. When a background
+            worker finishes at a Turn Boundary, focus switches here automatically.
           </p>
         </div>
       </main>
@@ -131,16 +147,29 @@ export function PaseoFrame({ worker, paseo, onDispatch }: PaseoFrameProps) {
 
   return (
     <main className="stage">
-      <div className="stage-bar">
+      <div className="pane-header">
         <div className="stage-meta">
-          <strong>{worker.name}</strong>
-          <span className={`badge badge-${worker.status}`}>{worker.status}</span>
+          <span className="pane-title">{worker.name}</span>
+          <span className={`status-badge status-badge-${worker.status}`}>
+            {STATUS_LABEL[worker.status]}
+          </span>
           <span className="mono">{worker.worktreePath ?? worker.repoPath}</span>
-          {worker.branchName && <span className="pill">{worker.branchName}</span>}
+          {worker.branchName && (
+            <span className="pill">
+              <GitBranch size={12} strokeWidth={1.5} aria-hidden="true" />
+              <span>{worker.branchName}</span>
+            </span>
+          )}
         </div>
         {iframeUrl && (
-          <a className="btn-xs" href={iframeUrl} target="_blank" rel="noreferrer">
-            Open in Paseo ↗
+          <a
+            className="btn btn-sm btn-ghost"
+            href={iframeUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <span>Open in Paseo</span>
+            <ExternalLink size={12} strokeWidth={1.5} aria-hidden="true" />
           </a>
         )}
       </div>
@@ -155,14 +184,14 @@ export function PaseoFrame({ worker, paseo, onDispatch }: PaseoFrameProps) {
             className="paseo-iframe"
           />
         ) : iframeUrl ? (
-          <div className="empty-card">
-            <h3>Initializing Paseo session…</h3>
-            <p>Registering Paseo host before opening {worker.name}.</p>
+          <div className="empty-state">
+            <h3 className="empty-state-title">Initializing Paseo session…</h3>
+            <p className="empty-state-copy">Registering Paseo host before opening {worker.name}.</p>
           </div>
         ) : (
-          <div className="empty-card">
-            <h3>Paseo Web UI unavailable</h3>
-            <p>
+          <div className="empty-state">
+            <h3 className="empty-state-title">Paseo Web UI unavailable</h3>
+            <p className="empty-state-copy">
               Waiting for Paseo daemon at <code>{paseo?.url ?? "http://127.0.0.1:6767"}</code> to
               provide its <code>serverId</code>.
             </p>
@@ -173,12 +202,19 @@ export function PaseoFrame({ worker, paseo, onDispatch }: PaseoFrameProps) {
       <form className="quick-dispatch" onSubmit={(e) => void handleSubmit(e)}>
         <input
           type="text"
+          className="field-input"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           placeholder={`Dispatch directly to ${worker.name} (steer)…`}
         />
-        <button type="submit" className="btn btn-primary" disabled={sending || !draft.trim()}>
-          {sending ? "Sending…" : "Dispatch"}
+        <button
+          type="submit"
+          className="composer-send-disc"
+          disabled={sending || !draft.trim()}
+          title="Dispatch to worker"
+          aria-label="Dispatch to worker"
+        >
+          <ArrowUp size={14} strokeWidth={1.5} aria-hidden="true" />
         </button>
       </form>
     </main>

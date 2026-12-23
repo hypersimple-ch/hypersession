@@ -109,11 +109,26 @@ export interface PaseoConnectionStatus {
   error: string | null;
 }
 
+export type OrchestratorMessageRole = "user" | "assistant" | "tool" | "system";
+
+export interface OrchestratorMessage {
+  id: string;
+  role: OrchestratorMessageRole;
+  text: string;
+  streaming?: boolean;
+  toolName?: string | null;
+  toolOk?: boolean | null;
+  provider?: VoiceProvider | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface HypersessionState {
   hypersessionId: string;
   focus: FocusState;
   workers: Worker[];
   attentionQueue: AttentionItem[];
+  conversation: OrchestratorMessage[];
   paseo: PaseoConnectionStatus;
   voice: VoiceProviderStatus;
   projects: ConfiguredProject[];
@@ -164,6 +179,8 @@ export type ClientMessage =
   | { type: "set_focus"; workerId: string | null }
   | { type: "turn_boundary" }
   | { type: "acknowledge_attention"; workerId: string }
+  | { type: "upsert_conversation_message"; message: OrchestratorMessage }
+  | { type: "clear_conversation" }
   | {
       type: "tool_call";
       callId: string;
@@ -175,6 +192,7 @@ export type ServerMessage =
   | { type: "state"; state: HypersessionState }
   | { type: "focus_changed"; focus: FocusState }
   | { type: "attention_updated"; attentionQueue: AttentionItem[] }
+  | { type: "conversation_updated"; conversation: OrchestratorMessage[] }
   | {
       type: "silent_context_sync";
       workerId: string;

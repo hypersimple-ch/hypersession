@@ -5,7 +5,10 @@ import type {
   AttentionItem,
   AttentionReason,
   FocusState,
+  OrchestratorMessage,
+  OrchestratorMessageRole,
   PendingQuestion,
+  VoiceProvider,
   Worker,
   WorkerStatus,
 } from "@hypersession/shared";
@@ -35,6 +38,17 @@ interface AttentionRow {
   reason: AttentionReason;
   summary: string;
   needs_from_user: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface OrchestratorMessageRow {
+  id: string;
+  role: OrchestratorMessageRole;
+  text: string;
+  tool_name: string | null;
+  tool_ok: number | null;
+  provider: VoiceProvider | null;
   created_at: string;
   updated_at: string;
 }
@@ -106,6 +120,19 @@ function rowToAttention(row: AttentionRow): AttentionItem {
   };
 }
 
+function rowToOrchestratorMessage(row: OrchestratorMessageRow): OrchestratorMessage {
+  return {
+    id: row.id,
+    role: row.role,
+    text: row.text,
+    toolName: row.tool_name,
+    toolOk: row.tool_ok === null ? null : row.tool_ok === 1,
+    provider: row.provider,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export class HypersessionDb {
   readonly sqlite: Database;
 
@@ -170,6 +197,20 @@ export class HypersessionDb {
 
       CREATE INDEX IF NOT EXISTS idx_worker_events_worker_id
         ON worker_events(worker_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS orchestrator_messages (
+        id TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        tool_name TEXT,
+        tool_ok INTEGER,
+        provider TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_orchestrator_messages_created_at
+        ON orchestrator_messages(created_at ASC);
     `);
 
     const existing = this.sqlite
@@ -488,5 +529,70 @@ export class HypersessionDb {
       payload: JSON.parse(row.payload_json) as unknown,
       createdAt: row.created_at,
     }));
+  }
+
+  listConversationMessages(limit = 200): OrchestratorMessage[] {
+    const rows = this.sqlite
+      .query<OrchestratorMessageRow, [number]>(
+        `SELECT * FROM (
+           SELECT *, rowid AS _rowid FROM orchestrator_messages
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         ) ORDER BY created_at ASC, _rowid ASC`,
+      )
+      .all(limit);
+    return rows.map(rowToOrchestratorMessage);
+  }
+
+  upsertConversationMessage(input: {
+    id: string;
+    role: OrchestratorMessageRole;
+    text: string;
+    toolName?: string | null;
+    toolOk?: boolean | null;
+    provider?: VoiceProvider | null;
+    createdAt?: string;
+    updatedAt?: string;
+  }): OrchestratorMessage {
+    const ts = nowIso();
+    const createdAt = input.createdAt || ts;
+    const updatedAt = input.updatedAt || ts;
+    const toolOkInt =
+      input.toolOk === undefined || input.toolOk === null ? null : input.toolOk ? 1 : 0;
+
+    this.sqlite
+      .query(
+        `INSERT INTO orchestrator_messages
+          (id, role, text, tool_name, tool_ok, provider, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           role = excluded.role,
+           text = excluded.text,
+           tool_name = excluded.tool_name,
+           tool_ok = excluded.tool_ok,
+           provider = excluded.provider,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.id,
+        input.role,
+        input.text,
+        input.toolName ?? null,
+        toolOkInt,
+        input.provider ?? null,
+        createdAt,
+        updatedAt,
+      );
+
+    const row = this.sqlite
+      .query<OrchestratorMessageRow, [string]>(
+        "SELECT * FROM orchestrator_messages WHERE id = ?",
+      )
+      .get(input.id)!;
+    return rowToOrchestratorMessage(row);
+  }
+
+  clearConversationMessages(): void {
+    this.sqlite.run("DELETE FROM orchestrator_messages");
   }
 }

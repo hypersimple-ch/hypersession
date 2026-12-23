@@ -1,21 +1,47 @@
-import { useCallback, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { X } from "lucide-react";
+import { OrchestratorConversation } from "./components/OrchestratorConversation.tsx";
 import { PaseoFrame } from "./components/PaseoFrame.tsx";
 import { VoiceHud } from "./components/VoiceHud.tsx";
 import { WorkerSidebar } from "./components/WorkerSidebar.tsx";
 import { useHypersessionSocket } from "./hooks/useHypersessionSocket.ts";
 import { useVoiceSession } from "./hooks/useVoiceSession.ts";
+import { formatTurnBoundaryLabel, mergeConversationMessages } from "./lib/conversation.ts";
+
+const CONVERSATION_OPEN_KEY = "hypersession:orchestrator-panel-open";
+
+function readInitialConversationOpen(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const saved = window.localStorage.getItem(CONVERSATION_OPEN_KEY);
+    if (saved === "0") return false;
+    if (saved === "1") return true;
+  } catch {
+    // Ignore storage errors.
+  }
+  return true;
+}
 
 export function App() {
   const [newWorkerOpen, setNewWorkerOpen] = useState(false);
+  const [conversationOpen, setConversationOpen] = useState(readInitialConversationOpen);
   const [workerName, setWorkerName] = useState("");
   const [projectQuery, setProjectQuery] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CONVERSATION_OPEN_KEY, conversationOpen ? "1" : "0");
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [conversationOpen]);
+
   const voiceRef = useRef({
     injectSilentContext: (_text: string) => {},
-    injectTurnBoundaryPrompt: (_prompt: string) => {},
+    injectTurnBoundaryPrompt: (_prompt: string, _systemLabel?: string | null) => {},
   });
 
   const socket = useHypersessionSocket({
@@ -25,7 +51,10 @@ export function App() {
       );
     },
     onTurnBoundaryDecision: (payload) => {
-      voiceRef.current.injectTurnBoundaryPrompt(payload.prompt);
+      voiceRef.current.injectTurnBoundaryPrompt(
+        payload.prompt,
+        formatTurnBoundaryLabel(payload.decision),
+      );
     },
   });
 
@@ -33,10 +62,16 @@ export function App() {
     defaultProvider: socket.state?.voice.defaultProvider,
     executeToolCall: socket.executeToolCall,
     onTurnBoundary: socket.triggerTurnBoundary,
+    onCommitMessage: socket.upsertConversationMessage,
   });
 
   voiceRef.current.injectSilentContext = voice.injectSilentContext;
   voiceRef.current.injectTurnBoundaryPrompt = voice.injectTurnBoundaryPrompt;
+
+  const conversationMessages = useMemo(
+    () => mergeConversationMessages(socket.state?.conversation ?? [], voice.liveMessages),
+    [socket.state?.conversation, voice.liveMessages],
+  );
 
   const focusedWorker = useMemo(() => {
     const id = socket.state?.focus.workerId;
@@ -59,6 +94,11 @@ export function App() {
   const handleArchive = useCallback(async (workerId: string) => {
     await fetch(`/api/workers/${encodeURIComponent(workerId)}/archive`, { method: "POST" });
   }, []);
+
+  const handleClearConversation = useCallback(() => {
+    voice.clearLiveMessages();
+    socket.clearConversation();
+  }, [socket, voice]);
 
   async function handleCreateWorker(e: SyntheticEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
@@ -96,11 +136,14 @@ export function App() {
         wsConnected={socket.connected}
         voice={voice}
         focusedWorker={focusedWorker}
+        conversationOpen={conversationOpen}
+        conversationCount={conversationMessages.length}
+        onToggleConversation={() => setConversationOpen((prev) => !prev)}
         onOpenNewWorker={() => setNewWorkerOpen(true)}
         onTriggerTurnBoundary={socket.triggerTurnBoundary}
       />
 
-      <div className="workspace">
+      <div className={`workspace ${conversationOpen ? "has-conversation" : ""}`}>
         <WorkerSidebar
           workers={socket.state?.workers ?? []}
           attentionQueue={socket.state?.attentionQueue ?? []}
@@ -115,6 +158,20 @@ export function App() {
           paseo={socket.state?.paseo ?? null}
           onDispatch={handleDispatch}
         />
+
+        {conversationOpen && (
+          <OrchestratorConversation
+            messages={conversationMessages}
+            voiceStatus={voice.status}
+            speakingRole={voice.speakingRole}
+            muted={voice.muted}
+            pttActive={voice.pttActive}
+            onSendText={voice.sendTextMessage}
+            onStartVoice={() => void voice.connect()}
+            onClear={handleClearConversation}
+            onClose={() => setConversationOpen(false)}
+          />
+        )}
       </div>
 
       {newWorkerOpen && (
@@ -124,19 +181,31 @@ export function App() {
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => void handleCreateWorker(e)}
           >
-            <h3>New Worker</h3>
-            <label>
-              Task name
+            <div className="modal-header">
+              <h3>New worker</h3>
+              <button
+                type="button"
+                className="toolbar-icon-btn"
+                onClick={() => setNewWorkerOpen(false)}
+                aria-label="Close dialog"
+              >
+                <X size={16} strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </div>
+            <label className="field-label">
+              <span>Task name</span>
               <input
+                className="field-input"
                 required
                 value={workerName}
                 onChange={(e) => setWorkerName(e.target.value)}
                 placeholder="e.g. Button polish"
               />
             </label>
-            <label>
-              Project (name or path)
+            <label className="field-label">
+              <span>Project (name or path)</span>
               <input
+                className="field-input"
                 required
                 list="configured-projects"
                 value={projectQuery}
@@ -151,22 +220,27 @@ export function App() {
                 ))}
               </datalist>
             </label>
-            <label>
-              Initial prompt (optional)
+            <label className="field-label">
+              <span>Initial prompt (optional)</span>
               <textarea
+                className="field-input field-textarea"
                 rows={3}
                 value={initialPrompt}
                 onChange={(e) => setInitialPrompt(e.target.value)}
-                placeholder="What should this Worker start on?"
+                placeholder="What should this worker start on?"
               />
             </label>
             {createError && <p className="hud-error">{createError}</p>}
             <div className="modal-actions">
-              <button type="button" className="btn" onClick={() => setNewWorkerOpen(false)}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setNewWorkerOpen(false)}
+              >
                 Cancel
               </button>
-              <button type="submit" className="btn btn-primary" disabled={creating}>
-                {creating ? "Creating…" : "Create Worker"}
+              <button type="submit" className="btn btn-default" disabled={creating}>
+                {creating ? "Creating…" : "Create worker"}
               </button>
             </div>
           </form>
