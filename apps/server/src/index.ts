@@ -1,0 +1,419 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Server, ServerWebSocket } from "bun";
+import {
+  buildTurnBoundaryPrompt,
+  type ClientMessage,
+  type ConfiguredProject,
+  type HypersessionState,
+  type ServerMessage,
+  type VoiceProvider,
+} from "@hypersession/shared";
+import { AttentionQueueService } from "./attention-queue.ts";
+import { loadConfig, loadWorkspaceEnv, type ServerConfig } from "./config.ts";
+import { HypersessionDb } from "./db.ts";
+import { ORCHESTRATOR_TOOLS, OrchestratorToolExecutor } from "./orchestrator-tools.ts";
+import { PaseoSidecar, type WorkerBackend } from "./paseo-sidecar.ts";
+import { discoverProjects } from "./projects.ts";
+import { TurnSummarizer } from "./summarizer.ts";
+import { createVoiceSession, getVoiceProviderStatus } from "./voice.ts";
+
+export interface HypersessionApp {
+  config: ServerConfig;
+  db: HypersessionDb;
+  attentionQueue: AttentionQueueService;
+  backend: WorkerBackend;
+  toolExecutor: OrchestratorToolExecutor;
+  getState: () => HypersessionState;
+  start: () => Promise<Server<undefined>>;
+  stop: () => Promise<void>;
+}
+
+export interface CreateAppOptions {
+  config?: ServerConfig;
+  backendFactory?: (deps: {
+    config: ServerConfig;
+    db: HypersessionDb;
+    attentionQueue: AttentionQueueService;
+    summarizer: TurnSummarizer;
+    onStateChanged: () => void;
+    onManualUserMessage: (worker: { id: string; name: string }, text: string) => void;
+  }) => WorkerBackend;
+  projectsOverride?: ConfiguredProject[];
+}
+
+function corsHeaders(): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...corsHeaders(),
+    },
+  });
+}
+
+export function createHypersessionApp(options: CreateAppOptions = {}): HypersessionApp {
+  const config = options.config ?? loadConfig();
+  const db = new HypersessionDb(config.dbPath);
+  const attentionQueue = new AttentionQueueService(db);
+  const summarizer = new TurnSummarizer({
+    apiUrl: config.summarizerApiUrl,
+    apiKey: config.summarizerApiKey,
+    model: config.summarizerModel,
+  });
+
+  const sockets = new Set<ServerWebSocket<unknown>>();
+  let cachedProjects: ConfiguredProject[] =
+    options.projectsOverride ?? discoverProjects(config.projectRoots);
+
+  const broadcast = (message: ServerMessage): void => {
+    const encoded = JSON.stringify(message);
+    for (const ws of sockets) {
+      try {
+        ws.send(encoded);
+      } catch {
+        sockets.delete(ws);
+      }
+    }
+  };
+
+  let backend: WorkerBackend;
+
+  const getState = (): HypersessionState => ({
+    hypersessionId: db.getHypersessionId(),
+    focus: db.getFocus(),
+    workers: db.listWorkers(false),
+    attentionQueue: attentionQueue.list(),
+    paseo: backend.getConnectionStatus(),
+    voice: getVoiceProviderStatus(config),
+    projects: cachedProjects,
+  });
+
+  const broadcastState = (): void => {
+    broadcast({ type: "state", state: getState() });
+  };
+
+  const onManualUserMessage = (worker: { id: string; name: string }, text: string): void => {
+    broadcast({
+      type: "silent_context_sync",
+      workerId: worker.id,
+      workerName: worker.name,
+      text,
+      source: "manual_chat",
+    });
+  };
+
+  backend = options.backendFactory
+    ? options.backendFactory({
+        config,
+        db,
+        attentionQueue,
+        summarizer,
+        onStateChanged: broadcastState,
+        onManualUserMessage,
+      })
+    : new PaseoSidecar(config, db, attentionQueue, summarizer, {
+        onStateChanged: broadcastState,
+        onManualUserMessage,
+      });
+
+  const toolExecutor = new OrchestratorToolExecutor({
+    db,
+    attentionQueue,
+    backend,
+    getProjects: () => {
+      if (!options.projectsOverride) {
+        cachedProjects = discoverProjects(config.projectRoots);
+      }
+      return cachedProjects;
+    },
+    onStateChanged: broadcastState,
+  });
+
+  let server: Server<undefined> | null = null;
+  const webDistDir = path.resolve(import.meta.dir, "../../web/dist");
+
+  async function handleClientMessage(
+    ws: ServerWebSocket<unknown>,
+    raw: string | Buffer,
+  ): Promise<void> {
+    let msg: ClientMessage;
+    try {
+      msg = JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8")) as ClientMessage;
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "ping": {
+        ws.send(JSON.stringify({ type: "pong" } satisfies ServerMessage));
+        return;
+      }
+
+      case "set_focus": {
+        if (msg.workerId) {
+          const worker = db.getWorker(msg.workerId);
+          if (!worker) return;
+          db.setFocus(worker.id);
+          attentionQueue.acknowledge(worker.id);
+        } else {
+          db.setFocus(null);
+        }
+        broadcastState();
+        return;
+      }
+
+      case "acknowledge_attention": {
+        attentionQueue.acknowledge(msg.workerId);
+        broadcastState();
+        return;
+      }
+
+      case "turn_boundary": {
+        const decision = attentionQueue.evaluateTurnBoundary();
+        const prompt = buildTurnBoundaryPrompt(decision);
+        broadcastState();
+        if (prompt) {
+          ws.send(
+            JSON.stringify({
+              type: "turn_boundary_decision",
+              decision,
+              prompt,
+            } satisfies ServerMessage),
+          );
+        }
+        return;
+      }
+
+      case "tool_call": {
+        try {
+          const parsedArgs = msg.argumentsJson
+            ? (JSON.parse(msg.argumentsJson) as Record<string, unknown>)
+            : {};
+          const result = await toolExecutor.execute(msg.name, parsedArgs);
+          ws.send(
+            JSON.stringify({
+              type: "tool_result",
+              callId: msg.callId,
+              ok: true,
+              result,
+            } satisfies ServerMessage),
+          );
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              type: "tool_result",
+              callId: msg.callId,
+              ok: false,
+              result: null,
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies ServerMessage),
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    config,
+    db,
+    attentionQueue,
+    backend,
+    toolExecutor,
+    getState,
+    async start() {
+      await backend.start();
+
+      server = Bun.serve<undefined>({
+        hostname: config.host,
+        port: config.port,
+        async fetch(req, srv) {
+          const url = new URL(req.url);
+
+          if (req.method === "OPTIONS") {
+            return new Response(null, { status: 204, headers: corsHeaders() });
+          }
+
+          if (url.pathname === "/ws") {
+            if (srv.upgrade(req, { data: undefined })) {
+              return undefined;
+            }
+            return new Response("WebSocket upgrade failed", { status: 400 });
+          }
+
+          if (url.pathname === "/api/health" && req.method === "GET") {
+            return jsonResponse({
+              ok: true,
+              paseo: backend.getConnectionStatus(),
+              voice: getVoiceProviderStatus(config),
+            });
+          }
+
+          if (url.pathname === "/api/state" && req.method === "GET") {
+            return jsonResponse(getState());
+          }
+
+          if (url.pathname === "/api/voice/session" && req.method === "POST") {
+            try {
+              const body = (await req.json().catch(() => ({}))) as {
+                provider?: string;
+              };
+              const requestedProvider: VoiceProvider | undefined =
+                body.provider === "elevenlabs" || body.provider === "openai"
+                  ? body.provider
+                  : undefined;
+              const session = await createVoiceSession({
+                provider: requestedProvider,
+                config,
+                workers: db.listWorkers(false),
+                focusedWorkerId: db.getFocus().workerId,
+                tools: ORCHESTRATOR_TOOLS,
+              });
+              return jsonResponse(session);
+            } catch (err) {
+              return jsonResponse(
+                { error: err instanceof Error ? err.message : String(err) },
+                500,
+              );
+            }
+          }
+
+          if (url.pathname === "/api/tools/execute" && req.method === "POST") {
+            try {
+              const body = (await req.json()) as {
+                name?: string;
+                arguments?: Record<string, unknown>;
+              };
+              if (!body.name) {
+                return jsonResponse({ error: "Tool name is required" }, 400);
+              }
+              const result = await toolExecutor.execute(body.name, body.arguments ?? {});
+              return jsonResponse({ ok: true, result });
+            } catch (err) {
+              return jsonResponse(
+                { ok: false, error: err instanceof Error ? err.message : String(err) },
+                400,
+              );
+            }
+          }
+
+          if (url.pathname === "/api/focus" && req.method === "POST") {
+            const body = (await req.json()) as { workerId?: string | null };
+            const focus = db.setFocus(body.workerId ?? null);
+            if (body.workerId) attentionQueue.acknowledge(body.workerId);
+            broadcastState();
+            return jsonResponse({ focus });
+          }
+
+          if (url.pathname === "/api/turn-boundary" && req.method === "POST") {
+            const decision = attentionQueue.evaluateTurnBoundary();
+            broadcastState();
+            return jsonResponse({
+              decision,
+              prompt: buildTurnBoundaryPrompt(decision),
+            });
+          }
+
+          if (url.pathname === "/api/workers" && req.method === "POST") {
+            try {
+              const body = (await req.json()) as Record<string, unknown>;
+              const result = await toolExecutor.execute("create_worker", body);
+              return jsonResponse(result, 201);
+            } catch (err) {
+              return jsonResponse(
+                { error: err instanceof Error ? err.message : String(err) },
+                400,
+              );
+            }
+          }
+
+          const workerActionMatch = url.pathname.match(
+            /^\/api\/workers\/([^/]+)\/(dispatch|cancel|archive)$/,
+          );
+          if (workerActionMatch && req.method === "POST") {
+            const workerId = decodeURIComponent(workerActionMatch[1]!);
+            const action = workerActionMatch[2]!;
+            const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+            try {
+              const toolName =
+                action === "dispatch"
+                  ? "dispatch_to_worker"
+                  : action === "cancel"
+                    ? "cancel_worker"
+                    : "archive_worker";
+              const result = await toolExecutor.execute(toolName, {
+                ...body,
+                worker: workerId,
+              });
+              return jsonResponse(result);
+            } catch (err) {
+              return jsonResponse(
+                { error: err instanceof Error ? err.message : String(err) },
+                400,
+              );
+            }
+          }
+
+          // Production static web shell serving when apps/web/dist exists
+          if (fs.existsSync(webDistDir)) {
+            const safeRel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+            const candidate = path.resolve(webDistDir, safeRel);
+            if (candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+              return new Response(Bun.file(candidate));
+            }
+            const indexPath = path.join(webDistDir, "index.html");
+            if (fs.existsSync(indexPath)) {
+              return new Response(Bun.file(indexPath));
+            }
+          }
+
+          return jsonResponse({ error: "Not found" }, 404);
+        },
+        websocket: {
+          open(ws) {
+            sockets.add(ws);
+            ws.send(JSON.stringify({ type: "state", state: getState() } satisfies ServerMessage));
+          },
+          message(ws, message) {
+            void handleClientMessage(ws, message);
+          },
+          close(ws) {
+            sockets.delete(ws);
+          },
+        },
+      });
+
+      return server;
+    },
+    async stop() {
+      server?.stop(true);
+      server = null;
+      await backend.stop();
+      db.close();
+    },
+  };
+}
+
+if (import.meta.main) {
+  loadWorkspaceEnv();
+  const app = createHypersessionApp();
+  const srv = await app.start();
+  console.log(
+    `[hypersession] listening on http://${srv.hostname}:${srv.port} (paseo=${app.config.paseoUrl})`,
+  );
+
+  const shutdown = async (): Promise<void> => {
+    await app.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}

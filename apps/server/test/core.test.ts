@@ -1,0 +1,439 @@
+import { describe, expect, test } from "bun:test";
+import type {
+  DispatchMode,
+  PaseoConnectionStatus,
+  Worker,
+} from "@hypersession/shared";
+import { AttentionQueueService } from "../src/attention-queue.ts";
+import type { ServerConfig } from "../src/config.ts";
+import { HypersessionDb } from "../src/db.ts";
+import { createHypersessionApp } from "../src/index.ts";
+import { OrchestratorToolExecutor } from "../src/orchestrator-tools.ts";
+import type {
+  AnswerQuestionRequest,
+  ArchiveWorkerResult,
+  CreateWorkerRequest,
+  WorkerBackend,
+} from "../src/paseo-sidecar.ts";
+import { TurnSummarizer } from "../src/summarizer.ts";
+import { createVoiceSession } from "../src/voice.ts";
+
+class StubWorkerBackend implements WorkerBackend {
+  dispatches: Array<{ workerId: string; message: string; mode: DispatchMode }> = [];
+  answers: AnswerQuestionRequest[] = [];
+  cancelled: string[] = [];
+  archived: Array<{ workerId: string; force: boolean }> = [];
+
+  constructor(
+    private readonly db: HypersessionDb,
+    private readonly attentionQueue: AttentionQueueService,
+    private readonly onStateChanged: () => void,
+  ) {}
+
+  async start(): Promise<void> {}
+  async stop(): Promise<void> {}
+
+  getConnectionStatus(): PaseoConnectionStatus {
+    return {
+      connected: true,
+      url: "http://127.0.0.1:6767",
+      serverId: "srv-local",
+      error: null,
+    };
+  }
+
+  async createWorker(input: CreateWorkerRequest): Promise<Worker> {
+    const existingOnRepo = this.db
+      .listWorkers(false)
+      .some((w) => w.repoPath === input.repoPath);
+    const useWorktree = input.useWorktree ?? existingOnRepo;
+    const worker = this.db.upsertWorker({
+      paseoAgentId: `paseo-${crypto.randomUUID().slice(0, 8)}`,
+      workspaceId: `ws-${crypto.randomUUID().slice(0, 6)}`,
+      name: input.name,
+      repoPath: input.repoPath,
+      worktreePath: useWorktree ? `/tmp/wt/${input.name}` : null,
+      branchName: useWorktree ? input.branchName ?? `hs/${input.name}` : null,
+      provider: input.provider ?? "omp",
+      status: input.prompt ? "running" : "idle",
+    });
+    this.onStateChanged();
+    return worker;
+  }
+
+  async dispatchToWorker(
+    worker: Worker,
+    message: string,
+    mode: DispatchMode = "steer",
+  ): Promise<void> {
+    this.dispatches.push({ workerId: worker.id, message, mode });
+    this.db.updateWorkerPatch(worker.id, { status: "running", needsFromUser: null });
+    this.attentionQueue.acknowledge(worker.id);
+    this.onStateChanged();
+  }
+
+  async answerWorkerQuestion(input: AnswerQuestionRequest): Promise<void> {
+    this.answers.push(input);
+    this.db.updateWorkerPatch(input.worker.id, {
+      status: "running",
+      pendingQuestion: null,
+      needsFromUser: null,
+    });
+    this.attentionQueue.acknowledge(input.worker.id);
+    this.onStateChanged();
+  }
+
+  async cancelWorker(worker: Worker): Promise<void> {
+    this.cancelled.push(worker.id);
+    this.db.updateWorkerPatch(worker.id, { status: "idle" });
+    this.onStateChanged();
+  }
+
+  async archiveWorker(worker: Worker, force = false): Promise<ArchiveWorkerResult> {
+    this.archived.push({ workerId: worker.id, force });
+    this.db.updateWorkerPatch(worker.id, { status: "archived" });
+    this.attentionQueue.acknowledge(worker.id);
+    if (this.db.getFocus().workerId === worker.id) {
+      this.db.setFocus(null);
+    }
+    this.onStateChanged();
+    return { archived: true };
+  }
+
+  async readWorkerContext(worker: Worker): Promise<string> {
+    return `[assistant] Context for ${worker.name}`;
+  }
+
+  async getWorkerDiff(worker: Worker): Promise<string> {
+    return `diff --git a/${worker.name}.ts b/${worker.name}.ts`;
+  }
+}
+
+describe("AttentionQueueService Turn Boundary", () => {
+  test("auto-focuses and dequeues when exactly one Worker is waiting", () => {
+    const db = new HypersessionDb(":memory:");
+    const queue = new AttentionQueueService(db);
+
+    const wA = db.upsertWorker({
+      paseoAgentId: "agent-a",
+      name: "Agent A",
+      repoPath: "/repo/app",
+      provider: "omp",
+      status: "completed",
+    });
+    const wB = db.upsertWorker({
+      paseoAgentId: "agent-b",
+      name: "Agent B",
+      repoPath: "/repo/app",
+      provider: "omp",
+      status: "idle",
+    });
+    db.setFocus(wB.id);
+
+    queue.enqueue({
+      workerId: wA.id,
+      workerName: wA.name,
+      reason: "completed",
+      summary: "Button implemented and tested.",
+      needsFromUser: "Review button styling.",
+    });
+
+    const decision = queue.evaluateTurnBoundary();
+    expect(decision.kind).toBe("auto_focus");
+    if (decision.kind === "auto_focus") {
+      expect(decision.item.workerId).toBe(wA.id);
+    }
+    expect(db.getFocus().workerId).toBe(wA.id);
+    expect(queue.list()).toHaveLength(0);
+    db.close();
+  });
+
+  test("delivers a Briefing without changing Focus when multiple Workers wait, prioritizing needs_input", () => {
+    const db = new HypersessionDb(":memory:");
+    const queue = new AttentionQueueService(db);
+
+    const wA = db.upsertWorker({
+      paseoAgentId: "agent-a",
+      name: "Agent A",
+      repoPath: "/repo/app",
+      provider: "omp",
+      status: "completed",
+    });
+    const wB = db.upsertWorker({
+      paseoAgentId: "agent-b",
+      name: "Agent B",
+      repoPath: "/repo/app",
+      provider: "omp",
+      status: "idle",
+    });
+    const wC = db.upsertWorker({
+      paseoAgentId: "agent-c",
+      name: "Agent C",
+      repoPath: "/repo/app",
+      provider: "omp",
+      status: "needs_input",
+    });
+    db.setFocus(wB.id);
+
+    queue.enqueue({
+      workerId: wA.id,
+      workerName: wA.name,
+      reason: "completed",
+      summary: "Button done.",
+      needsFromUser: "Review PR diff.",
+    });
+    queue.enqueue({
+      workerId: wC.id,
+      workerName: wC.name,
+      reason: "needs_input",
+      summary: "Clarify OAuth callback path.",
+      needsFromUser: "Pick /auth/callback vs /oauth/callback.",
+    });
+
+    const decision = queue.evaluateTurnBoundary();
+    expect(decision.kind).toBe("briefing");
+    if (decision.kind === "briefing") {
+      expect(decision.items.map((i) => i.workerName)).toEqual(["Agent C", "Agent A"]);
+    }
+    // Focus stays on B until user chooses.
+    expect(db.getFocus().workerId).toBe(wB.id);
+    expect(queue.list()).toHaveLength(2);
+    db.close();
+  });
+});
+
+describe("OrchestratorToolExecutor", () => {
+  test("creates isolated worktrees on same repo, dispatches autonomously, and switches Focus", async () => {
+    const db = new HypersessionDb(":memory:");
+    const queue = new AttentionQueueService(db);
+    const backend = new StubWorkerBackend(db, queue, () => {});
+    const executor = new OrchestratorToolExecutor({
+      db,
+      attentionQueue: queue,
+      backend,
+      getProjects: () => [{ name: "hypersession", path: "/repo/hypersession", isGitRepo: true }],
+      onStateChanged: () => {},
+    });
+
+    const createdA = (await executor.execute("create_worker", {
+      name: "Button",
+      project: "hypersession",
+      prompt: "Build primary button",
+    })) as { worker: Worker };
+    expect(createdA.worker.worktreePath).toBeNull();
+    expect(db.getFocus().workerId).toBe(createdA.worker.id);
+
+    const createdB = (await executor.execute("create_worker", {
+      name: "Auth",
+      project: "hypersession",
+      prompt: "Add OAuth",
+    })) as { worker: Worker };
+    // Second worker on same repo auto-gets a worktree.
+    expect(createdB.worker.worktreePath).not.toBeNull();
+    expect(db.getFocus().workerId).toBe(createdB.worker.id);
+
+    // Dispatch with omitted worker targets focused Worker (Auth) using steer.
+    await executor.execute("dispatch_to_worker", { message: "Use PKCE flow" });
+    expect(backend.dispatches).toEqual([
+      { workerId: createdB.worker.id, message: "Use PKCE flow", mode: "steer" },
+    ]);
+
+    // Switch Focus back to Button acknowledges any queued update.
+    queue.enqueue({
+      workerId: createdA.worker.id,
+      workerName: createdA.worker.name,
+      reason: "completed",
+      summary: "Button done",
+      needsFromUser: "Check padding",
+    });
+    await executor.execute("switch_focus", { worker: "Button" });
+    expect(db.getFocus().workerId).toBe(createdA.worker.id);
+    expect(queue.list()).toHaveLength(0);
+
+    db.close();
+  });
+});
+
+describe("TurnSummarizer", () => {
+  test("uses structured JSON output when API responds and falls back deterministically without key", async () => {
+    const offline = new TurnSummarizer({ apiKey: null, model: "gpt-4.1-mini" });
+    const fallback = await offline.summarize({
+      workerName: "Button",
+      reason: "needs_input",
+      recentMessages: [],
+      pendingQuestionText: "Should the button be blue or green?",
+    });
+    expect(fallback.status).toBe("needs_input");
+    expect(fallback.needsFromUser).toContain("blue or green");
+
+    const online = new TurnSummarizer({
+      apiKey: "test-key",
+      model: "gpt-4.1-mini",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    status: "completed",
+                    summary: "Updated button hover state and added tests.",
+                    needs_from_user: "Inspect the visual hover transition.",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    const structured = await online.summarize({
+      workerName: "Button",
+      reason: "completed",
+      recentMessages: [{ role: "assistant", text: "Done updating hover state." }],
+    });
+    expect(structured.summary).toBe("Updated button hover state and added tests.");
+    expect(structured.needsFromUser).toBe("Inspect the visual hover transition.");
+  });
+});
+
+describe("Voice session providers (ElevenLabs + OpenAI)", () => {
+  const baseConfig: ServerConfig = {
+    port: 0,
+    host: "127.0.0.1",
+    dbPath: ":memory:",
+    voiceProvider: "elevenlabs",
+    elevenLabsApiKey: "xi-test-key",
+    elevenLabsRealtimeModel: "eleven_realtime_v1_max",
+    elevenLabsRealtimeVoice: "brian",
+    elevenLabsLanguage: "fr",
+    elevenLabsApiBaseUrl: "https://api.elevenlabs.io",
+    openAiApiKey: "oa-test-key",
+    openAiRealtimeModel: "gpt-realtime",
+    openAiRealtimeVoice: "marin",
+    summarizerApiUrl: "https://api.openai.com/v1/chat/completions",
+    summarizerApiKey: null,
+    summarizerModel: "gpt-4.1-mini",
+    paseoUrl: "http://127.0.0.1:6767",
+    paseoPassword: null,
+    paseoDefaultProvider: "omp",
+    projectRoots: [],
+    autoApproveTools: true,
+  };
+
+  test("mints ElevenLabs Realtime ephemeral client secret with tools and WebSocket URL", async () => {
+    let seenUrl = "";
+    let seenHeader = "";
+    let seenBody: Record<string, unknown> = {};
+    const session = await createVoiceSession({
+      provider: "elevenlabs",
+      config: baseConfig,
+      workers: [],
+      focusedWorkerId: null,
+      tools: [],
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        seenUrl = String(url);
+        seenHeader = String((init?.headers as Record<string, string>)?.["xi-api-key"] ?? "");
+        seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({ value: "el_ek_test", expires_at: 9999 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    expect(seenUrl).toBe("https://api.elevenlabs.io/v1/convai/realtime/client_secrets");
+    expect(seenHeader).toBe("xi-test-key");
+    expect((seenBody.session as { model?: string })?.model).toBe("eleven_realtime_v1_max");
+    expect(session.provider).toBe("elevenlabs");
+    if (session.provider === "elevenlabs") {
+      expect(session.transport).toBe("websocket");
+      expect(session.wsUrl).toBe("wss://api.elevenlabs.io/v1/convai/realtime");
+      expect(session.clientSecret).toBe("el_ek_test");
+    }
+  });
+
+  test("mints OpenAI Realtime ephemeral client secret when openai provider is selected", async () => {
+    const session = await createVoiceSession({
+      provider: "openai",
+      config: baseConfig,
+      workers: [],
+      focusedWorkerId: null,
+      tools: [],
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ value: "ek_test_secret", expires_at: 9999 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+
+    expect(session.provider).toBe("openai");
+    if (session.provider === "openai") {
+      expect(session.clientSecret).toBe("ek_test_secret");
+    }
+  });
+});
+
+describe("Hypersession HTTP + WS Server", () => {
+  test("serves state and executes tool calls over HTTP", async () => {
+    const testConfig: ServerConfig = {
+      port: 0,
+      host: "127.0.0.1",
+      dbPath: ":memory:",
+      voiceProvider: "elevenlabs",
+      elevenLabsApiKey: "xi-demo",
+      elevenLabsRealtimeModel: "eleven_realtime_v1_max",
+      elevenLabsRealtimeVoice: "brian",
+      elevenLabsLanguage: "fr",
+      elevenLabsApiBaseUrl: "https://api.elevenlabs.io",
+      openAiApiKey: null,
+      openAiRealtimeModel: "gpt-realtime",
+      openAiRealtimeVoice: "marin",
+      summarizerApiUrl: "https://api.openai.com/v1/chat/completions",
+      summarizerApiKey: null,
+      summarizerModel: "gpt-4.1-mini",
+      paseoUrl: "http://127.0.0.1:6767",
+      paseoPassword: null,
+      paseoDefaultProvider: "omp",
+      projectRoots: [],
+      autoApproveTools: true,
+    };
+
+    const app = createHypersessionApp({
+      config: testConfig,
+      projectsOverride: [{ name: "demo", path: "/repo/demo", isGitRepo: true }],
+      backendFactory: ({ db, attentionQueue, onStateChanged }) =>
+        new StubWorkerBackend(db, attentionQueue, onStateChanged),
+    });
+
+    const srv = await app.start();
+    try {
+      const base = `http://${srv.hostname}:${srv.port}`;
+      const health = await fetch(`${base}/api/health`).then((r) => r.json());
+      expect(health).toMatchObject({
+        ok: true,
+        voice: {
+          defaultProvider: "elevenlabs",
+          elevenlabs: { configured: true, model: "eleven_realtime_v1_max", voice: "brian" },
+          openai: { configured: false },
+        },
+      });
+
+      const created = await fetch(`${base}/api/workers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Nav", project: "demo", prompt: "Fix nav" }),
+      });
+      expect(created.status).toBe(201);
+
+      const state = (await fetch(`${base}/api/state`).then((r) => r.json())) as {
+        workers: Worker[];
+        focus: { workerId: string | null };
+      };
+      expect(state.workers).toHaveLength(1);
+      expect(state.focus.workerId).toBe(state.workers[0]!.id);
+    } finally {
+      await app.stop();
+    }
+  });
+});

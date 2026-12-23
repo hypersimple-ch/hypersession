@@ -1,0 +1,21 @@
+{
+  "name": "hypersession",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "bun --filter '*' dev",
+    "dev:server": "bun --filter @hypersession/server dev",
+    "dev:web": "bun --filter @hypersession/web dev",
+    "build": "bun --filter @hypersession/web build",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test",
+    "check": "bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.10",
+    "typescript": "^5.8.2"
+  }
+}
