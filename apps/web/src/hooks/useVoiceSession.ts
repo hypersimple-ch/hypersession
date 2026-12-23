@@ -2,16 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ElevenLabsVoiceSessionResponse,
   OpenAiVoiceSessionResponse,
+  OrchestratorMessage,
   VoiceProvider,
   VoiceSessionResponse,
 } from "@hypersession/shared";
+import { formatToolCallSummary } from "../lib/conversation.ts";
 
 export type VoiceConnectionState = "idle" | "connecting" | "connected" | "error";
+export type VoiceSpeakerState = "user" | "assistant" | null;
 
 export interface UseVoiceSessionOptions {
   defaultProvider?: VoiceProvider;
   executeToolCall: (name: string, argumentsJson: string) => Promise<unknown>;
   onTurnBoundary: () => void;
+  onCommitMessage?: (message: OrchestratorMessage) => void;
 }
 
 export interface VoiceSessionHandle {
@@ -21,12 +25,16 @@ export interface VoiceSessionHandle {
   error: string | null;
   muted: boolean;
   pttActive: boolean;
+  speakingRole: VoiceSpeakerState;
   lastTranscript: string | null;
+  liveMessages: OrchestratorMessage[];
   connect: () => Promise<void>;
   disconnect: () => void;
   toggleMute: () => void;
+  sendTextMessage: (text: string) => boolean;
+  clearLiveMessages: () => void;
   injectSilentContext: (text: string) => void;
-  injectTurnBoundaryPrompt: (prompt: string) => void;
+  injectTurnBoundaryPrompt: (prompt: string, systemLabel?: string | null) => void;
 }
 
 const TARGET_SAMPLE_RATE = 24000;
@@ -121,7 +129,9 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
   const [error, setError] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [pttActive, setPttActive] = useState(false);
+  const [speakingRole, setSpeakingRole] = useState<VoiceSpeakerState>(null);
   const [lastTranscript, setLastTranscript] = useState<string | null>(null);
+  const [liveMessages, setLiveMessages] = useState<OrchestratorMessage[]>([]);
 
   // OpenAI WebRTC refs
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -141,13 +151,54 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
   const streamRef = useRef<MediaStream | null>(null);
   const micEnabledRef = useRef<boolean>(true);
   const silenceTailRemainingRef = useRef<number>(0);
-  const transcriptBufferRef = useRef<string>("");
+  const activeAssistantIdRef = useRef<string | null>(null);
+  const liveMessagesRef = useRef<OrchestratorMessage[]>([]);
+  const providerRef = useRef<VoiceProvider>(provider);
+  providerRef.current = provider;
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+
+  const upsertLiveMessage = useCallback(
+    (
+      id: string,
+      updater: (existing: OrchestratorMessage | undefined) => OrchestratorMessage | null,
+      commit = false,
+    ) => {
+      const prev = liveMessagesRef.current;
+      const idx = prev.findIndex((m) => m.id === id);
+      const existing = idx >= 0 ? prev[idx] : undefined;
+      const updated = updater(existing);
+
+      let next: OrchestratorMessage[];
+      if (updated === null) {
+        if (idx < 0) return;
+        next = [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+      } else if (idx >= 0) {
+        next = [...prev.slice(0, idx), updated, ...prev.slice(idx + 1)];
+      } else {
+        next = [...prev, updated];
+      }
+
+      liveMessagesRef.current = next;
+      setLiveMessages(next);
+
+      if (commit && updated && updated.text.trim()) {
+        optionsRef.current.onCommitMessage?.({ ...updated, streaming: false });
+      }
+    },
+    [],
+  );
+
+  const clearLiveMessages = useCallback(() => {
+    liveMessagesRef.current = [];
+    activeAssistantIdRef.current = null;
+    setLiveMessages([]);
+    setLastTranscript(null);
+  }, []);
 
   useEffect(() => {
     if (!providerUserPicked && options.defaultProvider) {
@@ -223,17 +274,54 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
     }
   }, []);
 
-  const sendRealtimeEvent = useCallback((event: Record<string, unknown>) => {
+  const sendRealtimeEvent = useCallback((event: Record<string, unknown>): boolean => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(event));
-      return;
+      return true;
     }
     const dc = dcRef.current;
     if (dc && dc.readyState === "open") {
       dc.send(JSON.stringify(event));
+      return true;
     }
+    return false;
   }, []);
+
+  const sendTextMessage = useCallback(
+    (rawText: string): boolean => {
+      const text = rawText.trim();
+      if (!text) return false;
+      const sent = sendRealtimeEvent({
+        type: "conversation.item.create",
+        item: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text }],
+        },
+      });
+      if (!sent) return false;
+      sendRealtimeEvent({ type: "response.create" });
+
+      const now = new Date().toISOString();
+      const id = `user_${crypto.randomUUID()}`;
+      upsertLiveMessage(
+        id,
+        () => ({
+          id,
+          role: "user",
+          text,
+          streaming: false,
+          provider: providerRef.current,
+          createdAt: now,
+          updatedAt: now,
+        }),
+        true,
+      );
+      return true;
+    },
+    [sendRealtimeEvent, upsertLiveMessage],
+  );
 
   const injectSilentContext = useCallback(
     (text: string) => {
@@ -250,8 +338,8 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
   );
 
   const injectTurnBoundaryPrompt = useCallback(
-    (prompt: string) => {
-      sendRealtimeEvent({
+    (prompt: string, systemLabel?: string | null) => {
+      const sent = sendRealtimeEvent({
         type: "conversation.item.create",
         item: {
           type: "message",
@@ -259,9 +347,28 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
           content: [{ type: "input_text", text: prompt }],
         },
       });
-      sendRealtimeEvent({ type: "response.create" });
+      if (sent) {
+        sendRealtimeEvent({ type: "response.create" });
+      }
+      if (systemLabel?.trim()) {
+        const now = new Date().toISOString();
+        const id = `sys_${crypto.randomUUID()}`;
+        upsertLiveMessage(
+          id,
+          () => ({
+            id,
+            role: "system",
+            text: systemLabel.trim(),
+            streaming: false,
+            provider: providerRef.current,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          true,
+        );
+      }
     },
-    [sendRealtimeEvent],
+    [sendRealtimeEvent, upsertLiveMessage],
   );
 
   const disconnect = useCallback(() => {
@@ -308,11 +415,25 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
       audioElRef.current.srcObject = null;
     }
 
-    transcriptBufferRef.current = "";
+    // Finalize any in-flight streaming assistant message before disconnecting.
+    const activeId = activeAssistantIdRef.current;
+    if (activeId) {
+      activeAssistantIdRef.current = null;
+      upsertLiveMessage(
+        activeId,
+        (existing) =>
+          existing && existing.text.trim()
+            ? { ...existing, streaming: false, updatedAt: new Date().toISOString() }
+            : null,
+        true,
+      );
+    }
+
     silenceTailRemainingRef.current = 0;
+    setSpeakingRole(null);
     setPttActive(false);
     setStatus("idle");
-  }, [clearTurnBoundaryTimer, stopQueuedPlayback]);
+  }, [clearTurnBoundaryTimer, stopQueuedPlayback, upsertLiveMessage]);
 
   const handleRealtimeEvent = useCallback(
     async (raw: string) => {
@@ -333,8 +454,90 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
 
       // Barge-in: user started speaking, cut queued WebSocket audio playback immediately.
       if (type === "input_audio_buffer.speech_started") {
+        setSpeakingRole("user");
         clearTurnBoundaryTimer();
         stopQueuedPlayback();
+        return;
+      }
+
+      if (type === "input_audio_buffer.speech_stopped") {
+        setSpeakingRole((prev) => (prev === "user" ? null : prev));
+        return;
+      }
+
+      // Reserve user speech turn in chronological order before assistant replies stream.
+      if (type === "input_audio_buffer.committed") {
+        const itemId = typeof event.item_id === "string" ? event.item_id : "";
+        if (itemId) {
+          const now = new Date().toISOString();
+          upsertLiveMessage(itemId, (existing) =>
+            existing ?? {
+              id: itemId,
+              role: "user",
+              text: "",
+              streaming: true,
+              provider: providerRef.current,
+              createdAt: now,
+              updatedAt: now,
+            },
+          );
+        }
+        return;
+      }
+
+      if (
+        type === "conversation.item.input_audio_transcription.delta" &&
+        typeof event.delta === "string"
+      ) {
+        const itemId =
+          typeof event.item_id === "string" && event.item_id
+            ? event.item_id
+            : `user_${crypto.randomUUID()}`;
+        const now = new Date().toISOString();
+        upsertLiveMessage(itemId, (existing) => ({
+          id: itemId,
+          role: "user",
+          text: `${existing?.text ?? ""}${event.delta as string}`,
+          streaming: true,
+          provider: providerRef.current,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        }));
+        return;
+      }
+
+      if (type === "conversation.item.input_audio_transcription.completed") {
+        const itemId =
+          typeof event.item_id === "string" && event.item_id
+            ? event.item_id
+            : `user_${crypto.randomUUID()}`;
+        const transcript = typeof event.transcript === "string" ? event.transcript.trim() : "";
+        const now = new Date().toISOString();
+        if (!transcript) {
+          upsertLiveMessage(itemId, () => null);
+          return;
+        }
+        upsertLiveMessage(
+          itemId,
+          (existing) => ({
+            id: itemId,
+            role: "user",
+            text: transcript,
+            streaming: false,
+            provider: providerRef.current,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          }),
+          true,
+        );
+        return;
+      }
+
+      if (type === "conversation.item.input_audio_transcription.failed") {
+        const itemId = typeof event.item_id === "string" ? event.item_id : "";
+        if (itemId) {
+          upsertLiveMessage(itemId, (existing) => (existing?.text.trim() ? { ...existing, streaming: false } : null));
+        }
         return;
       }
 
@@ -342,27 +545,84 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
         (type === "response.output_audio.delta" || type === "response.audio.delta") &&
         typeof event.delta === "string"
       ) {
+        setSpeakingRole("assistant");
         enqueuePcmPlayback(event.delta);
         return;
       }
 
       if (
         (type === "response.output_audio_transcript.delta" ||
-          type === "response.audio_transcript.delta") &&
+          type === "response.audio_transcript.delta" ||
+          type === "response.output_text.delta" ||
+          type === "response.text.delta") &&
         typeof event.delta === "string"
       ) {
-        transcriptBufferRef.current += event.delta;
-        setLastTranscript(transcriptBufferRef.current);
+        setSpeakingRole("assistant");
+        const eventId =
+          (typeof event.item_id === "string" && event.item_id) ||
+          (typeof event.response_id === "string" && event.response_id) ||
+          activeAssistantIdRef.current ||
+          `asst_${crypto.randomUUID()}`;
+        activeAssistantIdRef.current = eventId;
+        const delta = event.delta;
+        const now = new Date().toISOString();
+        let combined = delta;
+        upsertLiveMessage(eventId, (existing) => {
+          combined = `${existing?.text ?? ""}${delta}`;
+          return {
+            id: eventId,
+            role: "assistant",
+            text: combined,
+            streaming: true,
+            provider: providerRef.current,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          };
+        });
+        setLastTranscript(combined);
         return;
       }
 
       if (
-        (type === "response.output_audio_transcript.done" ||
-          type === "response.audio_transcript.done") &&
-        typeof event.transcript === "string"
+        type === "response.output_audio_transcript.done" ||
+        type === "response.audio_transcript.done" ||
+        type === "response.output_text.done" ||
+        type === "response.text.done"
       ) {
-        transcriptBufferRef.current = "";
-        setLastTranscript(event.transcript);
+        const rawText =
+          typeof event.transcript === "string"
+            ? event.transcript
+            : typeof event.text === "string"
+              ? event.text
+              : "";
+        const finalText = rawText.trim();
+        const eventId =
+          (typeof event.item_id === "string" && event.item_id) ||
+          (typeof event.response_id === "string" && event.response_id) ||
+          activeAssistantIdRef.current ||
+          `asst_${crypto.randomUUID()}`;
+        if (activeAssistantIdRef.current === eventId) {
+          activeAssistantIdRef.current = null;
+        }
+        const now = new Date().toISOString();
+        if (!finalText) {
+          upsertLiveMessage(eventId, () => null);
+          return;
+        }
+        upsertLiveMessage(
+          eventId,
+          (existing) => ({
+            id: eventId,
+            role: "assistant",
+            text: finalText,
+            streaming: false,
+            provider: providerRef.current,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          }),
+          true,
+        );
+        setLastTranscript(finalText);
         return;
       }
 
@@ -372,12 +632,44 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
         const argsJson = typeof event.arguments === "string" ? event.arguments : "{}";
         if (!callId || !name) return;
 
+        const toolMsgId = `tool_${callId}`;
+        const startedAt = new Date().toISOString();
+        upsertLiveMessage(toolMsgId, () => ({
+          id: toolMsgId,
+          role: "tool",
+          text: formatToolCallSummary(name, argsJson),
+          toolName: name,
+          toolOk: null,
+          streaming: true,
+          provider: providerRef.current,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        }));
+
         let output: unknown;
+        let toolError: string | undefined;
         try {
           output = await optionsRef.current.executeToolCall(name, argsJson);
         } catch (err) {
-          output = { error: err instanceof Error ? err.message : String(err) };
+          toolError = err instanceof Error ? err.message : String(err);
+          output = { error: toolError };
         }
+
+        upsertLiveMessage(
+          toolMsgId,
+          (existing) => ({
+            id: toolMsgId,
+            role: "tool",
+            text: formatToolCallSummary(name, argsJson, toolError),
+            toolName: name,
+            toolOk: !toolError,
+            streaming: false,
+            provider: providerRef.current,
+            createdAt: existing?.createdAt ?? startedAt,
+            updatedAt: new Date().toISOString(),
+          }),
+          true,
+        );
 
         sendRealtimeEvent({
           type: "conversation.item.create",
@@ -392,6 +684,22 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
       }
 
       if (type === "response.done") {
+        setSpeakingRole((prev) => (prev === "assistant" ? null : prev));
+
+        // Finalize any interrupted/cancelled assistant turn that didn't emit transcript.done.
+        const pendingId = activeAssistantIdRef.current;
+        if (pendingId) {
+          activeAssistantIdRef.current = null;
+          upsertLiveMessage(
+            pendingId,
+            (existing) =>
+              existing && existing.text.trim()
+                ? { ...existing, streaming: false, updatedAt: new Date().toISOString() }
+                : null,
+            true,
+          );
+        }
+
         const response = event.response as { output?: Array<{ type?: string }> } | undefined;
         const hadToolCall = response?.output?.some((item) => item.type === "function_call");
         if (!hadToolCall) {
@@ -412,7 +720,13 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
         }
       }
     },
-    [clearTurnBoundaryTimer, enqueuePcmPlayback, sendRealtimeEvent, stopQueuedPlayback],
+    [
+      clearTurnBoundaryTimer,
+      enqueuePcmPlayback,
+      sendRealtimeEvent,
+      stopQueuedPlayback,
+      upsertLiveMessage,
+    ],
   );
 
   const connectElevenLabs = useCallback(
@@ -642,10 +956,14 @@ export function useVoiceSession(options: UseVoiceSessionOptions): VoiceSessionHa
     error,
     muted,
     pttActive,
+    speakingRole,
     lastTranscript,
+    liveMessages,
     connect,
     disconnect,
     toggleMute,
+    sendTextMessage,
+    clearLiveMessages,
     injectSilentContext,
     injectTurnBoundaryPrompt,
   };

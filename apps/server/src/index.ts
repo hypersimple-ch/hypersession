@@ -6,6 +6,8 @@ import {
   type ClientMessage,
   type ConfiguredProject,
   type HypersessionState,
+  type OrchestratorMessage,
+  type OrchestratorMessageRole,
   type ServerMessage,
   type VoiceProvider,
 } from "@hypersession/shared";
@@ -45,8 +47,36 @@ export interface CreateAppOptions {
 function corsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  };
+}
+
+const VALID_CONVERSATION_ROLES: Record<OrchestratorMessageRole, true> = {
+  user: true,
+  assistant: true,
+  tool: true,
+  system: true,
+};
+
+function normalizeIncomingConversationMessage(
+  raw: Partial<OrchestratorMessage> | undefined,
+): Omit<OrchestratorMessage, "streaming"> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  const text = typeof raw.text === "string" ? raw.text.trim() : "";
+  const role = raw.role;
+  if (!id || !text || !role || !VALID_CONVERSATION_ROLES[role]) return null;
+  const now = new Date().toISOString();
+  return {
+    id,
+    role,
+    text,
+    toolName: typeof raw.toolName === "string" ? raw.toolName : null,
+    toolOk: typeof raw.toolOk === "boolean" ? raw.toolOk : null,
+    provider: raw.provider === "elevenlabs" || raw.provider === "openai" ? raw.provider : null,
+    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now,
   };
 }
 
@@ -92,6 +122,7 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
     focus: db.getFocus(),
     workers: db.listWorkers(false),
     attentionQueue: attentionQueue.list(),
+    conversation: db.listConversationMessages(),
     paseo: backend.getConnectionStatus(),
     voice: getVoiceProviderStatus(config),
     projects: cachedProjects,
@@ -99,6 +130,13 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
 
   const broadcastState = (): void => {
     broadcast({ type: "state", state: getState() });
+  };
+
+  const broadcastConversation = (): void => {
+    broadcast({
+      type: "conversation_updated",
+      conversation: db.listConversationMessages(),
+    });
   };
 
   const onManualUserMessage = (worker: { id: string; name: string }, text: string): void => {
@@ -174,6 +212,20 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
       case "acknowledge_attention": {
         attentionQueue.acknowledge(msg.workerId);
         broadcastState();
+        return;
+      }
+
+      case "upsert_conversation_message": {
+        const normalized = normalizeIncomingConversationMessage(msg.message);
+        if (!normalized) return;
+        db.upsertConversationMessage(normalized);
+        broadcastConversation();
+        return;
+      }
+
+      case "clear_conversation": {
+        db.clearConversationMessages();
+        broadcastConversation();
         return;
       }
 
@@ -276,6 +328,30 @@ export function createHypersessionApp(options: CreateAppOptions = {}): Hypersess
                 500,
               );
             }
+          if (url.pathname === "/api/conversation" && req.method === "GET") {
+            return jsonResponse({ conversation: db.listConversationMessages() });
+          }
+
+          if (url.pathname === "/api/conversation" && req.method === "POST") {
+            const body = (await req.json().catch(() => null)) as
+              | Partial<OrchestratorMessage>
+              | null;
+            const normalized = normalizeIncomingConversationMessage(body ?? undefined);
+            if (!normalized) {
+              return jsonResponse(
+                { error: "Valid id, role, and non-empty text are required" },
+                400,
+              );
+            }
+            const saved = db.upsertConversationMessage(normalized);
+            broadcastConversation();
+            return jsonResponse({ message: saved }, 201);
+          }
+
+          if (url.pathname === "/api/conversation" && req.method === "DELETE") {
+            db.clearConversationMessages();
+            broadcastConversation();
+            return jsonResponse({ ok: true, conversation: [] });
           }
 
           if (url.pathname === "/api/voice/session" && req.method === "POST") {

@@ -410,8 +410,16 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
     }
   });
 
-  test("mints OpenAI Realtime ephemeral client secret when openai provider is selected", async () => {
-    let seenBody: Record<string, unknown> = {};
+  test("mints OpenAI Realtime ephemeral client secret with speed and input audio transcription enabled", async () => {
+    interface OpenAiSessionRequestBody {
+      session?: {
+        audio?: {
+          input?: { transcription?: { model?: string } };
+          output?: { speed?: number };
+        };
+      };
+    }
+    let seenBody: OpenAiSessionRequestBody = {};
     const session = await createVoiceSession({
       provider: "openai",
       config: baseConfig,
@@ -419,7 +427,7 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
       focusedWorkerId: null,
       tools: [],
       fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
-        seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenBody = JSON.parse(String(init?.body ?? "{}")) as OpenAiSessionRequestBody;
         return new Response(JSON.stringify({ value: "ek_test_secret", expires_at: 9999 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -440,6 +448,7 @@ describe("Voice session providers (ElevenLabs + OpenAI)", () => {
     if (session.provider === "openai") {
       expect(session.clientSecret).toBe("ek_test_secret");
     }
+    expect(seenBody.session?.audio?.input?.transcription?.model).toBe("gpt-4o-mini-transcribe");
   });
 });
 
@@ -511,9 +520,65 @@ describe("Hypersession HTTP + WS Server", () => {
       const state = (await fetch(`${base}/api/state`).then((r) => r.json())) as {
         workers: Worker[];
         focus: { workerId: string | null };
+        conversation: Array<{ id: string; role: string; text: string }>;
       };
       expect(state.workers).toHaveLength(1);
       expect(state.focus.workerId).toBe(state.workers[0]!.id);
+      expect(state.conversation).toEqual([]);
+
+      // Persist user + assistant + tool turns and verify chronological order and upsert preservation
+      const postUser = await fetch(`${base}/api/conversation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: "item-1",
+          role: "user",
+          text: "Lance un worker sur demo",
+          createdAt: "2026-12-24T10:00:00.000Z",
+          updatedAt: "2026-12-24T10:00:00.000Z",
+        }),
+      });
+      expect(postUser.status).toBe(201);
+
+      const postAssistant = await fetch(`${base}/api/conversation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: "item-2",
+          role: "assistant",
+          text: "Je lance le worker Nav sur demo.",
+          createdAt: "2026-12-24T10:00:02.000Z",
+          updatedAt: "2026-12-24T10:00:02.000Z",
+        }),
+      });
+      expect(postAssistant.status).toBe(201);
+
+      // Update existing message should preserve original createdAt
+      await fetch(`${base}/api/conversation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: "item-1",
+          role: "user",
+          text: "Lance un worker sur demo s'il te plaît",
+          createdAt: "2026-12-24T10:00:05.000Z",
+          updatedAt: "2026-12-24T10:00:05.000Z",
+        }),
+      });
+
+      const convResp = (await fetch(`${base}/api/conversation`).then((r) => r.json())) as {
+        conversation: Array<{ id: string; role: string; text: string; createdAt: string }>;
+      };
+      expect(convResp.conversation.map((m) => m.id)).toEqual(["item-1", "item-2"]);
+      expect(convResp.conversation[0]!.text).toBe("Lance un worker sur demo s'il te plaît");
+      expect(convResp.conversation[0]!.createdAt).toBe("2026-12-24T10:00:00.000Z");
+
+      const cleared = await fetch(`${base}/api/conversation`, { method: "DELETE" });
+      expect(cleared.status).toBe(200);
+      const afterClear = (await fetch(`${base}/api/conversation`).then((r) => r.json())) as {
+        conversation: unknown[];
+      };
+      expect(afterClear.conversation).toEqual([]);
     } finally {
       await app.stop();
     }

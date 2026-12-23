@@ -195,6 +195,9 @@ export async function createOpenAiVoiceSession(params: {
         instructions,
         audio: {
           input: {
+            transcription: {
+              model: "gpt-4o-mini-transcribe",
+            },
             turn_detection: {
               type: "semantic_vad",
             },
