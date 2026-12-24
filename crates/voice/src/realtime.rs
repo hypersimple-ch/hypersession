@@ -745,6 +745,50 @@ impl RealtimeVoiceEngine {
         }
     }
 
+    /// Sends a user/system prompt that triggers a spoken response (`response.create`),
+    /// waking from standby if disconnected or queueing for wake if not yet connected.
+    pub async fn send_user_text_and_respond(&mut self, text: &str) -> Result<(), VoiceError> {
+        self.last_activity_at = Instant::now();
+        if let Some(conn) = &mut self.conn {
+            conn.send_user_text_and_respond(text).await
+        } else {
+            self.queues.pending_text_messages.push_back(text.to_string());
+            Ok(())
+        }
+    }
+
+    /// Sends a Turn Boundary announcement (`[TURN_BOUNDARY:AUTO_FOCUS]` or
+    /// `[TURN_BOUNDARY:BRIEFING]`), waking from standby if disconnected.
+    pub async fn send_turn_boundary_prompt(&mut self, prompt: &str) -> Result<(), VoiceError> {
+        self.last_activity_at = Instant::now();
+        if let Some(conn) = &mut self.conn {
+            conn.send_user_text_and_respond(prompt).await
+        } else {
+            self.queues.pending_turn_boundary_prompt = Some(prompt.to_string());
+            self.wake(WakeReason::PendingAttention).await?;
+            Ok(())
+        }
+    }
+
+    pub fn has_api_key(&self, provider: VoiceProvider) -> bool {
+        match provider {
+            VoiceProvider::Elevenlabs => self
+                .elevenlabs_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            VoiceProvider::Openai => self
+                .openai_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn has_active_api_key(&self) -> bool {
+        self.has_api_key(self.active_provider)
+    }
+
     pub async fn send_tool_output(
         &mut self,
         call_id: &str,

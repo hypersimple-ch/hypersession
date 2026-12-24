@@ -1090,6 +1090,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "futures-util",
  "hypersession-core",
  "hypersession-terminal",
  "hypersession-voice",
@@ -1098,6 +1099,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "uuid",
 ]

@@ -7,9 +7,108 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnField {
+    Project,
+    Cli,
+    Prompt,
+}
+
+impl SpawnField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Project => Self::Cli,
+            Self::Cli => Self::Prompt,
+            Self::Prompt => Self::Project,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Project => Self::Prompt,
+            Self::Cli => Self::Project,
+            Self::Prompt => Self::Cli,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnForm {
+    pub project: String,
+    pub cli: String,
+    pub prompt: String,
+    pub active_field: SpawnField,
+}
+
+impl Default for SpawnForm {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            cli: "omp".to_string(),
+            prompt: String::new(),
+            active_field: SpawnField::Project,
+        }
+    }
+}
+
+impl SpawnForm {
+    pub fn active_value_mut(&mut self) -> &mut String {
+        match self.active_field {
+            SpawnField::Project => &mut self.project,
+            SpawnField::Cli => &mut self.cli,
+            SpawnField::Prompt => &mut self.prompt,
+        }
+    }
+
+    pub fn toggle_cli(&mut self) {
+        self.cli = if self.cli == "omp" {
+            "agy".to_string()
+        } else {
+            "omp".to_string()
+        };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnKeyOutcome {
+    Continue,
+    Cancel,
+    Submit(SpawnForm),
+}
+
+pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOutcome {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => SpawnKeyOutcome::Cancel,
+        (KeyCode::Enter, _) => SpawnKeyOutcome::Submit(form.clone()),
+        (KeyCode::Tab, _) => {
+            form.active_field = form.active_field.next();
+            SpawnKeyOutcome::Continue
+        }
+        (KeyCode::BackTab, _) => {
+            form.active_field = form.active_field.prev();
+            SpawnKeyOutcome::Continue
+        }
+        (KeyCode::Backspace, _) => {
+            form.active_value_mut().pop();
+            SpawnKeyOutcome::Continue
+        }
+        (KeyCode::Char(' '), _) if form.active_field == SpawnField::Cli => {
+            form.toggle_cli();
+            SpawnKeyOutcome::Continue
+        }
+        (KeyCode::Char(c), m) if m == KeyModifiers::NONE || m == KeyModifiers::SHIFT => {
+            form.active_value_mut().push(c);
+            SpawnKeyOutcome::Continue
+        }
+        _ => SpawnKeyOutcome::Continue,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TuiState {
     pub selected_worker_index: usize,
+    pub spawn_form: Option<SpawnForm>,
+    pub status_notice: Option<String>,
 }
 
 impl TuiState {
@@ -57,6 +156,9 @@ pub enum KeyAction {
     SelectPrevWorker,
     SelectNextWorker,
     FocusSelectedWorker,
+    OpenSpawnPrompt,
+    AcknowledgeAttention,
+    PttSpace,
     Ctl(CtlRequest),
     Quit,
 }
@@ -66,9 +168,13 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         (KeyCode::Char('q'), KeyModifiers::NONE)
         | (KeyCode::Char('c'), KeyModifiers::CONTROL) => KeyAction::Quit,
         (KeyCode::Char('m'), KeyModifiers::NONE) => KeyAction::Ctl(CtlRequest::ToggleMute),
+        (KeyCode::Char('v'), KeyModifiers::NONE) => KeyAction::Ctl(CtlRequest::ToggleVoice),
+        (KeyCode::Char(' '), KeyModifiers::NONE) => KeyAction::PttSpace,
         (KeyCode::Char('p'), KeyModifiers::NONE) => {
             KeyAction::Ctl(CtlRequest::SwitchProvider { provider: None })
         }
+        (KeyCode::Char('n'), KeyModifiers::NONE) => KeyAction::OpenSpawnPrompt,
+        (KeyCode::Char('a'), KeyModifiers::NONE) => KeyAction::AcknowledgeAttention,
         (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevWorker,
         (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
             KeyAction::SelectNextWorker
@@ -109,11 +215,66 @@ pub fn render_snapshot_with_state(
     render_attention_pane(frame, middle[1], snapshot);
     render_orchestrator_pane(frame, chunks[2], snapshot);
 
-    let footer = Paragraph::new(
-        " j/k ↑/↓: select | Enter: focus | m: toggle mute | p: switch provider | q / Ctrl+C: quit ",
-    )
-    .style(Style::default().fg(Color::DarkGray));
+    let footer_text = if state.spawn_form.is_some() {
+        " Tab: field | Space(CLI): omp/agy | Enter: spawn | Esc: cancel ".to_string()
+    } else if let Some(note) = &state.status_notice {
+        format!(" {note} ")
+    } else {
+        " j/k: select | Enter: focus | n: spawn | a: ack | m: mute | Space: PTT | v: voice | p: provider | q: quit "
+            .to_string()
+    };
+    let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, chunks[3]);
+
+    if let Some(form) = &state.spawn_form {
+        render_spawn_modal(frame, form);
+    }
+}
+
+fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
+    let area = frame.area();
+    let popup_w = area.width.saturating_sub(8).clamp(24, 68);
+    let popup_h = 7u16.min(area.height);
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = ratatui::layout::Rect::new(x, y, popup_w, popup_h);
+
+    let mark = |field: SpawnField, label: &str, value: &str| {
+        let active = form.active_field == field;
+        let prefix = if active { "> " } else { "  " };
+        let style = if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        Line::from(vec![
+            Span::styled(format!("{prefix}{label}: "), style),
+            Span::raw(value.to_string()),
+        ])
+    };
+
+    let lines = vec![
+        mark(SpawnField::Project, "Project", &form.project),
+        mark(SpawnField::Cli, "CLI", &form.cli),
+        mark(SpawnField::Prompt, "Prompt", &form.prompt),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter: spawn | Esc: cancel | Tab: next field",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Quick Spawn Worker"),
+        );
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    frame.render_widget(modal, rect);
 }
 
 fn render_status_bar(frame: &mut Frame<'_>, area: ratatui::layout::Rect, snapshot: &RuntimeSnapshot) {
