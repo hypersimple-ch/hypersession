@@ -53,7 +53,7 @@ Match the user's spoken language (French or English)."
    - Never interrupt mid-topic for background updates.\n\
    - `[TURN_BOUNDARY:AUTO_FOCUS]`: Focus already switched; state update + blocker in 1 short sentence.\n\
    - `[TURN_BOUNDARY:BRIEFING]`: Focus unchanged; 1 short phrase per waiting Worker (name + need), then ask in 3–5 words which to focus, then call `switch_focus`.\n\
-7. Creating a Worker & model selection: if user did NOT specify a model, ask in 3–5 words which model they want (calling `list_models` if needed), then pass `model` to `create_worker`. Prefer `useWorktree: true` when repo already has an active Worker."
+7. Creating a Worker: call `create_worker` immediately using configured SQLite defaults (never ask for a model first). Pass optional `baseBranch`, `model`, `provider`, or `name` only when requested. After spawning, confirm concisely with the Worker's name, model, and base branch."
             .to_string(),
     );
 
@@ -253,17 +253,17 @@ pub fn orchestrator_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "create_worker",
-            "description": "Fuzzy-match project, auto-create isolated git worktree when repo shared (or useWorktree: true), spawn Worker, and optionally set Focus. Ask user for model first if unspecified.",
+            "description": "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn immediately using configured SQLite defaults (do not ask for a model first). Returns the created Worker and resolved baseBranch.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Project name or path." },
-                    "name": { "type": "string", "description": "Optional Worker display name." },
-                    "model": { "type": "string", "description": "Model identifier to launch with." },
-                    "provider": { "type": "string", "description": "CLI provider ('agy' or 'omp')." },
+                    "name": { "type": "string", "description": "Optional Worker display name (auto-assigned if omitted)." },
+                    "model": { "type": "string", "description": "Optional model identifier override (defaults to configured SQLite default)." },
+                    "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
                     "prompt": { "type": "string", "description": "Initial task prompt." },
-                    "useWorktree": { "type": "boolean", "description": "Create an isolated git worktree." },
-                    "branchName": { "type": "string", "description": "Optional branch name for worktree." },
+                    "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
+                    "branchName": { "type": "string", "description": "Optional branch name for worktree (defaults to worker/<name>)." },
                     "baseBranch": { "type": "string", "description": "Optional local base branch or ref (defaults to local main, master, then HEAD)." },
                     "focus": { "type": "boolean", "description": "Switch Focus to the new Worker (default true)." }
                 },

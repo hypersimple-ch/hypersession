@@ -415,3 +415,74 @@ async fn all_13_orchestrator_tools_execute_log_and_return_structured_json() {
         .collect();
     assert_eq!(tool_msgs.len(), 15, "expected 13 ok + 2 error tool logs");
 }
+
+#[tokio::test]
+async fn create_worker_tool_applies_live_sqlite_defaults_auto_names_and_returns_base_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    init_git_repo(&repo);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    cfg.project_roots = vec![projects_root.clone()];
+    cfg.default_worker_cli = WorkerCli::Agy;
+    cfg.default_worker_model = Some("gemini-4-neon-high".into());
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    store.save_settings(&cfg).unwrap();
+
+    let transport = Arc::new(MockTransport {
+        sockets: vec!["unix:/tmp/kitty-test".into()],
+        ..Default::default()
+    });
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport.clone(),
+        DiscoveryPaths {
+            proc_root: dir.path().join("proc"),
+            hypersession_workers_dir: dir.path().join("hs-workers"),
+            session_bridge_dir: dir.path().join("session-bridge"),
+        },
+    ));
+    let executor = OrchestratorToolExecutor::new(runtime);
+
+    // First spawn omits name, provider, model, and baseBranch.
+    let r1 = executor
+        .execute("create_worker", &json!({ "project": "alpha", "focus": false }))
+        .await;
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["baseBranch"], "main");
+    assert_eq!(r1["worker"]["name"], "Milou");
+    assert_eq!(r1["worker"]["cli"], "agy");
+    assert_eq!(r1["worker"]["model"], "gemini-4-neon-high");
+    assert_eq!(r1["worker"]["branch_name"], "worker/milou");
+    {
+        let launched = transport.launched.lock().unwrap();
+        assert_eq!(launched[0].3, vec!["agy", "--model", "gemini-4-neon-high"]);
+    }
+
+    // Mutate SQLite defaults live; next tool call picks up omp + claude-opus-5-5 immediately.
+    cfg.default_worker_cli = WorkerCli::Omp;
+    cfg.default_worker_model = Some("anthropic/claude-opus-5-5".into());
+    store.save_settings(&cfg).unwrap();
+
+    let r2 = executor
+        .execute("create_worker", &json!({ "project": "alpha", "focus": false }))
+        .await;
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["baseBranch"], "main");
+    assert_eq!(r2["worker"]["name"], "Paf");
+    assert_eq!(r2["worker"]["cli"], "omp");
+    assert_eq!(r2["worker"]["model"], "anthropic/claude-opus-5-5");
+    assert_eq!(r2["worker"]["branch_name"], "worker/paf");
+    {
+        let launched = transport.launched.lock().unwrap();
+        assert_eq!(
+            launched[1].3,
+            vec!["omp", "--model", "anthropic/claude-opus-5-5"]
+        );
+    }
+}

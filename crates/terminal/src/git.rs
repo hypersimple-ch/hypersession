@@ -210,6 +210,13 @@ pub fn next_worktree_slot_path(repo_path: &Path) -> Result<PathBuf, GitError> {
     }
 }
 
+/// Returns true if the local branch `refs/heads/<branch>` already exists in `repo_path`.
+pub fn branch_exists(repo_path: &Path, branch: &str) -> Result<bool, GitError> {
+    validate_branch_name(branch)?;
+    let ref_name = format!("refs/heads/{branch}");
+    Ok(run_git(repo_path, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok())
+}
+
 /// Resolves the local base ref without ever running `git fetch`.
 /// When `explicit` is provided, verifies it exists locally as a commit.
 /// Otherwise resolves in order: `refs/heads/main`, `refs/heads/master`, `HEAD`.
