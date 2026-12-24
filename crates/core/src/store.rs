@@ -1,0 +1,538 @@
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+
+use crate::{
+    AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
+    TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+};
+
+const FOCUS_KEY: &str = "focused_worker_id";
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("a live worker with the same (cli, pid, proc_start_time) already exists")]
+    DuplicateLiveWorker,
+    #[error("invalid enum value '{value}' in column '{column}'")]
+    InvalidEnum { column: &'static str, value: String },
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("failed to create database directory: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS workers (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_live_unique
+                ON workers (cli, pid, COALESCE(proc_start_time, -1))
+                WHERE status != 'archived';
+
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS attention_queue (
+                id TEXT PRIMARY KEY,
+                worker_id TEXT NOT NULL UNIQUE,
+                worker_name TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                needs_from_user TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS orchestrator_messages (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                tool_name TEXT,
+                tool_ok INTEGER,
+                provider TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn journal_mode(&self) -> Result<String, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn upsert_worker(&self, worker: &Worker) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let pending_json = worker
+            .pending_question
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let res = conn.execute(
+            r#"
+            INSERT INTO workers (
+                id, cli, name, adopted, pid, proc_start_time,
+                kitty_socket, kitty_window_id, session_id, transcript_path,
+                repo_path, worktree_path, branch_name, model, status,
+                last_summary, needs_from_user, pending_question_json,
+                last_turn_source, last_cursor, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                cli = excluded.cli,
+                name = excluded.name,
+                adopted = excluded.adopted,
+                pid = excluded.pid,
+                proc_start_time = excluded.proc_start_time,
+                kitty_socket = excluded.kitty_socket,
+                kitty_window_id = excluded.kitty_window_id,
+                session_id = excluded.session_id,
+                transcript_path = excluded.transcript_path,
+                repo_path = excluded.repo_path,
+                worktree_path = excluded.worktree_path,
+                branch_name = excluded.branch_name,
+                model = excluded.model,
+                status = excluded.status,
+                last_summary = excluded.last_summary,
+                needs_from_user = excluded.needs_from_user,
+                pending_question_json = excluded.pending_question_json,
+                last_turn_source = excluded.last_turn_source,
+                last_cursor = excluded.last_cursor,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                worker.id,
+                worker.cli.as_str(),
+                worker.name,
+                i64::from(worker.adopted),
+                i64::from(worker.pid),
+                worker.proc_start_time.map(|v| v as i64),
+                worker.kitty_socket,
+                worker.kitty_window_id.map(|v| v as i64),
+                worker.session_id,
+                worker
+                    .transcript_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                worker.repo_path.to_string_lossy().into_owned(),
+                worker
+                    .worktree_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                worker.branch_name,
+                worker.model,
+                worker.status.as_str(),
+                worker.last_summary,
+                worker.needs_from_user,
+                pending_json,
+                worker.last_turn_source.map(|s| s.as_str()),
+                worker.last_cursor,
+                worker.created_at,
+                worker.updated_at,
+            ],
+        );
+        match res {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, msg))
+                if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    && msg
+                        .as_deref()
+                        .is_some_and(|m| m.contains("workers.cli") || m.contains("idx_workers_live_unique")) =>
+            {
+                Err(StoreError::DuplicateLiveWorker)
+            }
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
+    pub fn get_worker(&self, id: &str) -> Result<Option<Worker>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, cli, name, adopted, pid, proc_start_time,
+                kitty_socket, kitty_window_id, session_id, transcript_path,
+                repo_path, worktree_path, branch_name, model, status,
+                last_summary, needs_from_user, pending_question_json,
+                last_turn_source, last_cursor, created_at, updated_at
+            FROM workers
+            WHERE id = ?1
+            "#,
+        )?;
+        stmt.query_row(params![id], row_to_worker)
+            .optional()
+            .map_err(Into::into)
+            .and_then(|opt| opt.transpose())
+    }
+
+    pub fn list_workers(&self, include_archived: bool) -> Result<Vec<Worker>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = if include_archived {
+            r#"
+            SELECT
+                id, cli, name, adopted, pid, proc_start_time,
+                kitty_socket, kitty_window_id, session_id, transcript_path,
+                repo_path, worktree_path, branch_name, model, status,
+                last_summary, needs_from_user, pending_question_json,
+                last_turn_source, last_cursor, created_at, updated_at
+            FROM workers
+            ORDER BY created_at ASC, rowid ASC
+            "#
+        } else {
+            r#"
+            SELECT
+                id, cli, name, adopted, pid, proc_start_time,
+                kitty_socket, kitty_window_id, session_id, transcript_path,
+                repo_path, worktree_path, branch_name, model, status,
+                last_summary, needs_from_user, pending_question_json,
+                last_turn_source, last_cursor, created_at, updated_at
+            FROM workers
+            WHERE status != 'archived'
+            ORDER BY created_at ASC, rowid ASC
+            "#
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_worker)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn get_focus(&self) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM state WHERE key = ?1",
+                params![FOCUS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(val)
+    }
+
+    pub fn set_focus(&self, worker_id: Option<&str>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO state (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![FOCUS_KEY, worker_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_attention(&self, item: &AttentionItem) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO attention_queue (
+                id, worker_id, worker_name, reason, summary, needs_from_user, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(worker_id) DO UPDATE SET
+                id = excluded.id,
+                worker_name = excluded.worker_name,
+                reason = excluded.reason,
+                summary = excluded.summary,
+                needs_from_user = excluded.needs_from_user,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                item.id,
+                item.worker_id,
+                item.worker_name,
+                item.reason.as_str(),
+                item.summary,
+                item.needs_from_user,
+                item.created_at,
+                item.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_attention(&self) -> Result<Vec<AttentionItem>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, worker_id, worker_name, reason, summary, needs_from_user, created_at, updated_at
+            FROM attention_queue
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let reason_raw: String = row.get(3)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                reason_raw,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, worker_id, worker_name, reason_raw, summary, needs_from_user, created_at, updated_at) =
+                row?;
+            let reason = AttentionReason::parse(&reason_raw).ok_or(StoreError::InvalidEnum {
+                column: "reason",
+                value: reason_raw,
+            })?;
+            out.push(AttentionItem {
+                id,
+                worker_id,
+                worker_name,
+                reason,
+                summary,
+                needs_from_user,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn remove_attention_for_worker(&self, worker_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let count = conn.execute(
+            "DELETE FROM attention_queue WHERE worker_id = ?1",
+            params![worker_id],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn append_orchestrator_message(
+        &self,
+        msg: &OrchestratorMessage,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO orchestrator_messages (
+                id, role, text, tool_name, tool_ok, provider, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role,
+                text = excluded.text,
+                tool_name = excluded.tool_name,
+                tool_ok = excluded.tool_ok,
+                provider = excluded.provider,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                msg.id,
+                msg.role.as_str(),
+                msg.text,
+                msg.tool_name,
+                msg.tool_ok.map(i64::from),
+                msg.provider.map(|p| p.as_str()),
+                msg.created_at,
+                msg.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` most recent messages ordered oldest to newest.
+    pub fn list_orchestrator_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<OrchestratorMessage>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, role, text, tool_name, tool_ok, provider, created_at, updated_at
+            FROM (
+                SELECT id, role, text, tool_name, tool_ok, provider, created_at, updated_at, rowid
+                FROM orchestrator_messages
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?1
+            )
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, role_raw, text, tool_name, tool_ok, provider_raw, created_at, updated_at) =
+                row?;
+            let role = OrchestratorRole::parse(&role_raw).ok_or(StoreError::InvalidEnum {
+                column: "role",
+                value: role_raw,
+            })?;
+            let provider = match provider_raw {
+                Some(raw) => Some(VoiceProvider::parse(&raw).ok_or(StoreError::InvalidEnum {
+                    column: "provider",
+                    value: raw,
+                })?),
+                None => None,
+            };
+            out.push(OrchestratorMessage {
+                id,
+                role,
+                text,
+                tool_name,
+                tool_ok: tool_ok.map(|v| v != 0),
+                provider,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, StoreError>> {
+    let id: String = row.get(0)?;
+    let cli_raw: String = row.get(1)?;
+    let name: String = row.get(2)?;
+    let adopted: i64 = row.get(3)?;
+    let pid: i64 = row.get(4)?;
+    let proc_start_time: Option<i64> = row.get(5)?;
+    let kitty_socket: Option<String> = row.get(6)?;
+    let kitty_window_id: Option<i64> = row.get(7)?;
+    let session_id: Option<String> = row.get(8)?;
+    let transcript_path: Option<String> = row.get(9)?;
+    let repo_path: String = row.get(10)?;
+    let worktree_path: Option<String> = row.get(11)?;
+    let branch_name: Option<String> = row.get(12)?;
+    let model: Option<String> = row.get(13)?;
+    let status_raw: String = row.get(14)?;
+    let last_summary: Option<String> = row.get(15)?;
+    let needs_from_user: Option<String> = row.get(16)?;
+    let pending_json: Option<String> = row.get(17)?;
+    let last_turn_source_raw: Option<String> = row.get(18)?;
+    let last_cursor: Option<String> = row.get(19)?;
+    let created_at: String = row.get(20)?;
+    let updated_at: String = row.get(21)?;
+
+    let parse = || -> Result<Worker, StoreError> {
+        let cli = WorkerCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
+            column: "cli",
+            value: cli_raw,
+        })?;
+        let status = WorkerStatus::parse(&status_raw).ok_or(StoreError::InvalidEnum {
+            column: "status",
+            value: status_raw,
+        })?;
+        let pending_question: Option<PendingQuestion> = pending_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        let last_turn_source = match last_turn_source_raw {
+            Some(raw) => Some(TurnSource::parse(&raw).ok_or(StoreError::InvalidEnum {
+                column: "last_turn_source",
+                value: raw,
+            })?),
+            None => None,
+        };
+        Ok(Worker {
+            id,
+            cli,
+            name,
+            adopted: adopted != 0,
+            pid: pid as u32,
+            proc_start_time: proc_start_time.map(|v| v as u64),
+            kitty_socket,
+            kitty_window_id: kitty_window_id.map(|v| v as u64),
+            session_id,
+            transcript_path: transcript_path.map(PathBuf::from),
+            repo_path: PathBuf::from(repo_path),
+            worktree_path: worktree_path.map(PathBuf::from),
+            branch_name,
+            model,
+            status,
+            last_summary,
+            needs_from_user,
+            pending_question,
+            last_turn_source,
+            last_cursor,
+            created_at,
+            updated_at,
+        })
+    };
+
+    Ok(parse())
+}

@@ -1,0 +1,7 @@
+[package]
+name = "hypersession-terminal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypersession-core.workspace = true
