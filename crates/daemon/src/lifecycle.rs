@@ -3,17 +3,41 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use hypersession_core::{
-    DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, Worker, WorkerCli, WorkerStatus,
-    discover_projects, resolve_project,
+    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_WORKER_CLI, DiscoveredProject, Worker, WorkerCli,
+    WorkerStatus, discover_projects, resolve_project,
 };
 use hypersession_terminal::{
     CliControlAction, DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, acquire_worktree_from_pool,
-    get_uncommitted_diff, remove_worktree, reset_worktree_branch, slugify_branch_name,
-    validate_branch_name,
+    branch_exists, get_uncommitted_diff, remove_worktree, reset_worktree_branch,
+    resolve_base_branch, slugify_branch_name, validate_branch_name,
 };
 use uuid::Uuid;
 
 use crate::{DaemonError, DaemonRuntime};
+
+/// Curated list of short, memorable non-human fictional character names for auto-named Workers.
+pub const DEFAULT_WORKER_NAMES: &[&str] = &[
+    "Milou",
+    "Paf",
+    "Jack",
+    "Groot",
+    "Stitch",
+    "Totoro",
+    "Gizmo",
+    "Bmo",
+    "Dobby",
+    "Mushu",
+    "Yoda",
+    "Kirby",
+    "Snoopy",
+    "Nemo",
+    "Simba",
+    "Baloo",
+    "Falkor",
+    "Pika",
+    "Toothless",
+    "WallE",
+];
 
 /// Known baseline models for `agy` and `omp` merged with live `omp` IPC discovery.
 const KNOWN_MODELS: &[&str] = &[
@@ -47,9 +71,15 @@ const KNOWN_MODELS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone)]
+pub struct CreatedWorker {
+    pub worker: Worker,
+    pub base_branch: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateWorkerParams {
     pub project: String,
-    pub cli: WorkerCli,
+    pub cli: Option<WorkerCli>,
     pub name: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
@@ -63,7 +93,7 @@ impl Default for CreateWorkerParams {
     fn default() -> Self {
         Self {
             project: String::new(),
-            cli: WorkerCli::Omp,
+            cli: None,
             name: None,
             model: None,
             prompt: None,
@@ -73,6 +103,50 @@ impl Default for CreateWorkerParams {
             focus: true,
         }
     }
+}
+
+fn pick_auto_worker_name(existing_workers: &[Worker]) -> String {
+    let used: HashSet<String> = existing_workers
+        .iter()
+        .map(|w| w.name.trim().to_lowercase())
+        .collect();
+    for candidate in DEFAULT_WORKER_NAMES {
+        if !used.contains(&candidate.to_lowercase()) {
+            return (*candidate).to_string();
+        }
+    }
+    let mut suffix: usize = 2;
+    loop {
+        for base in DEFAULT_WORKER_NAMES {
+            let candidate = format!("{base}-{suffix}");
+            if !used.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+        suffix += 1;
+    }
+}
+
+fn resolve_default_branch_name(repo_path: &Path, worker_name: &str) -> Result<String, DaemonError> {
+    let slug = slugify_branch_name(worker_name);
+    let base = format!("worker/{slug}");
+    if !branch_exists(repo_path, &base)? {
+        return Ok(base);
+    }
+    loop {
+        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let candidate = format!("{base}-{short_id}");
+        if !branch_exists(repo_path, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn format_base_branch(base_ref: &str) -> String {
+    base_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(base_ref)
+        .to_string()
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
@@ -171,6 +245,15 @@ impl DaemonRuntime {
     /// unless `use_worktree == Some(false)`, launches a Kitty tab running `agy` or `omp`,
     /// inserts the Worker in SQLite, and shifts Focus when `params.focus` is true.
     pub async fn create_worker(&self, params: CreateWorkerParams) -> Result<Worker, DaemonError> {
+        self.create_worker_detailed(params).await.map(|c| c.worker)
+    }
+
+    /// Same as [`create_worker`](Self::create_worker), returning the resolved `base_branch`
+    /// alongside the persisted `Worker`.
+    pub async fn create_worker_detailed(
+        &self,
+        params: CreateWorkerParams,
+    ) -> Result<CreatedWorker, DaemonError> {
         let roots = self.project_roots();
         let projects = discover_projects(&roots, DEFAULT_PROJECT_SCAN_DEPTH);
         let project = resolve_project(&params.project, &projects)?;
@@ -182,17 +265,30 @@ impl DaemonRuntime {
             .map(|w| canonical_or_raw(w.worktree_path.as_deref().unwrap_or(&w.repo_path)))
             .collect();
 
-        let use_pool = params.use_worktree.unwrap_or(true);
-        let explicit_name = params
-            .name
+        let explicit_model = params
+            .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let worker_name = explicit_name.clone().unwrap_or_else(|| project.name.clone());
+        let (default_cli, default_model) = if params.cli.is_none() || explicit_model.is_none() {
+            self.store.load_default_worker_settings()?
+        } else {
+            (None, None)
+        };
+        let cli = params.cli.or(default_cli).unwrap_or(DEFAULT_WORKER_CLI);
+        let model = explicit_model.or(default_model);
 
-        let (worktree_path, branch_name, created_new_worktree) = if use_pool {
-            let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let use_pool = params.use_worktree.unwrap_or(true);
+        let worker_name = params
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| pick_auto_worker_name(&existing_workers));
+
+        let (worktree_path, branch_name, base_ref, created_new_worktree) = if use_pool {
             let branch = match params
                 .branch_name
                 .as_deref()
@@ -203,10 +299,7 @@ impl DaemonRuntime {
                     validate_branch_name(explicit)?;
                     explicit.to_string()
                 }
-                None => {
-                    let slug = slugify_branch_name(&worker_name);
-                    format!("worker/{slug}-{short_id}")
-                }
+                None => resolve_default_branch_name(&repo_path, &worker_name)?,
             };
             let acquired = acquire_worktree_from_pool(
                 &repo_path,
@@ -214,10 +307,17 @@ impl DaemonRuntime {
                 &branch,
                 params.base_branch.as_deref(),
             )?;
-            (acquired.worktree_path, Some(acquired.branch), acquired.created_new)
+            (
+                acquired.worktree_path,
+                Some(acquired.branch),
+                acquired.base_ref,
+                acquired.created_new,
+            )
         } else {
-            (None, None, false)
+            let base_ref = resolve_base_branch(&repo_path, params.base_branch.as_deref())?;
+            (None, None, base_ref, false)
         };
+        let base_branch = format_base_branch(&base_ref);
 
         let launch_cwd = worktree_path.as_deref().unwrap_or(&repo_path);
         let sockets = self.transport.discover_sockets().await?;
@@ -227,14 +327,10 @@ impl DaemonRuntime {
             ))
         })?;
 
-        let cmd = build_worker_command(
-            params.cli,
-            params.model.as_deref(),
-            params.prompt.as_deref(),
-        );
+        let cmd = build_worker_command(cli, model.as_deref(), params.prompt.as_deref());
         let window_id = match self
             .transport
-            .launch_tab(&socket, launch_cwd, explicit_name.as_deref(), &cmd)
+            .launch_tab(&socket, launch_cwd, Some(&worker_name), &cmd)
             .await
         {
             Ok(wid) => wid,
@@ -265,7 +361,7 @@ impl DaemonRuntime {
                                 fp.cmdline
                                     .first()
                                     .and_then(|c| Path::new(c).file_name())
-                                    .is_some_and(|n| n.to_string_lossy() == params.cli.as_str())
+                                    .is_some_and(|n| n.to_string_lossy() == cli.as_str())
                             })
                             .map(|fp| fp.pid)
                             .unwrap_or(w.pid)
@@ -274,7 +370,7 @@ impl DaemonRuntime {
             .unwrap_or(0);
 
         let now = Utc::now().to_rfc3339();
-        let id = format!("{}-{}", params.cli.as_str(), Uuid::new_v4().simple());
+        let id = format!("{}-{}", cli.as_str(), Uuid::new_v4().simple());
         let status = if params
             .prompt
             .as_deref()
@@ -287,7 +383,7 @@ impl DaemonRuntime {
 
         let worker = Worker {
             id: id.clone(),
-            cli: params.cli,
+            cli,
             name: worker_name,
             adopted: false,
             pid,
@@ -299,12 +395,7 @@ impl DaemonRuntime {
             repo_path,
             worktree_path,
             branch_name,
-            model: params
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            model,
             status,
             last_summary: None,
             needs_from_user: None,
@@ -324,7 +415,10 @@ impl DaemonRuntime {
         }
 
         self.notify_changed();
-        Ok(worker)
+        Ok(CreatedWorker {
+            worker,
+            base_branch,
+        })
     }
 
     /// Returns concise git status and truncated uncommitted diff for a Worker's worktree/repo.

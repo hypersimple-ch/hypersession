@@ -410,3 +410,63 @@ fn orchestrator_prompt_and_14_tool_schemas_match_contracts() {
     let brief = build_turn_boundary_prompt(&TurnBoundaryDecision::Briefing { items: vec![item] }).unwrap();
     assert!(brief.starts_with("[TURN_BOUNDARY:BRIEFING]"));
 }
+
+#[test]
+fn orchestrator_prompt_and_all_provider_schemas_specify_instant_default_worker_creation() {
+    let instructions = build_orchestrator_instructions(
+        &[],
+        None,
+        &OrchestratorPromptContext::default(),
+    );
+    let lower = instructions.to_lowercase();
+    assert!(
+        !lower.contains("ask in 3–5 words which model"),
+        "instructions must no longer ask for a model before spawning"
+    );
+    assert!(
+        lower.contains("never ask") && lower.contains("model"),
+        "instructions should explicitly tell Orchestrator never to ask for a model first"
+    );
+    assert!(
+        lower.contains("name") && lower.contains("model") && lower.contains("base branch"),
+        "instructions should tell Orchestrator to confirm concisely with name, model, and base branch"
+    );
+    assert!(
+        instructions.contains("baseBranch"),
+        "instructions should mention optional baseBranch"
+    );
+
+    // Check OpenAI schema.
+    let openai_tools = orchestrator_tools();
+    assert_eq!(openai_tools.len(), 14, "no extra global-defaults mutation tool");
+    let openai_cw = openai_tools
+        .iter()
+        .find(|t| t["name"] == "create_worker")
+        .unwrap();
+    let openai_desc = openai_cw["description"].as_str().unwrap().to_lowercase();
+    assert!(!openai_desc.contains("ask user for model"));
+    assert!(openai_desc.contains("default"));
+    assert!(openai_cw["parameters"]["properties"]["baseBranch"].is_object());
+
+    // Check ElevenLabs schema derives from the same definition.
+    let el_tools = elevenlabs_orchestrator_tools();
+    assert_eq!(el_tools.len(), 14);
+    let el_cw = el_tools
+        .iter()
+        .find(|t| t["name"] == "create_worker")
+        .unwrap();
+    assert_eq!(el_cw["description"], openai_cw["description"]);
+    assert!(el_cw["parameters"]["properties"]["baseBranch"].is_object());
+    assert_eq!(el_cw["response_timeout_secs"], 60);
+
+    // Check Gemini schema derives from the same definition.
+    let gemini_tools = hypersession_voice::gemini_orchestrator_tools();
+    let decls = gemini_tools[0]["functionDeclarations"].as_array().unwrap();
+    assert_eq!(decls.len(), 14);
+    let gemini_cw = decls
+        .iter()
+        .find(|t| t["name"] == "create_worker")
+        .unwrap();
+    assert_eq!(gemini_cw["description"], openai_cw["description"]);
+    assert!(gemini_cw["parameters"]["properties"]["baseBranch"].is_object());
+}

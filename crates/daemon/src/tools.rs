@@ -111,9 +111,11 @@ impl OrchestratorToolExecutor {
     async fn create_worker(&self, args: &Value) -> Result<Value, String> {
         let project = req_str(args, "project")?;
         let cli = match opt_str(args, "provider") {
-            Some(raw) => WorkerCli::parse(&raw.to_ascii_lowercase())
-                .ok_or_else(|| format!("invalid provider '{raw}' (expected 'agy' or 'omp')"))?,
-            None => WorkerCli::Omp,
+            Some(raw) => Some(
+                WorkerCli::parse(&raw.to_ascii_lowercase())
+                    .ok_or_else(|| format!("invalid provider '{raw}' (expected 'agy' or 'omp')"))?,
+            ),
+            None => None,
         };
         let params = CreateWorkerParams {
             project: project.to_string(),
@@ -126,12 +128,15 @@ impl OrchestratorToolExecutor {
             base_branch: opt_str(args, "baseBranch").map(str::to_string),
             focus: args.get("focus").and_then(Value::as_bool).unwrap_or(true),
         };
-        let worker = self
+        let created = self
             .runtime
-            .create_worker(params)
+            .create_worker_detailed(params)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({
+            "worker": created.worker,
+            "baseBranch": created.base_branch,
+        }))
     }
 
     async fn dispatch_to_worker(&self, args: &Value) -> Result<Value, String> {

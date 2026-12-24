@@ -318,7 +318,7 @@ async fn run_tui(runtime: Arc<DaemonRuntime>, startup_config: AppConfig) -> Resu
                                             };
                                             let params = CreateWorkerParams {
                                                 project,
-                                                cli: submitted.cli,
+                                                cli: Some(submitted.cli),
                                                 prompt,
                                                 ..Default::default()
                                             };

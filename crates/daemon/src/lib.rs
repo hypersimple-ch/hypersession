@@ -1,6 +1,6 @@
 pub mod lifecycle;
 
-pub use lifecycle::CreateWorkerParams;
+pub use lifecycle::{CreateWorkerParams, CreatedWorker, DEFAULT_WORKER_NAMES};
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

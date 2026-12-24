@@ -534,6 +534,35 @@ impl Store {
             .optional()?;
         Ok(row.map(|opt| opt.as_deref().map(parse_project_roots).unwrap_or_default()))
     }
+
+    /// Reads `default_worker_cli` and `default_worker_model` live from the SQLite `settings` table.
+    /// Returns `Ok((None, None))` when the rows are absent or empty.
+    pub fn load_default_worker_settings(
+        &self,
+    ) -> Result<(Option<WorkerCli>, Option<String>), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let read_opt = |key: &str| -> Result<Option<String>, StoreError> {
+            let row: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(row
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()))
+        };
+        let cli = match read_opt("default_worker_cli")? {
+            Some(raw) => {
+                Some(WorkerCli::parse(&raw).ok_or(ConfigError::InvalidWorkerCli(raw))?)
+            }
+            None => None,
+        };
+        let model = read_opt("default_worker_model")?;
+        Ok((cli, model))
+    }
 }
 
 fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, StoreError>> {

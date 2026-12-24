@@ -300,7 +300,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     let w1 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
-            cli: WorkerCli::Agy,
+            cli: Some(WorkerCli::Agy),
             name: Some("Primary".into()),
             model: Some("gemini-4-neon-high".into()),
             prompt: Some("inspect repo".into()),
@@ -340,7 +340,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     let w2 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("Auth Fix".into()),
             model: Some("claude-sonnet-5-5".into()),
             prompt: Some("fix login".into()),
@@ -412,7 +412,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     let w3 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("Clean Task".into()),
             model: None,
             prompt: None,
@@ -488,7 +488,7 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
     let worker = runtime
         .create_worker(CreateWorkerParams {
             project: "hypersession".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("SlotCheck".into()),
             model: None,
             prompt: None,
@@ -552,7 +552,7 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     let w1 = runtime
         .create_worker(CreateWorkerParams {
             project: "demo".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("First".into()),
             base_branch: Some("feat/base".into()),
             focus: false,
@@ -567,7 +567,7 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     let w2 = runtime
         .create_worker(CreateWorkerParams {
             project: "demo".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("Second".into()),
             focus: false,
             ..Default::default()
@@ -582,7 +582,7 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     let w3 = runtime
         .create_worker(CreateWorkerParams {
             project: "demo".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("Third".into()),
             focus: false,
             ..Default::default()
@@ -614,7 +614,7 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     let w4 = runtime
         .create_worker(CreateWorkerParams {
             project: "demo".into(),
-            cli: WorkerCli::Omp,
+            cli: Some(WorkerCli::Omp),
             name: Some("Reuse".into()),
             focus: false,
             ..Default::default()
@@ -626,4 +626,199 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
         "expected w4 to reuse a retained sibling worktree, got {:?}",
         w4.worktree_path
     );
+}
+
+#[tokio::test]
+async fn create_worker_auto_names_fictional_characters_uses_worker_branch_and_collision_suffix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let repo = projects_root.join("alpha");
+    init_real_repo(&repo);
+    let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+
+    // Pre-create worker/milou so the first auto-named worker (Milou) hits a git branch collision.
+    git(&canonical_repo, &["branch", "worker/milou"]);
+
+    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport.clone());
+
+    // First auto-named worker gets Milou; branch gets a short disambiguating suffix because worker/milou exists.
+    let c1 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c1.worker.name, "Milou");
+    assert_eq!(c1.base_branch, "main");
+    let b1 = c1.worker.branch_name.as_deref().unwrap();
+    assert!(
+        b1.starts_with("worker/milou-") && b1.len() > "worker/milou-".len(),
+        "expected collision suffix on {b1}"
+    );
+
+    // Second auto-named worker gets next unused fictional name (Paf) with clean worker/paf branch.
+    let c2 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c2.worker.name, "Paf");
+    assert_eq!(c2.worker.branch_name.as_deref(), Some("worker/paf"));
+    assert_eq!(c2.base_branch, "main");
+
+    // Case-insensitive collision check: an active worker named "JACK" skips Jack and picks Groot.
+    let mut manual = c2.worker.clone();
+    manual.id = "manual-jack".into();
+    manual.name = "JACK".into();
+    manual.pid = 7777;
+    manual.kitty_window_id = Some(999);
+    manual.worktree_path = Some(tmp.path().join("fake-jack"));
+    store.upsert_worker(&manual).unwrap();
+
+    let c3 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c3.worker.name, "Groot");
+    assert_eq!(c3.worker.branch_name.as_deref(), Some("worker/groot"));
+
+    // Explicit name overrides auto-naming and uses worker/<slug>.
+    let c4 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            name: Some("Custom Bot".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c4.worker.name, "Custom Bot");
+    assert_eq!(c4.worker.branch_name.as_deref(), Some("worker/custom-bot"));
+
+    // Kitty tab titles receive the resolved worker names.
+    let launched = transport.launched.lock().unwrap();
+    assert_eq!(launched[0].title.as_deref(), Some("Milou"));
+    assert_eq!(launched[1].title.as_deref(), Some("Paf"));
+    assert_eq!(launched[2].title.as_deref(), Some("Groot"));
+    assert_eq!(launched[3].title.as_deref(), Some("Custom Bot"));
+}
+
+#[tokio::test]
+async fn create_worker_reads_default_cli_and_model_live_from_sqlite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let repo = projects_root.join("beta");
+    init_real_repo(&repo);
+
+    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root.clone()], transport.clone());
+
+    // Configure initial SQLite defaults: agy + gemini-4-neon-high.
+    let mut cfg = AppConfig::defaults(tmp.path().join("daemon.db"), tmp.path().join("daemon.sock"));
+    cfg.project_roots = vec![projects_root];
+    cfg.default_worker_cli = WorkerCli::Agy;
+    cfg.default_worker_model = Some("gemini-4-neon-high".into());
+    store.save_settings(&cfg).unwrap();
+
+    let w1 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "beta".into(),
+            cli: None,
+            model: None,
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w1.cli, WorkerCli::Agy);
+    assert_eq!(w1.model.as_deref(), Some("gemini-4-neon-high"));
+    {
+        let launched = transport.launched.lock().unwrap();
+        assert_eq!(launched[0].cmd, vec!["agy", "--model", "gemini-4-neon-high"]);
+    }
+
+    // Update defaults live in SQLite without recreating DaemonRuntime.
+    cfg.default_worker_cli = WorkerCli::Omp;
+    cfg.default_worker_model = Some("anthropic/claude-opus-5-5".into());
+    store.save_settings(&cfg).unwrap();
+
+    let w2 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "beta".into(),
+            cli: None,
+            model: None,
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w2.cli, WorkerCli::Omp);
+    assert_eq!(w2.model.as_deref(), Some("anthropic/claude-opus-5-5"));
+    {
+        let launched = transport.launched.lock().unwrap();
+        assert_eq!(launched[1].cmd, vec!["omp", "--model", "anthropic/claude-opus-5-5"]);
+    }
+}
+
+#[tokio::test]
+async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhausted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let repo = projects_root.join("gamma");
+    init_real_repo(&repo);
+
+    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport);
+
+    // Mark every curated default name as occupied by an active non-archived worker.
+    let now = "2026-12-24T00:00:00Z".to_string();
+    for (idx, name) in hypersession_daemon::DEFAULT_WORKER_NAMES.iter().enumerate() {
+        store
+            .upsert_worker(&hypersession_core::Worker {
+                id: format!("occ-{idx}"),
+                cli: WorkerCli::Omp,
+                name: name.to_lowercase(),
+                adopted: false,
+                pid: 8000 + idx as u32,
+                proc_start_time: None,
+                kitty_socket: Some("unix:/tmp/kitty-test".into()),
+                kitty_window_id: Some(800 + idx as u64),
+                session_id: None,
+                transcript_path: None,
+                repo_path: repo.clone(),
+                worktree_path: Some(tmp.path().join(format!("fake-wt-{idx}"))),
+                branch_name: Some(format!("worker/occ-{idx}")),
+                model: None,
+                status: WorkerStatus::Idle,
+                last_summary: None,
+                needs_from_user: None,
+                pending_question: None,
+                last_turn_source: None,
+                last_cursor: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    let w = runtime
+        .create_worker(CreateWorkerParams {
+            project: "gamma".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w.name, "Milou-2");
+    assert_eq!(w.branch_name.as_deref(), Some("worker/milou-2"));
 }
