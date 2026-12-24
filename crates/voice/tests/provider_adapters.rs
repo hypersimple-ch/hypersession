@@ -1,0 +1,815 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_util::{SinkExt, StreamExt};
+use hypersession_core::{ToolSpec, VoiceProvider};
+use hypersession_voice::{
+    ElevenLabsRealtimeModel, GeminiLiveModel, ModelEvent, OpenAiRealtimeModel,
+    ProviderEndpointConfig, RealtimeModel, SessionConfig, SessionUpdateSupport,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+#[derive(Debug, Default)]
+struct ServerState {
+    secret_requests: Vec<CapturedHttpRequest>,
+    ws_connections: Vec<CapturedWsConnection>,
+    ws_client_messages: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedWsConnection {
+    path: String,
+    query: Option<String>,
+    auth_header: Option<String>,
+    subprotocol_header: Option<String>,
+}
+
+struct MockRealtimeServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<ServerState>>,
+    script_tx: mpsc::UnboundedSender<Value>,
+    close_tx: mpsc::UnboundedSender<()>,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl MockRealtimeServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let (script_tx, script_rx) = mpsc::unbounded_channel::<Value>();
+        let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
+        let script_rx = Arc::new(tokio::sync::Mutex::new(script_rx));
+        let close_rx = Arc::new(tokio::sync::Mutex::new(close_rx));
+
+        let state_bg = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state_conn = Arc::clone(&state_bg);
+                let script_rx_conn = Arc::clone(&script_rx);
+                let close_rx_conn = Arc::clone(&close_rx);
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 4096];
+                    let Ok(n) = stream.peek(&mut peek).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let preview = String::from_utf8_lossy(&peek[..n]);
+                    if preview.starts_with("POST ") {
+                        handle_http_post(&mut stream, state_conn).await;
+                    } else if preview.starts_with("GET ") {
+                        handle_ws(stream, state_conn, script_rx_conn, close_rx_conn).await;
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            script_tx,
+            close_tx,
+            _handle: handle,
+        }
+    }
+
+    fn http_base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn ws_url(&self, path: &str) -> String {
+        format!("ws://{}{}", self.addr, path)
+    }
+
+    fn push_event(&self, event: Value) {
+        let _ = self.script_tx.send(event);
+    }
+
+    fn close_ws(&self) {
+        let _ = self.close_tx.send(());
+    }
+}
+
+async fn handle_http_post(stream: &mut TcpStream, state: Arc<Mutex<ServerState>>) {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let Ok(n) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.push((key, val));
+        }
+    }
+
+    while raw.len() < header_end + content_length {
+        let Ok(n) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_bytes = &raw[header_end..(header_end + content_length).min(raw.len())];
+    let body: Value = serde_json::from_slice(body_bytes).unwrap_or(json!({}));
+
+    let secret_value = if path.contains("convai") {
+        "ek_el_adapter_secret"
+    } else {
+        "ek_oai_adapter_secret"
+    };
+
+    state.lock().unwrap().secret_requests.push(CapturedHttpRequest {
+        path,
+        headers,
+        body,
+    });
+
+    let resp_body = json!({
+        "value": secret_value,
+        "expires_at": 1_893_456_000u64
+    })
+    .to_string();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        resp_body.len(),
+        resp_body
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+async fn handle_ws(
+    stream: TcpStream,
+    state: Arc<Mutex<ServerState>>,
+    script_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>>,
+    close_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>>,
+) {
+    let captured = Arc::clone(&state);
+    let callback = move |req: &Request, mut response: Response| {
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().map(str::to_string);
+        let auth_header = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let subprotocol_header = req
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        if subprotocol_header.is_some() {
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", "realtime".parse().unwrap());
+        }
+
+        captured.lock().unwrap().ws_connections.push(CapturedWsConnection {
+            path,
+            query,
+            auth_header,
+            subprotocol_header,
+        });
+        Ok(response)
+    };
+
+    let Ok(ws_stream) = accept_hdr_async(stream, callback).await else {
+        return;
+    };
+    let (mut writer, mut reader) = ws_stream.split();
+
+    loop {
+        let mut srx = script_rx.lock().await;
+        let mut crx = close_rx.lock().await;
+        tokio::select! {
+            Some(ev) = srx.recv() => {
+                drop(crx);
+                drop(srx);
+                if writer.send(Message::Text(ev.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            Some(()) = crx.recv() => {
+                drop(crx);
+                drop(srx);
+                let _ = writer.send(Message::Close(None)).await;
+                break;
+            }
+            msg = reader.next() => {
+                drop(crx);
+                drop(srx);
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            state.lock().unwrap().ws_client_messages.push(val);
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_messages(state: &Arc<Mutex<ServerState>>, min_count: usize) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = state.lock().unwrap().ws_client_messages.clone();
+        if msgs.len() >= min_count {
+            return msgs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {min_count} WS client messages (got {})",
+            msgs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn sample_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "ping_worker".into(),
+            group: "workers.read".into(),
+            description: "Check whether a worker is alive.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "worker": { "type": "string", "description": "Worker id" }
+                },
+                "required": ["worker"]
+            }),
+        },
+        ToolSpec {
+            name: "list_projects".into(),
+            group: "workers.read".into(),
+            description: "List available projects.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+    ]
+}
+
+fn make_cfg(
+    provider: VoiceProvider,
+    base_url: String,
+    ws_url: String,
+    direct_bearer: bool,
+) -> ProviderEndpointConfig {
+    ProviderEndpointConfig {
+        provider,
+        api_key: Some(match provider {
+            VoiceProvider::Openai => "sk_test_oai".into(),
+            VoiceProvider::Elevenlabs => "el_test_key".into(),
+            VoiceProvider::Gemini => "gm_test_key".into(),
+        }),
+        api_base_url: base_url,
+        ws_url_override: Some(ws_url),
+        model: match provider {
+            VoiceProvider::Openai => "gpt-realtime".into(),
+            VoiceProvider::Elevenlabs => "eleven_realtime_v1_max".into(),
+            VoiceProvider::Gemini => "gemini-live-1".into(),
+        },
+        voice: match provider {
+            VoiceProvider::Openai => "marin".into(),
+            VoiceProvider::Elevenlabs => "brian".into(),
+            VoiceProvider::Gemini => "Kore".into(),
+        },
+        language: Some("fr".into()),
+        speed: 1.2,
+        thinking_level: Some("low".into()),
+        openai_direct_bearer: direct_bearer,
+    }
+}
+
+#[tokio::test]
+async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconnects() {
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Openai,
+        server.http_base_url(),
+        server.ws_url("/v1/realtime?model=gpt-realtime"),
+        false,
+    );
+    let model = OpenAiRealtimeModel::new(cfg);
+
+    assert_eq!(model.provider(), VoiceProvider::Openai);
+    assert!(model.has_api_key());
+    assert_eq!(model.update_support(), SessionUpdateSupport::InPlace);
+
+    let session_cfg = SessionConfig {
+        instructions: "Initial prompt.".into(),
+        tools: sample_tools(),
+    };
+    let mut session = model.connect(&session_cfg, false).await.unwrap();
+    assert_eq!(session.provider(), VoiceProvider::Openai);
+    assert_eq!(session.update_support(), SessionUpdateSupport::InPlace);
+
+    // First event is normalized Connected.
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Openai,
+            resumed: false,
+        })
+    );
+
+    // Verify secret minting and initial session.update wire format.
+    let msgs = wait_for_messages(&server.state, 1).await;
+    assert_eq!(msgs[0]["type"], "session.update");
+    assert_eq!(msgs[0]["session"]["instructions"], "Initial prompt.");
+    let tools = msgs[0]["session"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["name"], "ping_worker");
+    assert!(tools[0].get("response_timeout_secs").is_none());
+
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.secret_requests.len(), 1);
+        assert_eq!(st.secret_requests[0].path, "/v1/realtime/client_secrets");
+        assert!(
+            st.secret_requests[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer sk_test_oai")
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(st.ws_connections[0].path, "/v1/realtime");
+        assert_eq!(
+            st.ws_connections[0].auth_header.as_deref(),
+            Some("Bearer ek_oai_adapter_secret")
+        );
+    }
+
+    // Audio, silent context, user text + respond.
+    session.send_audio_pcm16(&[1, 2, 3, 4]).await.unwrap();
+    session.send_silent_context("silent note").await.unwrap();
+    session.send_user_text_and_respond("hello").await.unwrap();
+    let msgs = wait_for_messages(&server.state, 5).await;
+    assert_eq!(msgs[1]["type"], "input_audio_buffer.append");
+    assert_eq!(msgs[1]["audio"], BASE64.encode([1, 2, 3, 4]));
+    assert_eq!(msgs[2]["type"], "conversation.item.create");
+    assert_eq!(msgs[2]["item"]["content"][0]["text"], "silent note");
+    assert_eq!(msgs[3]["type"], "conversation.item.create");
+    assert_eq!(msgs[3]["item"]["content"][0]["text"], "hello");
+    assert_eq!(msgs[4]["type"], "response.create");
+
+    // Tool call request + output + TurnBoundary suppression/emission.
+    server.push_event(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "c1",
+        "name": "ping_worker",
+        "arguments": "{\"worker\":\"w1\"}"
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::ToolCallRequested {
+            call_id: "c1".into(),
+            name: "ping_worker".into(),
+            arguments: json!({ "worker": "w1" }),
+        })
+    );
+    session
+        .send_tool_output("c1", "ping_worker", &json!({ "ok": true }))
+        .await
+        .unwrap();
+    let msgs = wait_for_messages(&server.state, 7).await;
+    assert_eq!(msgs[5]["type"], "conversation.item.create");
+    assert_eq!(msgs[5]["item"]["type"], "function_call_output");
+    assert_eq!(msgs[6]["type"], "response.create");
+
+    server.push_event(json!({
+        "type": "response.done",
+        "response": { "id": "r-tool", "output": [{ "type": "function_call" }] }
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": { "id": "r-final", "output": [{ "type": "message" }] }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Openai,
+            response_id: Some("r-final".into()),
+        })
+    );
+
+    // In-place update_session replaces instructions & active tools.
+    let updated_cfg = SessionConfig {
+        instructions: "Updated prompt.".into(),
+        tools: vec![sample_tools()[1].clone()],
+    };
+    session.update_session(&updated_cfg).await.unwrap();
+    let msgs = wait_for_messages(&server.state, 8).await;
+    assert_eq!(msgs[7]["type"], "session.update");
+    assert_eq!(msgs[7]["session"]["instructions"], "Updated prompt.");
+    assert_eq!(msgs[7]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(msgs[7]["session"]["tools"][0]["name"], "list_projects");
+
+    // Server-initiated close yields Disconnected once, then None.
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Openai,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn openai_adapter_direct_bearer_skips_secret_minting() {
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Openai,
+        server.http_base_url(),
+        server.ws_url("/v1/realtime?model=gpt-realtime"),
+        true,
+    );
+    let model = OpenAiRealtimeModel::new(cfg);
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Direct bearer.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    let _ = wait_for_messages(&server.state, 1).await;
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.secret_requests.is_empty());
+        assert_eq!(
+            st.ws_connections[0].auth_header.as_deref(),
+            Some("Bearer sk_test_oai")
+        );
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disconnects() {
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Elevenlabs,
+        server.http_base_url(),
+        server.ws_url("/v1/convai/realtime"),
+        false,
+    );
+    let model = ElevenLabsRealtimeModel::new(cfg);
+
+    assert_eq!(model.provider(), VoiceProvider::Elevenlabs);
+    assert!(model.has_api_key());
+    assert_eq!(model.update_support(), SessionUpdateSupport::InPlace);
+
+    let session_cfg = SessionConfig {
+        instructions: "EL prompt.".into(),
+        tools: sample_tools(),
+    };
+    let mut session = model.connect(&session_cfg, true).await.unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Elevenlabs,
+            resumed: true,
+        })
+    );
+
+    let msgs = wait_for_messages(&server.state, 1).await;
+    assert_eq!(msgs[0]["type"], "session.update");
+    assert_eq!(msgs[0]["session"]["instructions"], "EL prompt.");
+    let tools = msgs[0]["session"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["response_timeout_secs"], 60);
+    assert_eq!(tools[1]["response_timeout_secs"], 60);
+
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.secret_requests.len(), 1);
+        assert_eq!(
+            st.secret_requests[0].path,
+            "/v1/convai/realtime/client_secrets"
+        );
+        assert!(
+            st.secret_requests[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "xi-api-key" && v == "el_test_key")
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["tools"][0]["response_timeout_secs"],
+            60
+        );
+        assert_eq!(st.ws_connections[0].path, "/v1/convai/realtime");
+        let sub = st.ws_connections[0]
+            .subprotocol_header
+            .as_deref()
+            .unwrap();
+        assert!(sub.contains("openai-insecure-api-key.ek_el_adapter_secret"));
+    }
+
+    // Audio, silent context, tool output, and in-place update_session.
+    session.send_audio_pcm16(&[5, 6, 7, 8]).await.unwrap();
+    session.send_silent_context("bg update").await.unwrap();
+    session
+        .send_tool_output("el-c1", "ping_worker", &json!({ "alive": true }))
+        .await
+        .unwrap();
+    session
+        .update_session(&SessionConfig {
+            instructions: "EL updated.".into(),
+            tools: vec![sample_tools()[0].clone()],
+        })
+        .await
+        .unwrap();
+
+    let msgs = wait_for_messages(&server.state, 6).await;
+    assert_eq!(msgs[1]["type"], "input_audio_buffer.append");
+    assert_eq!(msgs[2]["type"], "conversation.item.create");
+    assert_eq!(msgs[3]["type"], "conversation.item.create");
+    assert_eq!(msgs[3]["item"]["type"], "function_call_output");
+    assert_eq!(msgs[4]["type"], "response.create");
+    assert_eq!(msgs[5]["type"], "session.update");
+    assert_eq!(msgs[5]["session"]["instructions"], "EL updated.");
+    assert_eq!(msgs[5]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(msgs[5]["session"]["tools"][0]["response_timeout_secs"], 60);
+
+    server.push_event(json!({
+        "type": "input_audio_buffer.speech_started"
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio.delta",
+        "delta": BASE64.encode([9u8, 0, 8, 0])
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::SpeechStarted)
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantAudioDelta {
+            pcm16_24k: vec![9, 0, 8, 0],
+        })
+    );
+
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Elevenlabs,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_disconnect() {
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    let model = GeminiLiveModel::new(cfg);
+
+    assert_eq!(model.provider(), VoiceProvider::Gemini);
+    assert!(model.has_api_key());
+    assert_eq!(
+        model.update_support(),
+        SessionUpdateSupport::ReconnectRequired
+    );
+    assert!(!model.update_support().supports_in_place());
+
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Gemini prompt.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        session.update_support(),
+        SessionUpdateSupport::ReconnectRequired
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Gemini,
+            resumed: false,
+        })
+    );
+
+    let msgs = wait_for_messages(&server.state, 1).await;
+    assert_eq!(msgs[0]["setup"]["model"], "models/gemini-live-1");
+    assert_eq!(
+        msgs[0]["setup"]["systemInstruction"]["parts"][0]["text"],
+        "Gemini prompt."
+    );
+    let decls = msgs[0]["setup"]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls[0]["name"], "ping_worker");
+    assert!(decls[0].get("parameters").is_some());
+    assert_eq!(decls[1]["name"], "list_projects");
+    assert!(
+        decls[1].get("parameters").is_none(),
+        "empty properties must be omitted for Gemini functionDeclarations"
+    );
+
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.secret_requests.is_empty());
+        assert_eq!(
+            st.ws_connections[0].path,
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        );
+        assert_eq!(st.ws_connections[0].query.as_deref(), Some("key=gm_test_key"));
+    }
+
+    // In-place update_session MUST return an error for Gemini Live.
+    assert!(
+        session
+            .update_session(&SessionConfig {
+                instructions: "New prompt.".into(),
+                tools: vec![],
+            })
+            .await
+            .is_err()
+    );
+
+    // Audio, silent context, user text + respond.
+    session.send_audio_pcm16(&[10, 20, 30, 40]).await.unwrap();
+    session.send_silent_context("silent gemini").await.unwrap();
+    session.send_user_text_and_respond("status?").await.unwrap();
+
+    let msgs = wait_for_messages(&server.state, 4).await;
+    assert_eq!(
+        msgs[1]["realtimeInput"]["audio"]["mimeType"],
+        "audio/pcm;rate=24000"
+    );
+    assert_eq!(msgs[2]["clientContent"]["turnComplete"], false);
+    assert_eq!(msgs[3]["clientContent"]["turnComplete"], true);
+
+    // Tool call + tool response roundtrip.
+    server.push_event(json!({
+        "toolCall": {
+            "functionCalls": [{
+                "id": "g-fc-1",
+                "name": "ping_worker",
+                "args": { "worker": "w2" }
+            }]
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::ToolCallRequested {
+            call_id: "g-fc-1".into(),
+            name: "ping_worker".into(),
+            arguments: json!({ "worker": "w2" }),
+        })
+    );
+    session
+        .send_tool_output("g-fc-1", "ping_worker", &json!({ "ok": true }))
+        .await
+        .unwrap();
+    let msgs = wait_for_messages(&server.state, 5).await;
+    assert_eq!(msgs[4]["toolResponse"]["functionResponses"][0]["id"], "g-fc-1");
+
+    // IN_PROGRESS suppresses TurnBoundary; IDLE emits TurnBoundary.
+    server.push_event(json!({
+        "serverContent": {
+            "inputTranscription": { "text": "Hi " },
+            "outputTranscription": { "text": "Done." },
+            "modelTurn": {
+                "parts": [{
+                    "inlineData": {
+                        "mimeType": "audio/pcm;rate=24000",
+                        "data": BASE64.encode([1, 2, 3, 4])
+                    }
+                }]
+            },
+            "turnComplete": true,
+            "interactionStatus": "IN_PROGRESS"
+        }
+    }));
+    let mut batch = Vec::new();
+    for _ in 0..5 {
+        batch.push(session.next_event().await.unwrap().unwrap());
+    }
+    assert!(batch.contains(&ModelEvent::UserTranscriptDelta {
+        item_id: None,
+        delta: "Hi ".into(),
+    }));
+    assert!(batch.contains(&ModelEvent::UserTranscriptCompleted {
+        item_id: None,
+        transcript: "Hi".into(),
+    }));
+    assert!(batch.contains(&ModelEvent::AssistantAudioDelta {
+        pcm16_24k: vec![1, 2, 3, 4],
+    }));
+    assert!(batch.contains(&ModelEvent::AssistantTranscriptDelta {
+        delta: "Done.".into(),
+    }));
+    assert!(batch.contains(&ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Done.".into(),
+    }));
+
+    server.push_event(json!({
+        "serverContent": {
+            "turnComplete": true,
+            "interactionStatus": "IDLE"
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Gemini,
+            response_id: None,
+        })
+    );
+
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Gemini,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
+}
