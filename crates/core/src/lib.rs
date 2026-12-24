@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod config;
+pub mod projects;
 pub mod store;
 pub mod summarizer;
 pub mod types;
@@ -9,6 +10,10 @@ pub use attention::{
     preview_turn_boundary,
 };
 pub use config::{AppConfig, ConfigError, default_socket_path, expand_tilde};
+pub use projects::{
+    DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
+    resolve_project,
+};
 pub use store::{Store, StoreError};
 pub use summarizer::{
     SUMMARIZER_SYSTEM_PROMPT, SummaryInput, SummaryResult, TranscriptExcerpt, TurnSummarizer,

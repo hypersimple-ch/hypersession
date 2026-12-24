@@ -1,0 +1,365 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use hypersession_core::{
+    DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, Worker, WorkerCli, WorkerStatus,
+    discover_projects, resolve_project,
+};
+use hypersession_terminal::{
+    DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, create_worktree, get_uncommitted_diff,
+    remove_worktree, sibling_worktree_path, slugify_branch_name, validate_branch_name,
+};
+use uuid::Uuid;
+
+use crate::{DaemonError, DaemonRuntime};
+
+/// Known baseline models for `agy` and `omp` merged with live `omp` IPC discovery.
+const KNOWN_MODELS: &[&str] = &[
+    // agy models
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-low",
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-helium-medium",
+    "gemini-helium-low",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+    // omp aliases
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+];
+
+#[derive(Debug, Clone)]
+pub struct CreateWorkerParams {
+    pub project: String,
+    pub cli: WorkerCli,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub branch_name: Option<String>,
+    pub focus: bool,
+}
+
+impl Default for CreateWorkerParams {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            cli: WorkerCli::Omp,
+            name: None,
+            model: None,
+            prompt: None,
+            use_worktree: None,
+            branch_name: None,
+            focus: true,
+        }
+    }
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn build_worker_command(
+    cli: WorkerCli,
+    model: Option<&str>,
+    prompt: Option<&str>,
+) -> Vec<String> {
+    let mut cmd = vec![cli.as_str().to_string()];
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--model".to_string());
+        cmd.push(m.to_string());
+    }
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        match cli {
+            WorkerCli::Agy => {
+                cmd.push("--prompt-interactive".to_string());
+                cmd.push(p.to_string());
+            }
+            WorkerCli::Omp => {
+                cmd.push(p.to_string());
+            }
+        }
+    }
+    cmd
+}
+
+impl DaemonRuntime {
+    /// Lists configured local git repositories, optionally filtered by a case-insensitive substring query.
+    pub fn list_projects(
+        &self,
+        query: Option<&str>,
+    ) -> Result<Vec<DiscoveredProject>, DaemonError> {
+        let projects = discover_projects(&self.project_roots, DEFAULT_PROJECT_SCAN_DEPTH);
+        let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(projects);
+        };
+        let lower = q.to_lowercase();
+        Ok(projects
+            .into_iter()
+            .filter(|p| {
+                p.name.to_lowercase().contains(&lower)
+                    || p.path.to_string_lossy().to_lowercase().contains(&lower)
+            })
+            .collect())
+    }
+
+    /// Combines live `omp` IPC `list_models` results from active `omp` Workers with the
+    /// known `agy`/`omp` model catalog, deduplicated and optionally filtered by `query`.
+    pub async fn list_models(&self, query: Option<&str>) -> Vec<String> {
+        let mut combined = BTreeSet::new();
+
+        if let Ok(workers) = self.store.list_workers(false) {
+            for worker in workers.into_iter().filter(|w| w.cli == WorkerCli::Omp && w.pid > 0) {
+                if let Ok(resp) = self
+                    .transport
+                    .omp_ipc_request(worker.pid, &OmpIpcRequest::ListModels)
+                    .await
+                    && resp.ok
+                    && let Some(models) = resp.models
+                {
+                    for model in models {
+                        let trimmed = model.trim();
+                        if !trimmed.is_empty() {
+                            combined.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for model in KNOWN_MODELS {
+            combined.insert((*model).to_string());
+        }
+
+        let needle = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        combined
+            .into_iter()
+            .filter(|m| match &needle {
+                Some(q) => m.to_lowercase().contains(q),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Resolves `params.project`, provisions an isolated sibling git worktree when another
+    /// active Worker already uses the same repository (or when `use_worktree == Some(true)`),
+    /// launches a Kitty tab running `agy` or `omp`, inserts the Worker in SQLite, and
+    /// shifts Focus when `params.focus` is true.
+    pub async fn create_worker(&self, params: CreateWorkerParams) -> Result<Worker, DaemonError> {
+        let projects = discover_projects(&self.project_roots, DEFAULT_PROJECT_SCAN_DEPTH);
+        let project = resolve_project(&params.project, &projects)?;
+        let repo_path = canonical_or_raw(&project.path);
+
+        let existing_workers = self.store.list_workers(false)?;
+        let repo_in_use = existing_workers
+            .iter()
+            .any(|w| canonical_or_raw(&w.repo_path) == repo_path);
+
+        let use_worktree = params.use_worktree.unwrap_or(repo_in_use);
+        let explicit_name = params
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let worker_name = explicit_name.clone().unwrap_or_else(|| project.name.clone());
+
+        let (worktree_path, branch_name) = if use_worktree {
+            let short_id = &Uuid::new_v4().simple().to_string()[..6];
+            let branch = match params
+                .branch_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => {
+                    validate_branch_name(explicit)?;
+                    explicit.to_string()
+                }
+                None => {
+                    let slug = slugify_branch_name(&worker_name);
+                    format!("worker/{slug}-{short_id}")
+                }
+            };
+            let wt_target = sibling_worktree_path(&repo_path, &branch);
+            let info = create_worktree(&repo_path, &wt_target, &branch)?;
+            (Some(info.path), Some(info.branch))
+        } else {
+            (None, None)
+        };
+
+        let launch_cwd = worktree_path.as_deref().unwrap_or(&repo_path);
+        let sockets = self.transport.discover_sockets().await?;
+        let socket = sockets.into_iter().next().ok_or_else(|| {
+            DaemonError::Transport(hypersession_terminal::TransportError::SocketUnavailable(
+                "no kitty socket found".to_string(),
+            ))
+        })?;
+
+        let cmd = build_worker_command(
+            params.cli,
+            params.model.as_deref(),
+            params.prompt.as_deref(),
+        );
+        let window_id = match self
+            .transport
+            .launch_tab(&socket, launch_cwd, explicit_name.as_deref(), &cmd)
+            .await
+        {
+            Ok(wid) => wid,
+            Err(err) => {
+                // Clean up newly created empty worktree on launch failure; branch stays intact.
+                if let Some(wt) = &worktree_path {
+                    let _ = remove_worktree(&repo_path, wt, false);
+                }
+                return Err(DaemonError::Transport(err));
+            }
+        };
+
+        // Best-effort lookup of the spawned foreground process PID from Kitty.
+        let pid = self
+            .transport
+            .list_windows(&socket)
+            .await
+            .ok()
+            .and_then(|wins| {
+                wins.into_iter()
+                    .find(|w| w.window_id == window_id)
+                    .map(|w| {
+                        w.foreground_processes
+                            .iter()
+                            .find(|fp| {
+                                fp.cmdline
+                                    .first()
+                                    .and_then(|c| Path::new(c).file_name())
+                                    .is_some_and(|n| n.to_string_lossy() == params.cli.as_str())
+                            })
+                            .map(|fp| fp.pid)
+                            .unwrap_or(w.pid)
+                    })
+            })
+            .unwrap_or(0);
+
+        let now = Utc::now().to_rfc3339();
+        let id = format!("{}-{}", params.cli.as_str(), Uuid::new_v4().simple());
+        let status = if params
+            .prompt
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            WorkerStatus::Running
+        } else {
+            WorkerStatus::Idle
+        };
+
+        let worker = Worker {
+            id: id.clone(),
+            cli: params.cli,
+            name: worker_name,
+            adopted: false,
+            pid,
+            proc_start_time: None,
+            kitty_socket: Some(socket.clone()),
+            kitty_window_id: Some(window_id),
+            session_id: None,
+            transcript_path: None,
+            repo_path,
+            worktree_path,
+            branch_name,
+            model: params
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            status,
+            last_summary: None,
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        self.store.upsert_worker(&worker)?;
+
+        if params.focus {
+            self.store.set_focus(Some(&worker.id))?;
+            let _ = self.store.remove_attention_for_worker(&worker.id)?;
+            self.transport.focus_window(&socket, window_id).await?;
+        }
+
+        self.notify_changed();
+        Ok(worker)
+    }
+
+    /// Returns concise git status and truncated uncommitted diff for a Worker's worktree/repo.
+    pub fn get_worker_diff(
+        &self,
+        worker_id: &str,
+        max_bytes: usize,
+    ) -> Result<String, DaemonError> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+        let target = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+        let budget = if max_bytes == 0 {
+            DEFAULT_DIFF_MAX_BYTES
+        } else {
+            max_bytes
+        };
+        Ok(get_uncommitted_diff(target, budget)?)
+    }
+
+    /// Safely archives a Worker: refuses dirty worktrees unless `force` is true,
+    /// removes the worktree without auto-merging or deleting its branch, marks the
+    /// Worker `Archived` in SQLite, removes any queued Attention item, and clears
+    /// Focus if this Worker was focused.
+    pub async fn archive_worker(&self, worker_id: &str, force: bool) -> Result<Worker, DaemonError> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+
+        if let Some(wt_path) = &worker.worktree_path
+            && wt_path.exists()
+        {
+            remove_worktree(&worker.repo_path, wt_path, force)?;
+        }
+
+        let mut archived = worker;
+        archived.status = WorkerStatus::Archived;
+        archived.pending_question = None;
+        archived.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_worker(&archived)?;
+        let _ = self.store.remove_attention_for_worker(&archived.id)?;
+        if self.store.get_focus()?.as_deref() == Some(archived.id.as_str()) {
+            self.store.set_focus(None)?;
+        }
+        self.notify_changed();
+        Ok(archived)
+    }
+}

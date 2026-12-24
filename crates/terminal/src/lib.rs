@@ -1,12 +1,24 @@
+pub mod adapters;
 pub mod discovery;
+pub mod git;
 pub mod hook;
 pub mod installer;
 pub mod kitty;
 pub mod proc;
+pub mod transcripts;
 pub mod transport;
 
+pub use adapters::{
+    CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    dispatch_omp, list_omp_models,
+};
 pub use discovery::{
     DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,
+};
+pub use git::{
+    DEFAULT_DIFF_MAX_BYTES, GitError, WorktreeInfo, create_worktree, get_uncommitted_diff,
+    is_worktree_dirty, remove_worktree, sibling_worktree_path, slugify_branch_name,
+    validate_branch_name,
 };
 pub use hook::{
     HookEnv, LockedWorkerDescriptor, agy_hook_stdout_json, find_enclosing_agy_process,
@@ -24,6 +36,12 @@ pub use kitty::{
 pub use proc::{
     ProcError, ProcStat, is_pid_alive_with_start_time, parse_proc_stat, read_proc_stat,
     read_proc_stat_from,
+};
+pub use transcripts::{
+    DEFAULT_TAIL_BYTES, TranscriptEntry, TranscriptRole, default_agy_summaries_db_path,
+    default_agy_transcript_path, default_omp_sessions_dir, lookup_agy_conversation_title,
+    omp_cwd_slug, parse_agy_transcript_line, parse_omp_transcript_line, read_agy_transcript_tail,
+    read_omp_transcript_tail, read_tail_lines, read_transcript_tail, resolve_omp_transcript_path,
 };
 pub use transport::{
     KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
