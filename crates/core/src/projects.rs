@@ -42,7 +42,7 @@ pub enum ProjectResolveError {
 }
 
 fn is_git_repo(dir: &Path) -> bool {
-    dir.join(".git").exists()
+    dir.join(".git").is_dir()
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -54,9 +54,21 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
 }
 
 fn project_name(path: &Path) -> String {
-    path.file_name()
+    let dir_name = path
+        .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    if let Some(base) = dir_name.strip_suffix("-main")
+        && !base.is_empty()
+        && let Some(parent_name) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        && parent_name == base
+    {
+        return base.to_string();
+    }
+    dir_name
 }
 
 /// Scans configured `roots` up to `max_depth` for local git repositories,
@@ -104,6 +116,11 @@ fn walk_projects(
             path: resolved,
             is_git_repo: true,
         });
+        return;
+    }
+
+    // Linked git worktrees store `.git` as a file; exclude them and do not descend inside them.
+    if resolved.join(".git").is_file() {
         return;
     }
 

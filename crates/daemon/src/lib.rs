@@ -20,6 +20,7 @@ use hypersession_core::{
 use hypersession_terminal::{
     DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWindowInfo,
     TerminalTransport, TransportError, discover_workers, is_pid_alive_with_start_time,
+    resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -513,6 +514,10 @@ impl DaemonRuntime {
                 }
             } else {
                 let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
+                let (repo_path, worktree_path, branch_name) = match resolve_git_metadata(&item.cwd) {
+                    Some(meta) => (meta.repo_path, meta.worktree_path, meta.branch_name),
+                    None => (item.cwd.clone(), None, None),
+                };
                 let worker = Worker {
                     id: id.clone(),
                     cli: item.cli,
@@ -524,9 +529,9 @@ impl DaemonRuntime {
                     kitty_window_id: item.kitty_window_id,
                     session_id: item.session_id.clone(),
                     transcript_path: None,
-                    repo_path: item.cwd.clone(),
-                    worktree_path: None,
-                    branch_name: None,
+                    repo_path,
+                    worktree_path,
+                    branch_name,
                     model: None,
                     status: item.status,
                     last_summary: None,
