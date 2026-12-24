@@ -10,6 +10,7 @@ use crate::adapters::{
     dispatch_omp,
 };
 use crate::discovery::{DiscoveredWorker, DiscoveryPaths, discover_workers};
+use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
 use crate::questions::{AnswerQuestionResult, answer_agy_question, answer_omp_question};
 use crate::transcripts::{
@@ -179,6 +180,7 @@ pub fn resolve_transcript_path(worker: &Worker) -> Option<PathBuf> {
 pub struct KittyWorkerBackend {
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
+    agy_settings_path: Option<PathBuf>,
 }
 
 impl KittyWorkerBackend {
@@ -186,7 +188,15 @@ impl KittyWorkerBackend {
         Self {
             transport,
             discovery_paths,
+            agy_settings_path: default_agy_settings_path(),
         }
+    }
+
+    /// Overrides the AGY `settings.json` path used to auto-trust new Worker workspaces.
+    /// Pass `None` to disable automatic `trustedWorkspaces` updates.
+    pub fn with_agy_settings_path(mut self, path: Option<PathBuf>) -> Self {
+        self.agy_settings_path = path;
+        self
     }
 
     pub fn transport(&self) -> &Arc<dyn TerminalTransport> {
@@ -264,6 +274,29 @@ impl WorkerBackend for KittyWorkerBackend {
         &self,
         request: &SpawnWorkerRequest,
     ) -> Result<SpawnedWorkerHandle, TransportError> {
+        if request.cli == WorkerCli::Agy
+            && let Some(settings_path) = &self.agy_settings_path
+        {
+            match ensure_agy_workspace_trusted(settings_path, &request.cwd) {
+                Ok(true) => {
+                    debug!(
+                        cwd = %request.cwd.display(),
+                        settings = %settings_path.display(),
+                        "added workspace to agy trustedWorkspaces"
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(
+                        %err,
+                        cwd = %request.cwd.display(),
+                        settings = %settings_path.display(),
+                        "failed to auto-trust workspace in agy settings.json"
+                    );
+                }
+            }
+        }
+
         let sockets = self.transport.discover_sockets().await?;
         let socket = sockets.into_iter().next().ok_or_else(|| {
             TransportError::SocketUnavailable("no kitty socket found".to_string())

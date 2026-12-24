@@ -485,3 +485,52 @@ async fn close_worker_closes_kitty_window_when_present_and_noops_otherwise() {
     backend.close_worker(&without_kitty).await.unwrap();
     assert!(transport.take_calls().is_empty());
 }
+
+#[tokio::test]
+async fn spawn_worker_auto_trusts_agy_workspace_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agy_settings = tmp.path().join("settings.json");
+    let agy_cwd = tmp.path().join("wt-agy");
+    let omp_cwd = tmp.path().join("wt-omp");
+    std::fs::create_dir_all(&agy_cwd).unwrap();
+    std::fs::create_dir_all(&omp_cwd).unwrap();
+
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.sockets.lock().unwrap() = vec!["unix:/tmp/k".to_string()];
+
+    let backend = KittyWorkerBackend::new(transport, DiscoveryPaths::default_paths())
+        .with_agy_settings_path(Some(agy_settings.clone()));
+
+    // Spawning omp must not create/modify AGY settings.json
+    backend
+        .spawn_worker(&SpawnWorkerRequest {
+            cli: WorkerCli::Omp,
+            cwd: omp_cwd,
+            name: Some("omp-worker".into()),
+            model: None,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert!(!agy_settings.exists());
+
+    // Spawning agy adds cwd to trustedWorkspaces
+    backend
+        .spawn_worker(&SpawnWorkerRequest {
+            cli: WorkerCli::Agy,
+            cwd: agy_cwd.clone(),
+            name: Some("agy-worker".into()),
+            model: Some("gemini-pro-orchestrator-neon".into()),
+            prompt: None,
+        })
+        .await
+        .unwrap();
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_settings).unwrap()).unwrap();
+    let canonical_agy = std::fs::canonicalize(&agy_cwd).unwrap();
+    assert_eq!(
+        parsed["trustedWorkspaces"],
+        serde_json::json!([canonical_agy.to_string_lossy()])
+    );
+}

@@ -128,6 +128,86 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     })
 }
 
+/// Returns the default path to AGY's CLI settings file (`~/.gemini/antigravity-cli/settings.json`).
+pub fn default_agy_settings_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| {
+        h.join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json")
+    })
+}
+
+fn normalize_workspace_path(workspace_dir: &Path) -> String {
+    let canonical =
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let rendered = canonical.to_string_lossy();
+    if rendered.len() > 1 {
+        rendered.trim_end_matches('/').to_string()
+    } else {
+        rendered.into_owned()
+    }
+}
+
+/// Idempotently and non-destructively ensures `workspace_dir` is listed in
+/// `trustedWorkspaces` inside AGY's `settings.json`, preserving all other keys.
+/// Returns `Ok(true)` if the file was updated, or `Ok(false)` if already trusted.
+pub fn ensure_agy_workspace_trusted(
+    settings_path: &Path,
+    workspace_dir: &Path,
+) -> Result<bool, InstallError> {
+    let target_dir = normalize_workspace_path(workspace_dir);
+    let mut root: Map<String, Value> = if settings_path.exists() {
+        let raw = std::fs::read_to_string(settings_path).map_err(|source| InstallError::Io {
+            path: settings_path.to_path_buf(),
+            source,
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Map::new()
+        } else {
+            let parsed: Value =
+                serde_json::from_str(trimmed).map_err(|source| InstallError::InvalidJson {
+                    path: settings_path.to_path_buf(),
+                    source,
+                })?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => return Err(InstallError::NotJsonObject(settings_path.to_path_buf())),
+            }
+        }
+    } else {
+        Map::new()
+    };
+
+    let entry = root
+        .entry("trustedWorkspaces".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = match entry {
+        Value::Array(items) => items,
+        _ => {
+            *entry = Value::Array(Vec::new());
+            entry.as_array_mut().expect("just set to array")
+        }
+    };
+
+    let already_trusted = arr.iter().any(|v| v.as_str() == Some(target_dir.as_str()));
+    if already_trusted {
+        return Ok(false);
+    }
+
+    arr.push(Value::String(target_dir));
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root)).map_err(|source| {
+        InstallError::InvalidJson {
+            path: settings_path.to_path_buf(),
+            source,
+        }
+    })?;
+    rendered.push('\n');
+    atomic_write_bytes(settings_path, rendered.as_bytes())?;
+    Ok(true)
+}
+
 /// Idempotently and non-destructively merges `"hypersession"` into `hooks_path`,
 /// preserving `"session-bridge"`, `"session-pins"`, and any other top-level keys.
 pub fn merge_agy_hooks(hooks_path: &Path, hypersession_bin: &str) -> Result<(), InstallError> {

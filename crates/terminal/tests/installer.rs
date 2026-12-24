@@ -80,3 +80,50 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
     assert_eq!(after1, after2);
     assert_eq!(report1, report2);
 }
+
+#[test]
+fn ensure_agy_workspace_trusted_creates_preserves_and_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings_path = tmp.path().join("antigravity-cli").join("settings.json");
+    let ws1 = tmp.path().join("repo-a");
+    let ws2 = tmp.path().join("repo-b");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    // Creates settings.json when missing
+    assert!(hypersession_terminal::ensure_agy_workspace_trusted(&settings_path, &ws1).unwrap());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed["trustedWorkspaces"],
+        serde_json::json!([std::fs::canonicalize(&ws1).unwrap().to_string_lossy()])
+    );
+
+    // Calling again for the same directory is a no-op
+    assert!(!hypersession_terminal::ensure_agy_workspace_trusted(&settings_path, &ws1).unwrap());
+
+    // Preserves unrelated keys when appending a new workspace
+    let existing = serde_json::json!({
+        "model": "Gemini Helium (Medium)",
+        "orchestrator": { "planner": "Gemini Neon (Medium)" },
+        "trustedWorkspaces": [std::fs::canonicalize(&ws1).unwrap().to_string_lossy()],
+    });
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&existing).unwrap(),
+    )
+    .unwrap();
+
+    assert!(hypersession_terminal::ensure_agy_workspace_trusted(&settings_path, &ws2).unwrap());
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(after["model"], "Gemini Helium (Medium)");
+    assert_eq!(after["orchestrator"]["planner"], "Gemini Neon (Medium)");
+    assert_eq!(
+        after["trustedWorkspaces"],
+        serde_json::json!([
+            std::fs::canonicalize(&ws1).unwrap().to_string_lossy(),
+            std::fs::canonicalize(&ws2).unwrap().to_string_lossy(),
+        ])
+    );
+}

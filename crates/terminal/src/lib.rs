@@ -36,8 +36,9 @@ pub use hook::{
 };
 pub use installer::{
     InstallError, InstallOptions, InstallReport, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE,
-    build_hypersession_hooks_group, compositor_keybinding_snippets, install,
-    install_omp_extension, kitty_keybinding_snippets, merge_agy_hooks,
+    build_hypersession_hooks_group, compositor_keybinding_snippets, default_agy_settings_path,
+    ensure_agy_workspace_trusted, install, install_omp_extension, kitty_keybinding_snippets,
+    merge_agy_hooks,
 };
 pub use kitty::{
     KittyOmpTransport, discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,
