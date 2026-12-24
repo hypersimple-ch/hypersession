@@ -21,7 +21,7 @@ pub struct WorkerTarget<'a> {
 }
 
 impl<'a> WorkerTarget<'a> {
-    fn require_kitty(&self) -> Result<(&'a str, u64), TransportError> {
+    pub(crate) fn require_kitty(&self) -> Result<(&'a str, u64), TransportError> {
         match (self.kitty_socket, self.kitty_window_id) {
             (Some(sock), Some(wid)) => Ok((sock, wid)),
             _ => Err(TransportError::SocketUnavailable(format!(
