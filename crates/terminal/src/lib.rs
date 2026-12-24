@@ -5,6 +5,7 @@ pub mod hook;
 pub mod installer;
 pub mod kitty;
 pub mod proc;
+pub mod questions;
 pub mod transcripts;
 pub mod transport;
 
@@ -36,6 +37,11 @@ pub use kitty::{
 pub use proc::{
     ProcError, ProcStat, is_pid_alive_with_start_time, parse_proc_stat, read_proc_stat,
     read_proc_stat_from,
+};
+pub use questions::{
+    AnswerDeliveryMethod, AnswerQuestionResult, MatchedOption, answer_agy_question,
+    answer_omp_question, answer_worker_question_with_cli, is_other_option, match_question_option,
+    screen_shows_question,
 };
 pub use transcripts::{
     DEFAULT_TAIL_BYTES, TranscriptEntry, TranscriptRole, default_agy_summaries_db_path,

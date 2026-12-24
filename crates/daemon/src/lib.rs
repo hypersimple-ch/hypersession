@@ -29,6 +29,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub mod dispatch;
+pub mod questions;
 
 pub use dispatch::WorkerContext;
 
@@ -42,6 +43,8 @@ pub enum DaemonError {
     AlreadyRunning(PathBuf),
     #[error("worker not found: {0}")]
     WorkerNotFound(String),
+    #[error("worker is not awaiting input: {0}")]
+    WorkerNotAwaitingInput(String),
     #[error("failed to connect to control socket {path}: {source}")]
     Connect {
         path: PathBuf,
