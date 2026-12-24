@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use hypersession_core::{AppConfig, Store, WorkerCli, WorkerStatus};
 use hypersession_daemon::{
-    CreateWorkerParams, DaemonError, DaemonRuntime,
+    CreateWorkerParams, DaemonRuntime,
 };
 use hypersession_terminal::{
     DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
@@ -296,7 +296,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport.clone());
 
-    // First worker spawns directly in the repo (no worktree needed).
+    // First worker spawns directly in the clean unoccupied main checkout on a new branch.
     let w1 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
@@ -306,12 +306,14 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
             prompt: Some("inspect repo".into()),
             use_worktree: None,
             branch_name: None,
+            base_branch: None,
             focus: true,
         })
         .await
         .unwrap();
     assert_eq!(w1.repo_path, canonical_repo);
     assert!(w1.worktree_path.is_none());
+    assert!(w1.branch_name.is_some());
     assert_eq!(w1.kitty_window_id, Some(100));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
     assert_eq!(
@@ -334,7 +336,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         assert_eq!(launched[0].socket, "unix:/tmp/kitty-test");
     }
 
-    // Second worker on same repo MUST automatically create an isolated sibling worktree.
+    // Second worker on same repo creates a new sibling slot my-app-1.
     let w2 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
@@ -344,6 +346,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
             prompt: Some("fix login".into()),
             use_worktree: None,
             branch_name: None,
+            base_branch: None,
             focus: false,
         })
         .await
@@ -351,7 +354,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     let wt2 = w2.worktree_path.clone().expect("expected sibling worktree");
     let br2 = w2.branch_name.clone().expect("expected branch name");
     assert!(wt2.exists());
-    assert_ne!(wt2, canonical_repo);
+    assert_eq!(wt2, canonical_repo.parent().unwrap().join("my-app-1"));
     assert!(br2.contains("auth-fix"));
     // focus: false leaves Focus on w1.
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
@@ -376,16 +379,8 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert!(diff.len() <= 300);
     assert!(diff.contains("truncated"));
 
-    // Archiving dirty w2 without force MUST fail and keep worker active.
-    let err = runtime.archive_worker(&w2.id, false).await.unwrap_err();
-    assert!(matches!(err, DaemonError::Git(_)));
-    assert!(wt2.exists());
-    assert_ne!(
-        store.get_worker(&w2.id).unwrap().unwrap().status,
-        WorkerStatus::Archived
-    );
-
-    // Focus w2, queue attention, then force-archive w2.
+    // Focus w2, queue attention, then archive w2 normally:
+    // worktree MUST be retained on disk in the pool and branch preserved untouched.
     runtime.switch_focus(&w2.id).await.unwrap();
     store
         .upsert_attention(&hypersession_core::AttentionItem {
@@ -400,8 +395,8 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         })
         .unwrap();
 
-    runtime.archive_worker(&w2.id, true).await.unwrap();
-    assert!(!wt2.exists());
+    runtime.archive_worker(&w2.id, false).await.unwrap();
+    assert!(wt2.exists(), "worktree must be retained on normal archive");
     assert_eq!(
         store.get_worker(&w2.id).unwrap().unwrap().status,
         WorkerStatus::Archived
@@ -413,8 +408,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert!(git(&canonical_repo, &["branch", "--list", &br2]).contains(&br2));
     assert!(!canonical_repo.join("new_file.txt").exists());
 
-    // Third worker with explicit branch on a clean worktree archives without force
-    // and preserves committed branch work without auto-merging.
+    // Third worker with explicit branch sees dirty retained my-app-1 and creates my-app-2.
     let w3 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),
@@ -424,17 +418,20 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
             prompt: None,
             use_worktree: Some(true),
             branch_name: Some("feat/clean-task".into()),
+            base_branch: None,
             focus: false,
         })
         .await
         .unwrap();
     let wt3 = w3.worktree_path.clone().unwrap();
+    assert_eq!(wt3, canonical_repo.parent().unwrap().join("my-app-2"));
     std::fs::write(wt3.join("clean_only.txt"), "branch commit\n").unwrap();
     git(&wt3, &["add", "clean_only.txt"]);
     git(&wt3, &["commit", "-m", "clean task commit"]);
 
+    // Archiving w3 retains wt3 on disk and preserves its branch without auto-merging.
     runtime.archive_worker(&w3.id, false).await.unwrap();
-    assert!(!wt3.exists());
+    assert!(wt3.exists(), "worktree must be retained on normal archive");
     assert_eq!(
         store.get_worker(&w3.id).unwrap().unwrap().status,
         WorkerStatus::Archived
@@ -497,10 +494,136 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
             prompt: None,
             use_worktree: Some(false),
             branch_name: None,
+            base_branch: None,
             focus: false,
         })
         .await
         .unwrap();
     assert_eq!(worker.repo_path, canonical_main);
     assert!(worker.worktree_path.is_none());
+}
+
+#[tokio::test]
+async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_reconcile_and_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let proj_parent = projects_root.join("demo");
+    let main_repo = proj_parent.join("demo-main");
+    init_real_repo(&main_repo);
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_parent = std::fs::canonicalize(&proj_parent).unwrap();
+
+    // Add a feature commit on a separate branch for explicit baseBranch verification.
+    git(&main_repo, &["checkout", "-b", "feat/base"]);
+    std::fs::write(main_repo.join("base.txt"), "from feat/base\n").unwrap();
+    git(&main_repo, &["add", "base.txt"]);
+    git(&main_repo, &["commit", "-m", "feat base"]);
+    git(&main_repo, &["checkout", "main"]);
+
+    // External worktree outside parent dir (must be ignored by pool).
+    let ext_wt = tmp.path().join(".paseo").join("worktrees").join("demo-ext");
+    std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
+    git(
+        &main_repo,
+        &["worktree", "add", "-b", "worker/ext", &ext_wt.to_string_lossy()],
+    );
+
+    // One dirty sibling worktree (staged change) and one clean sibling worktree.
+    let wt_dirty = proj_parent.join("demo-1");
+    let wt_clean = proj_parent.join("demo-2");
+    git(
+        &main_repo,
+        &["worktree", "add", "-b", "worker/old-1", &wt_dirty.to_string_lossy()],
+    );
+    std::fs::write(wt_dirty.join("staged.txt"), "staged\n").unwrap();
+    git(&wt_dirty, &["add", "staged.txt"]);
+
+    git(
+        &main_repo,
+        &["worktree", "add", "-b", "worker/old-2", &wt_clean.to_string_lossy()],
+    );
+    let canonical_clean = std::fs::canonicalize(&wt_clean).unwrap();
+
+    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport.clone());
+
+    // 1. First worker skips dirty demo-1 and external .paseo, picks clean sibling demo-2,
+    //    and branches from explicit baseBranch feat/base.
+    let w1 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "demo".into(),
+            cli: WorkerCli::Omp,
+            name: Some("First".into()),
+            base_branch: Some("feat/base".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w1.worktree_path, Some(canonical_clean.clone()));
+    assert!(canonical_clean.join("base.txt").exists());
+
+    // 2. Second worker skips dirty demo-1 and occupied demo-2, falls back to clean main checkout.
+    let w2 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "demo".into(),
+            cli: WorkerCli::Omp,
+            name: Some("Second".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w2.worktree_path, None);
+    assert_eq!(w2.repo_path, canonical_main);
+    assert!(!canonical_main.join("base.txt").exists());
+
+    // 3. Third worker creates new sibling slot demo-3 (demo-1 dirty, demo-2 and main occupied, .paseo ignored).
+    let w3 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "demo".into(),
+            cli: WorkerCli::Omp,
+            name: Some("Third".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected_slot3 = canonical_parent.join("demo-3");
+    assert_eq!(w3.worktree_path, Some(expected_slot3.clone()));
+    assert!(expected_slot3.exists());
+
+    // 4. Reconciliation archives exited worker w3 (closed Kitty window / dead PID)
+    //    and retains demo-3 on disk in the pool.
+    transport
+        .windows
+        .lock()
+        .unwrap()
+        .retain(|w| w.window_id != w3.kitty_window_id.unwrap());
+    let report = runtime.reconcile_workers().await.unwrap();
+    assert!(report.archived.contains(&w3.id));
+    assert_eq!(
+        store.get_worker(&w3.id).unwrap().unwrap().status,
+        WorkerStatus::Archived
+    );
+    assert!(expected_slot3.exists());
+
+    // 5. Archiving w1 normally also retains demo-2 on disk, allowing reuse.
+    runtime.archive_worker(&w1.id, false).await.unwrap();
+    assert!(canonical_clean.exists());
+    let w4 = runtime
+        .create_worker(CreateWorkerParams {
+            project: "demo".into(),
+            cli: WorkerCli::Omp,
+            name: Some("Reuse".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        w4.worktree_path == Some(canonical_clean) || w4.worktree_path == Some(expected_slot3),
+        "expected w4 to reuse a retained sibling worktree, got {:?}",
+        w4.worktree_path
+    );
 }

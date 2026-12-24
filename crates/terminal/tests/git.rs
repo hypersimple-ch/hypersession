@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
 use hypersession_terminal::git::{
-    GitError, GitMetadata, create_worktree, get_uncommitted_diff, is_worktree_dirty,
-    remove_worktree, resolve_git_metadata, slugify_branch_name, validate_branch_name,
+    GitError, GitMetadata, acquire_worktree_from_pool, checkout_new_branch, create_worktree,
+    create_worktree_from, get_uncommitted_diff, is_worktree_dirty, list_repo_worktrees,
+    next_worktree_slot_path, remove_worktree, resolve_base_branch, resolve_git_metadata,
+    slugify_branch_name, validate_branch_name, worktree_base_name,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -180,4 +183,163 @@ fn resolve_git_metadata_for_main_checkout_linked_worktree_detached_and_non_git()
     // Non-git directory and missing path return None.
     assert_eq!(resolve_git_metadata(&plain_dir), None);
     assert_eq!(resolve_git_metadata(&tmp.path().join("does-not-exist")), None);
+}
+
+#[test]
+fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. -main suffix stripping vs standard repo naming
+    let proj_parent = tmp.path().join("hypersession");
+    let main_repo = proj_parent.join("hypersession-main");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    init_real_repo(&main_repo);
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+
+    assert_eq!(worktree_base_name(&main_repo), "hypersession");
+    assert_eq!(
+        next_worktree_slot_path(&main_repo).unwrap(),
+        std::fs::canonicalize(&proj_parent)
+            .unwrap()
+            .join("hypersession-1")
+    );
+
+    // Pre-create a plain directory at hypersession-1 (not a git worktree) -> should skip to 2.
+    std::fs::create_dir_all(proj_parent.join("hypersession-1")).unwrap();
+    assert_eq!(
+        next_worktree_slot_path(&main_repo).unwrap(),
+        std::fs::canonicalize(&proj_parent)
+            .unwrap()
+            .join("hypersession-2")
+    );
+
+    // Create linked worktree at hypersession-2, then remove its dir without pruning git metadata:
+    // registered check must still skip slot 2 and choose slot 3.
+    let slot2 = proj_parent.join("hypersession-2");
+    create_worktree_from(&main_repo, &slot2, "worker/slot-2", Some("refs/heads/main")).unwrap();
+    std::fs::remove_dir_all(&slot2).unwrap();
+    assert_eq!(
+        next_worktree_slot_path(&main_repo).unwrap(),
+        std::fs::canonicalize(&proj_parent)
+            .unwrap()
+            .join("hypersession-3")
+    );
+
+    // Standard repo keeps directory name as <base>.
+    let std_parent = tmp.path().join("standard");
+    let std_repo = std_parent.join("my-app");
+    std::fs::create_dir_all(&std_repo).unwrap();
+    init_real_repo(&std_repo);
+    assert_eq!(worktree_base_name(&std_repo), "my-app");
+    assert_eq!(
+        next_worktree_slot_path(&std_repo).unwrap(),
+        std::fs::canonicalize(&std_parent)
+            .unwrap()
+            .join("my-app-1")
+    );
+
+    // 2. Base branch fallback: main -> master -> HEAD, plus explicit verified ref.
+    assert_eq!(resolve_base_branch(&main_repo, None).unwrap(), "refs/heads/main");
+
+    // Create a second commit on a feature branch to test explicit baseBranch.
+    git(&main_repo, &["checkout", "-b", "feat/custom-base"]);
+    std::fs::write(main_repo.join("feature.txt"), "from feat\n").unwrap();
+    git(&main_repo, &["add", "feature.txt"]);
+    git(&main_repo, &["commit", "-m", "feature commit"]);
+    git(&main_repo, &["checkout", "main"]);
+
+    assert_eq!(
+        resolve_base_branch(&main_repo, Some("feat/custom-base")).unwrap(),
+        "feat/custom-base"
+    );
+    assert!(resolve_base_branch(&main_repo, Some("does-not-exist")).is_err());
+
+    // master-only repo
+    let master_repo = tmp.path().join("master-only");
+    std::fs::create_dir_all(&master_repo).unwrap();
+    git(&master_repo, &["init", "-b", "master"]);
+    git(&master_repo, &["config", "user.email", "test@example.com"]);
+    git(&master_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(master_repo.join("README.md"), "master\n").unwrap();
+    git(&master_repo, &["add", "README.md"]);
+    git(&master_repo, &["commit", "-m", "master init"]);
+    assert_eq!(
+        resolve_base_branch(&master_repo, None).unwrap(),
+        "refs/heads/master"
+    );
+
+    // neither main nor master -> HEAD
+    let other_repo = tmp.path().join("trunk-only");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    git(&other_repo, &["init", "-b", "trunk"]);
+    git(&other_repo, &["config", "user.email", "test@example.com"]);
+    git(&other_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(other_repo.join("README.md"), "trunk\n").unwrap();
+    git(&other_repo, &["add", "README.md"]);
+    git(&other_repo, &["commit", "-m", "trunk init"]);
+    assert_eq!(resolve_base_branch(&other_repo, None).unwrap(), "HEAD");
+
+    // 3. list_repo_worktrees includes main + linked + external worktrees.
+    let external_dir = tmp.path().join(".paseo").join("worktrees").join("ext-1");
+    std::fs::create_dir_all(external_dir.parent().unwrap()).unwrap();
+    create_worktree_from(&main_repo, &external_dir, "worker/ext", Some("refs/heads/main")).unwrap();
+    let canonical_ext = std::fs::canonicalize(&external_dir).unwrap();
+    let listed = list_repo_worktrees(&main_repo).unwrap();
+    assert!(listed.contains(&canonical_main));
+    assert!(listed.contains(&canonical_ext));
+
+    // 4. checkout_new_branch refuses dirty worktree.
+    let dirty_wt = proj_parent.join("hypersession-3");
+    create_worktree_from(&main_repo, &dirty_wt, "worker/slot-3", Some("refs/heads/main")).unwrap();
+    std::fs::write(dirty_wt.join("dirty.txt"), "untracked\n").unwrap();
+    let err = checkout_new_branch(&dirty_wt, "worker/should-fail", "refs/heads/main").unwrap_err();
+    assert!(matches!(err, GitError::DirtyWorktree { .. }));
+    std::fs::remove_file(dirty_wt.join("dirty.txt")).unwrap();
+
+    // 5. Pool acquisition ignores external (.paseo) worktrees and prioritizes clean unoccupied
+    //    linked sibling -> clean unoccupied main checkout -> new sibling slot.
+    let canonical_slot3 = std::fs::canonicalize(&dirty_wt).unwrap();
+    let acquired_1 = acquire_worktree_from_pool(
+        &main_repo,
+        &HashSet::new(),
+        "worker/t1",
+        Some("feat/custom-base"),
+    )
+    .unwrap();
+    assert_eq!(acquired_1.worktree_path, Some(canonical_slot3.clone()));
+    assert!(!acquired_1.created_new);
+    assert_eq!(acquired_1.branch, "worker/t1");
+    assert_eq!(acquired_1.base_ref, "feat/custom-base");
+    assert!(canonical_slot3.join("feature.txt").exists());
+    assert_eq!(
+        git(&canonical_slot3, &["branch", "--show-current"]).trim(),
+        "worker/t1"
+    );
+
+    // Occupy slot 3 -> next acquisition falls back to clean main checkout.
+    let mut occupied = HashSet::new();
+    occupied.insert(canonical_slot3.clone());
+    let acquired_2 =
+        acquire_worktree_from_pool(&main_repo, &occupied, "worker/t2", None).unwrap();
+    assert_eq!(acquired_2.worktree_path, None);
+    assert!(!acquired_2.created_new);
+    assert_eq!(acquired_2.base_ref, "refs/heads/main");
+    assert_eq!(
+        git(&canonical_main, &["branch", "--show-current"]).trim(),
+        "worker/t2"
+    );
+
+    // Occupy both slot 3 and main -> creates new sibling slot hypersession-4 (external .paseo ignored).
+    occupied.insert(canonical_main.clone());
+    let acquired_3 =
+        acquire_worktree_from_pool(&main_repo, &occupied, "worker/t3", None).unwrap();
+    let slot4 = std::fs::canonicalize(&proj_parent)
+        .unwrap()
+        .join("hypersession-4");
+    assert_eq!(acquired_3.worktree_path, Some(slot4.clone()));
+    assert!(acquired_3.created_new);
+    assert_eq!(
+        git(&slot4, &["branch", "--show-current"]).trim(),
+        "worker/t3"
+    );
 }

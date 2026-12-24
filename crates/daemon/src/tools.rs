@@ -122,6 +122,7 @@ impl OrchestratorToolExecutor {
             prompt: opt_str(args, "prompt").map(str::to_string),
             use_worktree: args.get("useWorktree").and_then(Value::as_bool),
             branch_name: opt_str(args, "branchName").map(str::to_string),
+            base_branch: opt_str(args, "baseBranch").map(str::to_string),
             focus: args.get("focus").and_then(Value::as_bool).unwrap_or(true),
         };
         let worker = self

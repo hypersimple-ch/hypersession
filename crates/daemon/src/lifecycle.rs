@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -7,8 +7,8 @@ use hypersession_core::{
     discover_projects, resolve_project,
 };
 use hypersession_terminal::{
-    DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, create_worktree, get_uncommitted_diff,
-    remove_worktree, sibling_worktree_path, slugify_branch_name, validate_branch_name,
+    DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, acquire_worktree_from_pool, get_uncommitted_diff,
+    remove_worktree, slugify_branch_name, validate_branch_name,
 };
 use uuid::Uuid;
 
@@ -54,6 +54,7 @@ pub struct CreateWorkerParams {
     pub prompt: Option<String>,
     pub use_worktree: Option<bool>,
     pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
     pub focus: bool,
 }
 
@@ -67,6 +68,7 @@ impl Default for CreateWorkerParams {
             prompt: None,
             use_worktree: None,
             branch_name: None,
+            base_branch: None,
             focus: true,
         }
     }
@@ -163,10 +165,10 @@ impl DaemonRuntime {
             .collect()
     }
 
-    /// Resolves `params.project`, provisions an isolated sibling git worktree when another
-    /// active Worker already uses the same repository (or when `use_worktree == Some(true)`),
-    /// launches a Kitty tab running `agy` or `omp`, inserts the Worker in SQLite, and
-    /// shifts Focus when `params.focus` is true.
+    /// Resolves `params.project`, acquires a reusable worktree from the sibling pool
+    /// (clean unoccupied linked sibling -> clean unoccupied main checkout -> new `<base>-N` slot)
+    /// unless `use_worktree == Some(false)`, launches a Kitty tab running `agy` or `omp`,
+    /// inserts the Worker in SQLite, and shifts Focus when `params.focus` is true.
     pub async fn create_worker(&self, params: CreateWorkerParams) -> Result<Worker, DaemonError> {
         let roots = self.project_roots();
         let projects = discover_projects(&roots, DEFAULT_PROJECT_SCAN_DEPTH);
@@ -174,11 +176,12 @@ impl DaemonRuntime {
         let repo_path = canonical_or_raw(&project.path);
 
         let existing_workers = self.store.list_workers(false)?;
-        let repo_in_use = existing_workers
+        let occupied_paths: HashSet<PathBuf> = existing_workers
             .iter()
-            .any(|w| canonical_or_raw(&w.repo_path) == repo_path);
+            .map(|w| canonical_or_raw(w.worktree_path.as_deref().unwrap_or(&w.repo_path)))
+            .collect();
 
-        let use_worktree = params.use_worktree.unwrap_or(repo_in_use);
+        let use_pool = params.use_worktree.unwrap_or(true);
         let explicit_name = params
             .name
             .as_deref()
@@ -187,7 +190,7 @@ impl DaemonRuntime {
             .map(str::to_string);
         let worker_name = explicit_name.clone().unwrap_or_else(|| project.name.clone());
 
-        let (worktree_path, branch_name) = if use_worktree {
+        let (worktree_path, branch_name, created_new_worktree) = if use_pool {
             let short_id = &Uuid::new_v4().simple().to_string()[..6];
             let branch = match params
                 .branch_name
@@ -204,11 +207,15 @@ impl DaemonRuntime {
                     format!("worker/{slug}-{short_id}")
                 }
             };
-            let wt_target = sibling_worktree_path(&repo_path, &branch);
-            let info = create_worktree(&repo_path, &wt_target, &branch)?;
-            (Some(info.path), Some(info.branch))
+            let acquired = acquire_worktree_from_pool(
+                &repo_path,
+                &occupied_paths,
+                &branch,
+                params.base_branch.as_deref(),
+            )?;
+            (acquired.worktree_path, Some(acquired.branch), acquired.created_new)
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         let launch_cwd = worktree_path.as_deref().unwrap_or(&repo_path);
@@ -231,8 +238,10 @@ impl DaemonRuntime {
         {
             Ok(wid) => wid,
             Err(err) => {
-                // Clean up newly created empty worktree on launch failure; branch stays intact.
-                if let Some(wt) = &worktree_path {
+                // Only clean up a brand-new empty slot on launch failure; never delete pooled worktrees.
+                if created_new_worktree
+                    && let Some(wt) = &worktree_path
+                {
                     let _ = remove_worktree(&repo_path, wt, false);
                 }
                 return Err(DaemonError::Transport(err));
@@ -336,21 +345,13 @@ impl DaemonRuntime {
         Ok(get_uncommitted_diff(target, budget)?)
     }
 
-    /// Safely archives a Worker: refuses dirty worktrees unless `force` is true,
-    /// removes the worktree without auto-merging or deleting its branch, marks the
-    /// Worker `Archived` in SQLite, removes any queued Attention item, and clears
-    /// Focus if this Worker was focused.
-    pub async fn archive_worker(&self, worker_id: &str, force: bool) -> Result<Worker, DaemonError> {
+    /// Archives a Worker while retaining its git worktree on disk in the reusable pool.
+    /// Never auto-deletes worktrees, auto-merges branches, or deletes branches.
+    pub async fn archive_worker(&self, worker_id: &str, _force: bool) -> Result<Worker, DaemonError> {
         let worker = self
             .store
             .get_worker(worker_id)?
             .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
-
-        if let Some(wt_path) = &worker.worktree_path
-            && wt_path.exists()
-        {
-            remove_worktree(&worker.repo_path, wt_path, force)?;
-        }
 
         let mut archived = worker;
         archived.status = WorkerStatus::Archived;

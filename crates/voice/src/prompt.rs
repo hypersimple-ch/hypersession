@@ -264,6 +264,7 @@ pub fn orchestrator_tools() -> Vec<Value> {
                     "prompt": { "type": "string", "description": "Initial task prompt." },
                     "useWorktree": { "type": "boolean", "description": "Create an isolated git worktree." },
                     "branchName": { "type": "string", "description": "Optional branch name for worktree." },
+                    "baseBranch": { "type": "string", "description": "Optional local base branch or ref (defaults to local main, master, then HEAD)." },
                     "focus": { "type": "boolean", "description": "Switch Focus to the new Worker (default true)." }
                 },
                 "required": ["project"]
@@ -353,7 +354,7 @@ pub fn orchestrator_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "archive_worker",
-            "description": "Archive a finished Worker; remove worktree only if clean (or force: true). Never auto-merge or delete branch.",
+            "description": "Archive a finished Worker while retaining its worktree in the reusable pool. Never auto-deletes worktrees, auto-merges, or deletes branches.",
             "parameters": {
                 "type": "object",
                 "properties": {
