@@ -205,7 +205,7 @@ async fn all_13_orchestrator_tools_execute_log_and_return_structured_json() {
         .into_iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(schema_names.len(), 13);
+    assert_eq!(schema_names.len(), 14);
 
     // 1. list_projects
     let r = executor.execute("list_projects", &json!({})).await;
@@ -485,4 +485,264 @@ async fn create_worker_tool_applies_live_sqlite_defaults_auto_names_and_returns_
             vec!["omp", "--model", "anthropic/claude-opus-5-5"]
         );
     }
+}
+
+#[tokio::test]
+async fn reset_worker_branch_tool_handles_clean_rename_fallback_dirty_and_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    init_git_repo(&repo);
+
+    // Create a second local base branch with distinct content.
+    let run = |path: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&repo, &["checkout", "-b", "feat/new-base"]);
+    std::fs::write(repo.join("README.md"), "# new base\n").unwrap();
+    std::fs::write(repo.join("new-base.txt"), "hello\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-m", "new base commit"]);
+    run(&repo, &["checkout", "main"]);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let transport = Arc::new(MockTransport {
+        sockets: vec!["unix:/tmp/kitty-test".into()],
+        ..Default::default()
+    });
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport.clone(),
+        DiscoveryPaths {
+            proc_root: dir.path().join("proc"),
+            hypersession_workers_dir: dir.path().join("hs-workers"),
+            session_bridge_dir: dir.path().join("session-bridge"),
+        },
+    ));
+    let mut rev_rx = runtime.subscribe();
+    let executor = OrchestratorToolExecutor::new(runtime.clone());
+
+    // Spawn worker focused on repo/pool from main.
+    let created = executor
+        .execute(
+            "create_worker",
+            &json!({
+                "project": "alpha",
+                "name": "Milou Bot",
+                "provider": "omp",
+                "branchName": "worker/initial",
+                "focus": true
+            }),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let worker_id = created["worker"]["id"].as_str().unwrap().to_string();
+    let target_dir = created["worker"]["worktree_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(created["worker"]["repo_path"].as_str().unwrap()));
+    assert_eq!(run(&target_dir, &["branch", "--show-current"]), "worker/initial");
+    assert!(!target_dir.join("new-base.txt").exists());
+    let _ = rev_rx.borrow_and_update();
+
+    // 1. Clean reset defaulting to Focus and current branch.
+    let r = executor
+        .execute("reset_worker_branch", &json!({ "baseBranch": "feat/new-base" }))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["worker"]["branch_name"], "worker/initial");
+    assert_eq!(
+        store.get_worker(&worker_id).unwrap().unwrap().branch_name.as_deref(),
+        Some("worker/initial")
+    );
+    assert!(target_dir.join("new-base.txt").exists());
+    assert!(rev_rx.has_changed().unwrap());
+    let _ = rev_rx.borrow_and_update();
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        1
+    );
+
+    // 2. Optional branch rename back to main.
+    let r = executor
+        .execute(
+            "reset_worker_branch",
+            &json!({
+                "worker": "Milou Bot",
+                "baseBranch": "main",
+                "branchName": "worker/renamed-branch"
+            }),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["worker"]["branch_name"], "worker/renamed-branch");
+    assert_eq!(
+        run(&target_dir, &["branch", "--show-current"]),
+        "worker/renamed-branch"
+    );
+    assert_eq!(
+        store.get_worker(&worker_id).unwrap().unwrap().branch_name.as_deref(),
+        Some("worker/renamed-branch")
+    );
+    assert!(!target_dir.join("new-base.txt").exists());
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        2
+    );
+
+    // 3. Fallback branch generation worker/<slug(name)> when stored branch_name is None.
+    let mut w = store.get_worker(&worker_id).unwrap().unwrap();
+    w.branch_name = None;
+    store.upsert_worker(&w).unwrap();
+    let r = executor
+        .execute("reset_worker_branch", &json!({ "baseBranch": "feat/new-base" }))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["worker"]["branch_name"], "worker/milou-bot");
+    assert_eq!(
+        run(&target_dir, &["branch", "--show-current"]),
+        "worker/milou-bot"
+    );
+    assert_eq!(
+        store.get_worker(&worker_id).unwrap().unwrap().branch_name.as_deref(),
+        Some("worker/milou-bot")
+    );
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        3
+    );
+
+    // 4. Non-existent local base branch fails without changing git state or sending /clear.
+    let r = executor
+        .execute("reset_worker_branch", &json!({ "baseBranch": "nonexistent-branch" }))
+        .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(
+        run(&target_dir, &["branch", "--show-current"]),
+        "worker/milou-bot"
+    );
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        3
+    );
+
+    // 5. Dirty worktree rejected without force (no git change, no /clear).
+    std::fs::write(target_dir.join("dirty.txt"), "untracked change\n").unwrap();
+    std::fs::write(target_dir.join("README.md"), "# dirty tracked edit\n").unwrap();
+    let r = executor
+        .execute(
+            "reset_worker_branch",
+            &json!({ "baseBranch": "main", "branchName": "worker/should-not-happen" }),
+        )
+        .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("uncommitted changes"),
+        "{r}"
+    );
+    assert_eq!(
+        run(&target_dir, &["branch", "--show-current"]),
+        "worker/milou-bot"
+    );
+    assert_eq!(
+        store.get_worker(&worker_id).unwrap().unwrap().branch_name.as_deref(),
+        Some("worker/milou-bot")
+    );
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        3
+    );
+
+    // 6. force: true overrides dirty worktree, resets git, updates SQLite, and sends /clear.
+    let r = executor
+        .execute(
+            "reset_worker_branch",
+            &json!({
+                "baseBranch": "main",
+                "branchName": "worker/forced-reset",
+                "force": true
+            }),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["worker"]["branch_name"], "worker/forced-reset");
+    assert_eq!(
+        run(&target_dir, &["branch", "--show-current"]),
+        "worker/forced-reset"
+    );
+    assert_eq!(
+        store.get_worker(&worker_id).unwrap().unwrap().branch_name.as_deref(),
+        Some("worker/forced-reset")
+    );
+    assert_eq!(
+        std::fs::read_to_string(target_dir.join("README.md")).unwrap(),
+        "# demo\n"
+    );
+    assert!(!target_dir.join("new-base.txt").exists());
+    assert_eq!(
+        transport
+            .sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, text, _)| text == "/clear")
+            .count(),
+        4
+    );
 }

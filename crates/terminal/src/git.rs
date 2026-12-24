@@ -263,6 +263,40 @@ pub fn checkout_new_branch(
     Ok(())
 }
 
+/// Recreates `branch` on `worktree_path` starting from local `base_branch` via
+/// `git checkout [-f] -B <branch> <base_branch>` without running `git fetch`.
+/// Refuses dirty worktrees (staged, unstaged, or untracked) unless `force` is true.
+pub fn reset_worktree_branch(
+    worktree_path: &Path,
+    branch: &str,
+    base_branch: &str,
+    force: bool,
+) -> Result<(), GitError> {
+    validate_branch_name(branch)?;
+    let trimmed_base = base_branch.trim();
+    if trimmed_base.is_empty() {
+        return Err(GitError::InvalidBranchName {
+            branch: base_branch.to_string(),
+            reason: "base branch cannot be empty".to_string(),
+        });
+    }
+    if !force && is_worktree_dirty(worktree_path)? {
+        return Err(GitError::DirtyWorktree {
+            path: worktree_path.to_path_buf(),
+        });
+    }
+    let resolved_base = resolve_base_branch(worktree_path, Some(trimmed_base))?;
+    if force {
+        run_git(
+            worktree_path,
+            &["checkout", "-f", "-B", branch, &resolved_base],
+        )?;
+    } else {
+        run_git(worktree_path, &["checkout", "-B", branch, &resolved_base])?;
+    }
+    Ok(())
+}
+
 /// Selects or creates a reusable worktree from the main repo's sibling pool.
 /// Priority:
 /// 1. First clean, unoccupied linked worktree in the same parent directory as `repo_path`.
