@@ -2,10 +2,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::{CtlRequest, OrchestratorRole, VoiceState, WorkerCli, WorkerStatus};
 use hypersession_daemon::RuntimeSnapshot;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnField {
@@ -234,8 +237,8 @@ pub fn render_snapshot_with_state(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(8),
+            Constraint::Percentage(34),
+            Constraint::Percentage(66),
             Constraint::Length(1),
         ])
         .split(frame.area());
@@ -244,136 +247,256 @@ pub fn render_snapshot_with_state(
 
     let middle = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(chunks[1]);
 
     render_workers_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
     render_orchestrator_pane(frame, chunks[2], snapshot, state);
-
-    let footer_text = if state.spawn_form.is_some() {
-        " Tab: field | Space(CLI): omp/agy | Enter: spawn | Esc: cancel ".to_string()
-    } else if let Some(note) = &state.status_notice {
-        format!(" {note} ")
-    } else {
-        " j/k: select | Enter: focus | n: spawn | a: ack | [/]: scroll | m: mute | Space: PTT | v: voice | p: provider | q: quit "
-            .to_string()
-    };
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(footer, chunks[3]);
+    render_footer(frame, chunks[3], state);
 
     if let Some(form) = &state.spawn_form {
         render_spawn_modal(frame, form);
     }
 }
 
-fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
-    let area = frame.area();
-    let popup_w = area.width.saturating_sub(8).clamp(24, 68);
-    let popup_h = 7u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let rect = ratatui::layout::Rect::new(x, y, popup_w, popup_h);
-
-    let mark = |field: SpawnField, label: &str, value: &str| {
-        let active = form.active_field == field;
-        let prefix = if active { "> " } else { "  " };
-        let style = if active {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let line = if state.spawn_form.is_some() {
+        Line::from(vec![
+            hint_key(" Tab"),
+            hint_desc(":field  "),
+            hint_key("Space"),
+            hint_desc(":omp/agy  "),
+            hint_key("Enter"),
+            hint_desc(":spawn  "),
+            hint_key("Esc"),
+            hint_desc(":cancel"),
+        ])
+    } else if let Some(note) = &state.status_notice {
+        Line::from(Span::styled(
+            format!(" ● {note} "),
             Style::default()
                 .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        Line::from(vec![
+            hint_key(" j/k"),
+            hint_desc(":select  "),
+            hint_key("Enter"),
+            hint_desc(":focus  "),
+            hint_key("n"),
+            hint_desc(":spawn  "),
+            hint_key("a"),
+            hint_desc(":ack  "),
+            hint_key("[/]"),
+            hint_desc(":scroll  "),
+            hint_key("m"),
+            hint_desc(":mute  "),
+            hint_key("Space"),
+            hint_desc(":PTT  "),
+            hint_key("v"),
+            hint_desc(":voice  "),
+            hint_key("p"),
+            hint_desc(":provider  "),
+            hint_key("q"),
+            hint_desc(":quit"),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn hint_key(label: &'static str) -> Span<'static> {
+    Span::styled(
+        label,
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn hint_desc(label: &'static str) -> Span<'static> {
+    Span::styled(label, Style::default().fg(Color::DarkGray))
+}
+
+fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
+    let area = frame.area();
+    let popup_w = area.width.saturating_sub(8).clamp(28, 72);
+    let popup_h = 9u16.min(area.height);
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    let mark = |field: SpawnField, label: &str, value: &str, is_text: bool| {
+        let active = form.active_field == field;
+        let prefix = if active { "▸ " } else { "  " };
+        let label_style = if active {
+            Style::default()
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
+            Style::default().fg(Color::DarkGray)
         };
-        Line::from(vec![
-            Span::styled(format!("{prefix}{label}: "), style),
-            Span::raw(value.to_string()),
-        ])
+        let value_style = if active {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let mut spans = vec![
+            Span::styled(format!("{prefix}{label:<8} "), label_style),
+            Span::styled(value.to_string(), value_style),
+        ];
+        if active && is_text {
+            spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
+        }
+        Line::from(spans)
     };
 
     let lines = vec![
-        mark(SpawnField::Project, "Project", &form.project),
-        mark(SpawnField::Cli, "CLI", form.cli.as_str()),
-        mark(SpawnField::Prompt, "Prompt", &form.prompt),
+        mark(SpawnField::Project, "Project:", &form.project, true),
+        mark(SpawnField::Cli, "CLI:", form.cli.as_str(), false),
+        mark(SpawnField::Prompt, "Prompt:", &form.prompt, true),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter: spawn | Esc: cancel | Tab: next field",
+            "Enter: spawn · Space: toggle CLI · Tab: next · Esc: cancel",
             Style::default().fg(Color::DarkGray),
         )),
     ];
 
-    let modal = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Quick Spawn Worker"),
-        );
-    frame.render_widget(ratatui::widgets::Clear, rect);
+    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(
+                " Quick Spawn Worker ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+    );
+    frame.render_widget(Clear, rect);
     frame.render_widget(modal, rect);
 }
 
-fn render_status_bar(frame: &mut Frame<'_>, area: ratatui::layout::Rect, snapshot: &RuntimeSnapshot) {
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot) {
     let st = &snapshot.status;
-    let voice_label = match st.voice_state {
-        VoiceState::Off => "OFF",
-        VoiceState::Standby => "STANDBY",
-        VoiceState::Listening => "LISTENING",
-        VoiceState::Speaking => "SPEAKING",
-        VoiceState::Error => "ERROR",
-    };
-    let voice_color = match st.voice_state {
-        VoiceState::Off => Color::DarkGray,
-        VoiceState::Standby => Color::Yellow,
-        VoiceState::Listening => Color::Green,
-        VoiceState::Speaking => Color::Cyan,
-        VoiceState::Error => Color::Red,
+    let (voice_dot, voice_label, voice_color) = match st.voice_state {
+        VoiceState::Off => ("○", "OFF", Color::DarkGray),
+        VoiceState::Standby => ("◐", "STANDBY", Color::Yellow),
+        VoiceState::Listening => ("●", "LISTENING", Color::Green),
+        VoiceState::Speaking => ("◉", "SPEAKING", Color::Cyan),
+        VoiceState::Error => ("✗", "ERROR", Color::Red),
     };
 
     let mic_text = if st.muted { "MIC:MUTE" } else { "MIC:ON" };
     let mic_color = if st.muted { Color::Red } else { Color::Green };
     let ptt_text = if st.ptt_active { "PTT:ON" } else { "PTT:OFF" };
+    let ptt_color = if st.ptt_active {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
     let aec_text = if st.aec_enabled { "AEC:ON" } else { "AEC:OFF" };
+    let aec_color = if st.aec_enabled {
+        Color::Green
+    } else {
+        Color::Red
+    };
+    let q_color = if st.attention_count > 0 {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
 
-    let line = Line::from(vec![
+    let sep = || Span::styled(" │ ", Style::default().fg(Color::DarkGray));
+
+    let mut spans = vec![
         Span::styled(
-            " HYPERSESSION ",
+            " HYPERSESSION",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | "),
+        sep(),
         Span::styled(
-            voice_label,
+            format!("{voice_dot} {voice_label}"),
             Style::default()
                 .fg(voice_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | "),
-        Span::styled(st.provider.as_str(), Style::default().fg(Color::Magenta)),
-        Span::raw(" | "),
-        Span::styled(mic_text, Style::default().fg(mic_color)),
+        sep(),
+        Span::styled(
+            st.provider.as_str(),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        sep(),
+        Span::styled(
+            mic_text,
+            Style::default().fg(mic_color).add_modifier(Modifier::BOLD),
+        ),
         Span::raw(" "),
-        Span::raw(ptt_text),
+        Span::styled(ptt_text, Style::default().fg(ptt_color)),
         Span::raw(" "),
-        Span::raw(aec_text),
-        Span::raw(format!(" | W:{} Q:{}", st.worker_count, st.attention_count)),
-    ]);
+        Span::styled(aec_text, Style::default().fg(aec_color)),
+        sep(),
+        Span::styled(
+            format!("W:{}", st.worker_count),
+            Style::default().fg(Color::White),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("Q:{}", st.attention_count),
+            Style::default().fg(q_color).add_modifier(Modifier::BOLD),
+        ),
+    ];
 
-    let bar = Paragraph::new(line).block(Block::default().borders(Borders::ALL).title("Status"));
+    if let Some(focused_id) = st.focused_worker_id.as_deref()
+        && let Some(w) = snapshot.workers.iter().find(|w| w.id == focused_id)
+    {
+        spans.push(sep());
+        spans.push(Span::styled(
+            format!("★ {}", w.name),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let border_color = match st.voice_state {
+        VoiceState::Listening => Color::Green,
+        VoiceState::Speaking => Color::Cyan,
+        VoiceState::Error => Color::Red,
+        _ => Color::DarkGray,
+    };
+
+    let bar = Paragraph::new(Line::from(spans)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color)),
+    );
     frame.render_widget(bar, area);
 }
 
 fn render_workers_pane(
     frame: &mut Frame<'_>,
-    area: ratatui::layout::Rect,
+    area: Rect,
     snapshot: &RuntimeSnapshot,
     state: &TuiState,
 ) {
     let focused_id = snapshot.status.focused_worker_id.as_deref();
     let mut list_state = ListState::default();
     let items: Vec<ListItem<'_>> = if snapshot.workers.is_empty() {
-        vec![ListItem::new("No active workers")]
+        vec![ListItem::new(Span::styled(
+            "  No active workers — press 'n' to spawn",
+            Style::default().fg(Color::DarkGray),
+        ))]
     } else {
         let clamped = state.selected_worker_index.min(snapshot.workers.len() - 1);
         list_state.select(Some(clamped));
@@ -383,117 +506,306 @@ fn render_workers_pane(
             .map(|w| {
                 let is_focused = focused_id == Some(w.id.as_str());
                 let marker = if is_focused { "* " } else { "  " };
-                let status_str = match w.status {
-                    WorkerStatus::Idle => "idle",
-                    WorkerStatus::Running => "running",
-                    WorkerStatus::NeedsInput => "needs_input",
-                    WorkerStatus::Completed => "completed",
-                    WorkerStatus::Failed => "failed",
-                    WorkerStatus::Archived => "archived",
+                let (status_str, status_color) = match w.status {
+                    WorkerStatus::Idle => ("idle", Color::DarkGray),
+                    WorkerStatus::Running => ("running", Color::Green),
+                    WorkerStatus::NeedsInput => ("needs_input", Color::Yellow),
+                    WorkerStatus::Completed => ("completed", Color::Cyan),
+                    WorkerStatus::Failed => ("failed", Color::Red),
+                    WorkerStatus::Archived => ("archived", Color::DarkGray),
                 };
-                let branch = w
-                    .branch_name
-                    .as_deref()
-                    .filter(|b| !b.is_empty())
-                    .map(|b| format!(" [{b}]"))
-                    .unwrap_or_default();
-                let summary = w.last_summary.as_deref().unwrap_or("");
-                let text = if summary.is_empty() {
-                    format!("{marker}[{}] {} ({status_str}){branch}", w.cli.as_str(), w.name)
-                } else {
-                    format!(
-                        "{marker}[{}] {} ({status_str}){branch} — {summary}",
-                        w.cli.as_str(),
-                        w.name
-                    )
+                let cli_color = match w.cli {
+                    WorkerCli::Omp => Color::Cyan,
+                    WorkerCli::Agy => Color::Magenta,
                 };
-                let style = if is_focused {
+                let name_style = if is_focused {
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
                 };
-                ListItem::new(text).style(style)
+
+                let mut spans = vec![
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("[{}] ", w.cli.as_str()), Style::default().fg(cli_color)),
+                    Span::styled(w.name.as_str(), name_style),
+                    Span::styled(
+                        format!(" ({status_str})"),
+                        Style::default().fg(status_color),
+                    ),
+                ];
+
+                if let Some(branch) = w.branch_name.as_deref().filter(|b| !b.is_empty()) {
+                    spans.push(Span::styled(
+                        format!(" [{branch}]"),
+                        Style::default().fg(Color::Blue),
+                    ));
+                }
+                if let Some(summary) = w.last_summary.as_deref().filter(|s| !s.is_empty()) {
+                    spans.push(Span::styled(
+                        format!(" — {summary}"),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
 
+    let title = format!(" Workers ({}) ", snapshot.workers.len());
     let list = List::new(items)
-        .highlight_symbol("> ")
-        .highlight_style(Style::default().bg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL).title("Workers"));
+        .highlight_symbol("▸ ")
+        .highlight_style(
+            Style::default()
+                .bg(Color::Indexed(236))
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(Padding::horizontal(1))
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+        );
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
-fn render_attention_pane(
-    frame: &mut Frame<'_>,
-    area: ratatui::layout::Rect,
-    snapshot: &RuntimeSnapshot,
-) {
-    let lines: Vec<Line<'_>> = if snapshot.attention.is_empty() {
-        vec![Line::from("Queue empty")]
+fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot) {
+    let has_items = !snapshot.attention.is_empty();
+    let lines: Vec<Line<'_>> = if !has_items {
+        vec![Line::from(Span::styled(
+            "Queue empty",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ))]
     } else {
-        snapshot
-            .attention
-            .iter()
-            .map(|item| {
-                Line::from(format!(
-                    "[{}] {}: {}",
-                    item.reason.as_str(),
-                    item.worker_name,
-                    item.summary
-                ))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(snapshot.attention.len() * 2);
+        for item in &snapshot.attention {
+            let reason_color = match item.reason {
+                hypersession_core::AttentionReason::NeedsInput => Color::Yellow,
+                hypersession_core::AttentionReason::Failed => Color::Red,
+                hypersession_core::AttentionReason::Completed => Color::Green,
+            };
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("[{}] ", item.reason.as_str()),
+                    Style::default()
+                        .fg(reason_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}: ", item.worker_name),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(item.summary.as_str()),
+            ]));
+            if let Some(needs) = item.needs_from_user.as_deref().filter(|s| !s.is_empty()) {
+                out.push(Line::from(Span::styled(
+                    format!("  ↳ {needs}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        out
     };
 
+    let border_color = if has_items {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+    let title = format!(" Attention Queue ({}) ", snapshot.attention.len());
     let widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Attention Queue"),
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(if has_items { Color::Yellow } else { Color::White })
+                    .add_modifier(Modifier::BOLD),
+            )),
     );
     frame.render_widget(widget, area);
 }
 
+fn short_hhmm(iso: &str) -> Option<&str> {
+    let (_, time_part) = iso.split_once('T')?;
+    time_part.get(..5)
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], width: usize) -> usize {
+    let w = width.max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let line_w = line.width();
+            if line_w == 0 {
+                1
+            } else {
+                line_w.div_ceil(w)
+            }
+        })
+        .sum()
+}
+
 fn render_orchestrator_pane(
     frame: &mut Frame<'_>,
-    area: ratatui::layout::Rect,
+    area: Rect,
     snapshot: &RuntimeSnapshot,
     state: &TuiState,
 ) {
     let text: Vec<Line<'_>> = if snapshot.messages.is_empty() {
-        vec![Line::from("No orchestrator messages yet.")]
+        vec![Line::from(Span::styled(
+            "No orchestrator messages yet. Speak to wake, or press Space (PTT) / 'v' to connect.",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ))]
     } else {
         snapshot
             .messages
             .iter()
             .map(|m| {
-                let role = match m.role {
-                    OrchestratorRole::User => "User",
-                    OrchestratorRole::Assistant => "Orchestrator",
-                    OrchestratorRole::Tool => "Tool",
-                    OrchestratorRole::System => "System",
-                };
-                Line::from(vec![
-                    Span::styled(
-                        format!("[{role}] "),
-                        Style::default().add_modifier(Modifier::BOLD),
+                let (role, role_color, body_style) = match m.role {
+                    OrchestratorRole::User => (
+                        "User",
+                        Color::Green,
+                        Style::default().fg(Color::White),
                     ),
-                    Span::raw(m.text.as_str()),
-                ])
+                    OrchestratorRole::Assistant => (
+                        "Orchestrator",
+                        Color::Cyan,
+                        Style::default().fg(Color::White),
+                    ),
+                    OrchestratorRole::Tool => (
+                        "Tool",
+                        Color::Magenta,
+                        Style::default().fg(Color::Gray),
+                    ),
+                    OrchestratorRole::System => (
+                        "System",
+                        Color::DarkGray,
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                };
+
+                let mut spans = Vec::with_capacity(4);
+                if let Some(hhmm) = short_hhmm(&m.created_at) {
+                    spans.push(Span::styled(
+                        format!("{hhmm} "),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                spans.push(Span::styled(
+                    format!("[{role}] "),
+                    Style::default()
+                        .fg(role_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if m.role == OrchestratorRole::Tool
+                    && let Some(ok) = m.tool_ok
+                {
+                    let (sym, col) = if ok {
+                        ("✓ ", Color::Green)
+                    } else {
+                        ("✗ ", Color::Red)
+                    };
+                    spans.push(Span::styled(sym, Style::default().fg(col)));
+                }
+                spans.push(Span::styled(m.text.as_str(), body_style));
+                Line::from(spans)
             })
             .collect()
     };
 
+    let border_color = match snapshot.status.voice_state {
+        VoiceState::Listening => Color::Green,
+        VoiceState::Speaking => Color::Cyan,
+        VoiceState::Error => Color::Red,
+        _ => Color::Gray,
+    };
+
+    let inner_width = area.width.saturating_sub(4).max(1) as usize;
     let visible_rows = area.height.saturating_sub(2) as usize;
-    let total_lines = text.len();
+
+    let total_lines = wrapped_line_count(&text, inner_width);
+    let draft_paragraph = Paragraph::new(text).wrap(Wrap { trim: true });
     let max_scroll = total_lines.saturating_sub(visible_rows) as u16;
     let scroll_y = state.log_scroll.unwrap_or(max_scroll).min(max_scroll);
+    let is_live = state.log_scroll.is_none() || scroll_y >= max_scroll;
 
-    let log = Paragraph::new(text)
-        .wrap(Wrap { trim: true })
-        .scroll((scroll_y, 0))
-        .block(Block::default().borders(Borders::ALL).title("Orchestrator"));
+    let status_badge = if is_live {
+        Span::styled(
+            " ● LIVE ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " ↑ SCROLLED ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let title = format!(" Orchestrator ({}) ", snapshot.messages.len());
+    let log = draft_paragraph.scroll((scroll_y, 0)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title(Line::from(status_badge).alignment(Alignment::Right)),
+    );
     frame.render_widget(log, area);
+
+    if total_lines > visible_rows {
+        let mut scrollbar_state =
+            ScrollbarState::new(max_scroll as usize).position(scroll_y as usize);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_style(Style::default().fg(Color::Cyan))
+            .track_style(Style::default().fg(Color::DarkGray));
+        frame.render_stateful_widget(
+            scrollbar,
+            Rect::new(
+                area.x,
+                area.y.saturating_add(1),
+                area.width,
+                area.height.saturating_sub(2),
+            ),
+            &mut scrollbar_state,
+        );
+    }
 }

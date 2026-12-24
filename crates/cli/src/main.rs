@@ -342,10 +342,26 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                     }
                                 }
                                 KeyAction::ScrollLogUp => {
-                                    tui_state.scroll_log_up(snapshot.messages.len(), 6);
+                                    let rows = terminal
+                                        .size()
+                                        .map(|s| {
+                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                                .saturating_sub(2)
+                                                .max(4)
+                                        })
+                                        .unwrap_or(16);
+                                    tui_state.scroll_log_up(snapshot.messages.len(), rows);
                                 }
                                 KeyAction::ScrollLogDown => {
-                                    tui_state.scroll_log_down(snapshot.messages.len(), 6);
+                                    let rows = terminal
+                                        .size()
+                                        .map(|s| {
+                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                                .saturating_sub(2)
+                                                .max(4)
+                                        })
+                                        .unwrap_or(16);
+                                    tui_state.scroll_log_down(snapshot.messages.len(), rows);
                                 }
                                 KeyAction::PttSpace => {
                                     if snapshot.status.muted || snapshot.status.ptt_active {
