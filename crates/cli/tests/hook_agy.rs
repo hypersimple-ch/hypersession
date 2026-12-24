@@ -17,6 +17,8 @@ fn invoke_hook(socket: &Path, xdg_state_home: &Path, stdin_json: &str) -> (std::
         .arg("hook")
         .arg("agy")
         .env("XDG_STATE_HOME", xdg_state_home)
+        .env("XDG_CONFIG_HOME", xdg_state_home.join("empty-config"))
+        .env("HOME", xdg_state_home)
         .env_remove("KITTY_LISTEN_ON")
         .env_remove("KITTY_WINDOW_ID")
         .stdin(Stdio::piped())
@@ -84,6 +86,9 @@ fn hook_agy_binary_delivers_event_to_live_daemon_socket() {
         .arg(&sock)
         .arg("--db")
         .arg(&db)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_CONFIG_HOME", state_home.join("empty-config"))
+        .env("HOME", &state_home)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -121,6 +126,8 @@ fn hook_agy_binary_delivers_event_to_live_daemon_socket() {
         .arg(&sock)
         .arg("ctl")
         .arg("status")
+        .env("XDG_CONFIG_HOME", state_home.join("empty-config"))
+        .env("HOME", &state_home)
         .output()
         .unwrap();
     assert!(status_out.status.success());

@@ -6,6 +6,13 @@ fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hypersession"))
 }
 
+fn isolated_command(bin: &PathBuf) -> Command {
+    let mut cmd = Command::new(bin);
+    // Do not read the developer's global ~/.config/hypersession/.env in tests.
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-hypersession-test-config");
+    cmd
+}
+
 fn wait_for_socket(sock: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -18,7 +25,7 @@ fn wait_for_socket(sock: &Path, timeout: Duration) {
 }
 
 fn run_ctl(sock: &Path, args: &[&str]) -> serde_json::Value {
-    let output = Command::new(bin_path())
+    let output = isolated_command(&bin_path())
         .arg("--socket")
         .arg(sock)
         .arg("ctl")
@@ -53,7 +60,7 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     drop(stale_std);
     assert!(sock.exists());
 
-    let child = Command::new(bin_path())
+    let child = isolated_command(&bin_path())
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)
@@ -68,7 +75,7 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     wait_for_socket(&sock, Duration::from_secs(5));
 
     // 2. Concurrent second instance must fail clearly.
-    let dup = Command::new(bin_path())
+    let dup = isolated_command(&bin_path())
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)
@@ -115,7 +122,7 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     assert!(!sock.exists(), "socket should be removed on SIGTERM");
 
     // 5. SIGINT removes socket cleanly as well.
-    let child2 = Command::new(bin_path())
+    let child2 = isolated_command(&bin_path())
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)

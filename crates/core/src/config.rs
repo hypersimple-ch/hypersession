@@ -52,11 +52,25 @@ pub struct AppConfig {
     pub project_roots: Vec<PathBuf>,
 }
 
+/// Return `$XDG_CONFIG_HOME/hypersession/.env` (fallback `~/.config/hypersession/.env`).
+pub fn global_config_dotenv_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("hypersession").join(".env"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("hypersession").join(".env"))
+}
+
 impl AppConfig {
-    /// Load `.env` from the current directory (if present) without overriding
-    /// existing process environment variables, then parse configuration.
+    /// Load `.env` from the current directory (if present), then fallback to
+    /// `$XDG_CONFIG_HOME/hypersession/.env` (or `~/.config/hypersession/.env`),
+    /// without overriding existing process environment variables.
     pub fn load() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
+        if let Some(global) = global_config_dotenv_path() {
+            let _ = dotenvy::from_path(global);
+        }
         let env: HashMap<String, String> = std::env::vars().collect();
         Self::from_map(&env)
     }
