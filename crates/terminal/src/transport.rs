@@ -94,6 +94,7 @@ pub trait TerminalTransport: Send + Sync {
     async fn discover_sockets(&self) -> Result<Vec<String>, TransportError>;
     async fn list_windows(&self, socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError>;
     async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError>;
+    async fn close_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError>;
     async fn get_text(
         &self,
         socket: &str,

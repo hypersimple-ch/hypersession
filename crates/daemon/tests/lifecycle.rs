@@ -230,6 +230,10 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         store.get_worker(&w2.id).unwrap().unwrap().status,
         WorkerStatus::Archived
     );
+    assert!(
+        backend.closed_worker_ids.lock().unwrap().contains(&w2.id),
+        "archive_worker must ask backend to close the underlying surface"
+    );
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(store.get_focus().unwrap(), None);
     assert!(git(&canonical_repo, &["branch", "--list", &br2]).contains(&br2));

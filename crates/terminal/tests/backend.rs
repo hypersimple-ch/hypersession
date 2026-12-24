@@ -11,6 +11,7 @@ use hypersession_terminal::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     FocusWindow { socket: String, window_id: u64 },
+    CloseWindow { socket: String, window_id: u64 },
     GetText { socket: String, window_id: u64, lines: usize },
     SendText { socket: String, window_id: u64, text: String, bracketed_paste: bool },
     SendKey { socket: String, window_id: u64, keys: Vec<String> },
@@ -60,6 +61,14 @@ impl TerminalTransport for RecordingTransport {
 
     async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
         self.calls.lock().unwrap().push(Call::FocusWindow {
+            socket: socket.to_string(),
+            window_id,
+        });
+        Ok(())
+    }
+
+    async fn close_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
+        self.calls.lock().unwrap().push(Call::CloseWindow {
             socket: socket.to_string(),
             window_id,
         });
@@ -449,4 +458,30 @@ async fn discover_for_reconcile_reports_closed_kitty_windows() {
     let report = backend.discover_for_reconcile(&[existing]).await.unwrap();
     assert!(report.discovered.is_empty());
     assert_eq!(report.dead_worker_ids, vec!["w-closed".to_string()]);
+}
+
+#[tokio::test]
+async fn close_worker_closes_kitty_window_when_present_and_noops_otherwise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: tmp.path().join("hs_workers"),
+        session_bridge_dir: tmp.path().join("omp_bridge"),
+        proc_root: tmp.path().join("proc"),
+    };
+    let transport = Arc::new(RecordingTransport::default());
+    let backend = KittyWorkerBackend::new(transport.clone(), paths);
+
+    let with_kitty = sample_worker("w-kitty", WorkerCli::Agy, 1111, Some("unix:/tmp/k"), Some(77));
+    backend.close_worker(&with_kitty).await.unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::CloseWindow {
+            socket: "unix:/tmp/k".to_string(),
+            window_id: 77,
+        }]
+    );
+
+    let without_kitty = sample_worker("w-headless", WorkerCli::Omp, 2222, None, None);
+    backend.close_worker(&without_kitty).await.unwrap();
+    assert!(transport.take_calls().is_empty());
 }

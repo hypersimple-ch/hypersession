@@ -141,6 +141,10 @@ impl WorkerBackend for FakeWorkerBackend {
         Ok(())
     }
 
+    async fn close_worker(&self, _worker: &Worker) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     async fn is_worker_focused(&self, _worker: &Worker) -> Option<bool> {
         Some(false)
     }

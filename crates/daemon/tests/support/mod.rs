@@ -43,6 +43,7 @@ pub struct FakeWorkerBackend {
     pub answers: Mutex<Vec<AnswerCall>>,
     pub models: Mutex<Vec<String>>,
     pub presented_worker_ids: Mutex<Vec<String>>,
+    pub closed_worker_ids: Mutex<Vec<String>>,
     pub focus_map: Mutex<HashMap<String, bool>>,
     pub screen_text: Mutex<String>,
     pub screens: Mutex<VecDeque<String>>,
@@ -201,6 +202,14 @@ impl WorkerBackend for FakeWorkerBackend {
 
     async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError> {
         self.presented_worker_ids
+            .lock()
+            .unwrap()
+            .push(worker.id.clone());
+        Ok(())
+    }
+
+    async fn close_worker(&self, worker: &Worker) -> Result<(), TransportError> {
+        self.closed_worker_ids
             .lock()
             .unwrap()
             .push(worker.id.clone());

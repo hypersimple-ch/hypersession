@@ -21,6 +21,10 @@ impl TerminalTransport for NoopTransport {
         Ok(())
     }
 
+    async fn close_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     async fn get_text(
         &self,
         _socket: &str,

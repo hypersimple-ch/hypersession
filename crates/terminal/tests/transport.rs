@@ -193,6 +193,26 @@ echo "[]"
         }
     );
 
+    // close_window passes close-window --match id:<wid>
+    transport.close_window("unix:/tmp/ok", 7).await.unwrap();
+    let close_args = std::fs::read_to_string(&args_path).unwrap();
+    assert!(close_args.contains("close-window"));
+    assert!(close_args.contains("--match"));
+    assert!(close_args.contains("id:7"));
+
+    // close_window maps missing window to WindowClosed
+    let err = transport
+        .close_window("unix:/tmp/missing-win", 99)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        TransportError::WindowClosed {
+            socket: "unix:/tmp/missing-win".to_string(),
+            window_id: 99,
+        }
+    );
+
     // Timeout
     let err = transport.list_windows("unix:/tmp/sleep-test").await.unwrap_err();
     assert_eq!(err, TransportError::Timeout);

@@ -107,6 +107,10 @@ pub trait WorkerBackend: Send + Sync {
     /// Implementations without a visual surface succeed as a no-op.
     async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError>;
 
+    /// Optional teardown of the Worker's underlying session/window when archived.
+    /// Implementations without a managed surface succeed as a no-op.
+    async fn close_worker(&self, worker: &Worker) -> Result<(), TransportError>;
+
     /// Optional check for whether the Worker's UI surface currently has user focus
     /// (used for ADR-0003 silent keyboard-completion routing).
     async fn is_worker_focused(&self, worker: &Worker) -> Option<bool>;
@@ -412,6 +416,18 @@ impl WorkerBackend for KittyWorkerBackend {
     async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError> {
         if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
             self.transport.focus_window(sock, wid).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_worker(&self, worker: &Worker) -> Result<(), TransportError> {
+        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
+            match self.transport.close_window(sock, wid).await {
+                Ok(())
+                | Err(TransportError::WindowClosed { .. })
+                | Err(TransportError::SocketUnavailable(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }

@@ -280,3 +280,54 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
     assert_eq!(main_worker.worktree_path, None);
     assert_eq!(main_worker.branch_name.as_deref(), Some("main"));
 }
+
+#[tokio::test]
+async fn reconcile_does_not_readopt_archived_worker_still_tearing_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+
+    let backend = Arc::new(FakeWorkerBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
+
+    let mut archived = support::sample_worker("agy-milou", WorkerCli::Agy, 4242);
+    archived.name = "Milou".into();
+    archived.proc_start_time = Some(77777);
+    archived.kitty_socket = Some("unix:/tmp/k1".into());
+    archived.kitty_window_id = Some(88);
+    archived.status = WorkerStatus::Archived;
+    store.upsert_worker(&archived).unwrap();
+
+    // Same exact process is still reported during teardown: must NOT be re-adopted.
+    *backend.discovered.lock().unwrap() = vec![DiscoveredWorker {
+        cli: WorkerCli::Agy,
+        pid: 4242,
+        proc_start_time: Some(77777),
+        name: "Milou".into(),
+        cwd: PathBuf::from("/tmp/repo"),
+        kitty_socket: Some("unix:/tmp/k1".into()),
+        kitty_window_id: Some(88),
+        kitty_focused: Some(false),
+        ipc_socket: None,
+        session_id: None,
+        status: WorkerStatus::Idle,
+        source: DescriptorSource::SessionBridge,
+    }];
+
+    let rep1 = runtime.reconcile_workers().await.unwrap();
+    assert!(rep1.adopted.is_empty(), "archived worker must not be re-adopted");
+    assert!(store.list_workers(false).unwrap().is_empty());
+
+    // A genuinely new process reusing PID 4242 with a different proc_start_time IS adopted.
+    backend.discovered.lock().unwrap()[0].proc_start_time = Some(88888);
+    let rep2 = runtime.reconcile_workers().await.unwrap();
+    assert_eq!(rep2.adopted.len(), 1);
+}

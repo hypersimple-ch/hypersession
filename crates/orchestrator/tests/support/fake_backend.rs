@@ -207,6 +207,10 @@ impl WorkerBackend for FakeWorkerBackend {
         Ok(())
     }
 
+    async fn close_worker(&self, _worker: &Worker) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     async fn is_worker_focused(&self, worker: &Worker) -> Option<bool> {
         self.focus_map.lock().unwrap().get(&worker.id).copied()
     }

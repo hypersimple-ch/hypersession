@@ -11,6 +11,7 @@ use hypersession_terminal::{
     branch_exists, get_uncommitted_diff, remove_worktree, reset_worktree_branch,
     resolve_base_branch, slugify_branch_name, validate_branch_name,
 };
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{DaemonError, DaemonRuntime};
@@ -378,13 +379,18 @@ impl DaemonRuntime {
         Ok(get_uncommitted_diff(target, budget)?)
     }
 
-    /// Archives a Worker while retaining its git worktree on disk in the reusable pool.
+    /// Archives a Worker while closing its underlying terminal surface (best effort)
+    /// and retaining its git worktree on disk in the reusable pool.
     /// Never auto-deletes worktrees, auto-merges branches, or deletes branches.
     pub async fn archive_worker(&self, worker_id: &str, _force: bool) -> Result<Worker, DaemonError> {
         let worker = self
             .store
             .get_worker(worker_id)?
             .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+
+        if let Err(err) = self.backend.close_worker(&worker).await {
+            warn!(worker_id = %worker.id, %err, "failed to close worker surface during archive");
+        }
 
         let mut archived = worker;
         archived.status = WorkerStatus::Archived;

@@ -288,6 +288,16 @@ impl TerminalTransport for KittyOmpTransport {
         Ok(())
     }
 
+    async fn close_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
+        let args = vec![
+            "close-window".to_string(),
+            "--match".to_string(),
+            format!("id:{window_id}"),
+        ];
+        self.run_kitty(socket, &args, None, Some(window_id)).await?;
+        Ok(())
+    }
+
     async fn get_text(
         &self,
         socket: &str,

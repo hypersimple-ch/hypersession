@@ -454,7 +454,10 @@ impl DaemonRuntime {
     /// - marks Workers reported dead by the backend as `Archived`
     /// - NEVER alters Orchestrator Focus when external window focus changes manually
     pub async fn reconcile_workers(&self) -> Result<ReconcileReport, DaemonError> {
-        let existing = self.store.list_workers(false)?;
+        let all_workers = self.store.list_workers(true)?;
+        let (existing, archived_workers): (Vec<Worker>, Vec<Worker>) = all_workers
+            .into_iter()
+            .partition(|w| w.status != WorkerStatus::Archived);
         let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
         let mut report = ReconcileReport::default();
@@ -495,6 +498,8 @@ impl DaemonRuntime {
                     self.store.upsert_worker(&next)?;
                     report.updated.push(next.id);
                 }
+            } else if matches_archived_worker(&archived_workers, item) {
+                continue;
             } else {
                 let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
                 let (repo_path, worktree_path, branch_name) = match resolve_git_metadata(&item.cwd) {
@@ -653,6 +658,23 @@ fn find_matching_live_worker<'a>(
             && (w.proc_start_time == discovered.proc_start_time
                 || w.proc_start_time.is_none()
                 || discovered.proc_start_time.is_none())
+    })
+}
+
+fn matches_archived_worker(archived: &[Worker], discovered: &DiscoveredWorker) -> bool {
+    archived.iter().any(|w| {
+        w.cli == discovered.cli
+            && w.pid == discovered.pid
+            && match (w.proc_start_time, discovered.proc_start_time) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    (w.session_id.is_some() && w.session_id == discovered.session_id)
+                        || (w.kitty_socket.is_some()
+                            && w.kitty_socket == discovered.kitty_socket
+                            && w.kitty_window_id.is_some()
+                            && w.kitty_window_id == discovered.kitty_window_id)
+                }
+            }
     })
 }
 
