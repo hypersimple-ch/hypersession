@@ -74,13 +74,7 @@ pub enum DaemonError {
     Git(#[from] GitError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamingMessage {
-    pub role: OrchestratorRole,
-    pub item_id: Option<String>,
-    pub text: String,
-    pub started_at: String,
-}
+pub use hypersession_core::StreamingMessage;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {

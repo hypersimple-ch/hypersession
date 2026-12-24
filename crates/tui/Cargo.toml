@@ -1,0 +1,15 @@
+[package]
+name = "hypersession-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypersession-core.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

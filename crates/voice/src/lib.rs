@@ -1,7 +1,9 @@
 pub mod audio;
 pub mod cpal_io;
+pub mod model;
 pub mod pipewire_io;
 pub mod prompt;
+pub mod providers;
 pub mod realtime;
 pub mod standby;
 
@@ -11,12 +13,19 @@ pub use audio::{
     PlaybackRingBuffer, REALTIME_SAMPLE_RATE, f32_to_pcm16_le, pcm16_le_to_f32,
 };
 pub use cpal_io::{CpalAudioIo, open_audio_with_fallback, open_default_audio_or_null};
+pub use model::{
+    ModelEvent, RealtimeModel, RealtimeSession, SessionConfig, SessionUpdateSupport,
+};
 pub use pipewire_io::PipeWireCatAudioIo;
 pub use prompt::{
     DEFAULT_HISTORY_CHAR_BUDGET, ELEVENLABS_TOOL_TIMEOUT_SECS, MAX_HISTORY_ENTRIES,
     MAX_HISTORY_ENTRY_CHARS, OrchestratorPromptContext, build_orchestrator_instructions,
     build_turn_boundary_prompt, elevenlabs_orchestrator_tools, format_conversation_history,
     gemini_orchestrator_tools, orchestrator_tools,
+};
+pub use providers::{
+    ElevenLabsRealtimeModel, ElevenLabsRealtimeSession, GeminiLiveModel, GeminiLiveSession,
+    OpenAiRealtimeModel, OpenAiRealtimeSession,
 };
 pub use realtime::{
     ClientSecret, DEFAULT_ELEVENLABS_API_BASE_URL, DEFAULT_GEMINI_API_BASE_URL,

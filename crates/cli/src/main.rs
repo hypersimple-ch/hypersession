@@ -1,29 +1,22 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
-use crossterm::event::{Event, EventStream};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+use hypersession_core::{
+    AppConfig, CtlRequest, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome,
+    FrontendSnapshot, RuntimeFrontend, Store, VoiceProvider,
 };
-use futures_util::StreamExt;
-use hypersession_cli::tui::{
-    KeyAction, SpawnForm, TuiState, handle_key_event, handle_spawn_key_event,
-    render_snapshot_with_state,
-};
-use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider};
 use hypersession_daemon::{
     CreateWorkerParams, DaemonRuntime, RECONCILE_INTERVAL, VoiceBridge, VoiceBridgeConfig,
     send_ctl_request, start_ctl_server,
 };
 use hypersession_terminal::{HookEnv, InstallOptions, handle_agy_hook, install};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use hypersession_tui::run_tui;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tracing::{error, info};
 
 #[derive(Parser, Debug)]
@@ -203,7 +196,8 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     let res = if headless {
         run_headless().await
     } else {
-        run_tui(runtime.clone()).await
+        let frontend: Arc<dyn RuntimeFrontend> = Arc::new(DaemonFrontendAdapter(runtime.clone()));
+        run_tui(frontend).await.map_err(Into::into)
     };
 
     server.shutdown().await;
@@ -229,170 +223,75 @@ async fn run_headless() -> Result<()> {
     Ok(())
 }
 
-async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+/// Temporary `RuntimeFrontend` adapter backed by `DaemonRuntime` until the
+/// dedicated Orchestrator controller lands (#22).
+struct DaemonFrontendAdapter(Arc<DaemonRuntime>);
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut rev_rx = runtime.subscribe();
-    let mut events = EventStream::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut tui_state = TuiState::default();
-
-    let res: Result<()> = async {
-        loop {
-            let snapshot = runtime.snapshot();
-            tui_state.clamp(snapshot.workers.len());
-            terminal.draw(|frame| render_snapshot_with_state(frame, &snapshot, &tui_state))?;
-
-            tokio::select! {
-                _ = sigint.recv() => break,
-                _ = sigterm.recv() => break,
-                _ = tick.tick() => {}
-                _ = rev_rx.changed() => {}
-                maybe_ev = events.next() => {
-                    match maybe_ev {
-                        Some(Ok(Event::Key(key))) => {
-                            if let Some(form) = tui_state.spawn_form.as_mut() {
-                                match handle_spawn_key_event(form, key) {
-                                    hypersession_cli::tui::SpawnKeyOutcome::Continue => {}
-                                    hypersession_cli::tui::SpawnKeyOutcome::Cancel => {
-                                        tui_state.spawn_form = None;
-                                        tui_state.status_notice = None;
-                                    }
-                                    hypersession_cli::tui::SpawnKeyOutcome::Submit(submitted) => {
-                                        tui_state.spawn_form = None;
-                                        let project = submitted.project.trim().to_string();
-                                        if project.is_empty() {
-                                            tui_state.status_notice =
-                                                Some("Spawn cancelled: empty project".to_string());
-                                        } else {
-                                            let prompt = if submitted.prompt.trim().is_empty() {
-                                                None
-                                            } else {
-                                                Some(submitted.prompt.trim().to_string())
-                                            };
-                                            let params = CreateWorkerParams {
-                                                project,
-                                                cli: submitted.cli,
-                                                prompt,
-                                                ..Default::default()
-                                            };
-                                            match runtime.create_worker(params).await {
-                                                Ok(w) => {
-                                                    tui_state.status_notice =
-                                                        Some(format!("Spawned {}", w.name));
-                                                }
-                                                Err(err) => {
-                                                    error!(%err, "failed to spawn worker from TUI");
-                                                    tui_state.status_notice =
-                                                        Some(format!("Spawn error: {err}"));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-
-                            tui_state.status_notice = None;
-                            match handle_key_event(key) {
-                                KeyAction::Quit => break,
-                                KeyAction::SelectPrevWorker => {
-                                    tui_state.move_up(snapshot.workers.len());
-                                }
-                                KeyAction::SelectNextWorker => {
-                                    tui_state.move_down(snapshot.workers.len());
-                                }
-                                KeyAction::FocusSelectedWorker => {
-                                    if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
-                                        && let Err(err) = runtime.switch_focus(worker_id).await
-                                    {
-                                        error!(%err, worker_id, "failed to switch focus from TUI");
-                                        tui_state.status_notice =
-                                            Some(format!("Focus error: {err}"));
-                                    }
-                                }
-                                KeyAction::OpenSpawnPrompt => {
-                                    tui_state.spawn_form = Some(SpawnForm::default());
-                                }
-                                KeyAction::AcknowledgeAttention => {
-                                    let target_id = tui_state
-                                        .selected_worker_id(&snapshot)
-                                        .filter(|id| {
-                                            snapshot.attention.iter().any(|a| a.worker_id == *id)
-                                        })
-                                        .or_else(|| {
-                                            snapshot
-                                                .attention
-                                                .first()
-                                                .map(|a| a.worker_id.as_str())
-                                        });
-                                    if let Some(wid) = target_id {
-                                        if let Err(err) = runtime.acknowledge_attention(wid) {
-                                            error!(%err, worker_id = wid, "failed to acknowledge attention");
-                                            tui_state.status_notice =
-                                                Some(format!("Ack error: {err}"));
-                                        } else {
-                                            tui_state.status_notice =
-                                                Some(format!("Acknowledged {wid}"));
-                                        }
-                                    }
-                                }
-                                KeyAction::ScrollLogUp => {
-                                    let rows = terminal
-                                        .size()
-                                        .map(|s| {
-                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
-                                                .saturating_sub(2)
-                                                .max(4)
-                                        })
-                                        .unwrap_or(16);
-                                    let total = snapshot.messages.len()
-                                        + snapshot.streaming_messages.len();
-                                    tui_state.scroll_log_up(total, rows);
-                                }
-                                KeyAction::ScrollLogDown => {
-                                    let rows = terminal
-                                        .size()
-                                        .map(|s| {
-                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
-                                                .saturating_sub(2)
-                                                .max(4)
-                                        })
-                                        .unwrap_or(16);
-                                    let total = snapshot.messages.len()
-                                        + snapshot.streaming_messages.len();
-                                    tui_state.scroll_log_down(total, rows);
-                                }
-                                KeyAction::PttSpace => {
-                                    if snapshot.status.muted || snapshot.status.ptt_active {
-                                        runtime.handle_request(CtlRequest::PttToggle);
-                                    }
-                                }
-                                KeyAction::Ctl(req) => {
-                                    runtime.handle_request(req);
-                                }
-                                KeyAction::None => {}
-                            }
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(err)) => return Err(err.into()),
-                        None => break,
-                    }
-                }
-            }
+#[async_trait]
+impl RuntimeFrontend for DaemonFrontendAdapter {
+    fn snapshot(&self) -> FrontendSnapshot {
+        let snap = self.0.snapshot();
+        FrontendSnapshot {
+            status: snap.status,
+            workers: snap.workers,
+            attention: snap.attention,
+            messages: snap.messages,
+            streaming_messages: snap.streaming_messages,
+            tools: Vec::new(),
         }
-        Ok(())
     }
-    .await;
 
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-    res
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.0.subscribe()
+    }
+
+    async fn execute(&self, command: FrontendCommand) -> Result<FrontendOutcome, FrontendError> {
+        match command {
+            FrontendCommand::Ctl { request } => {
+                let response = self.0.handle_request(request);
+                Ok(FrontendOutcome::Ctl { response })
+            }
+            FrontendCommand::SwitchFocus { worker_id } => self
+                .0
+                .switch_focus(&worker_id)
+                .await
+                .map(|_| FrontendOutcome::Ack)
+                .map_err(|err| FrontendError::new(err.to_string())),
+            FrontendCommand::AcknowledgeAttention { worker_id } => self
+                .0
+                .acknowledge_attention(&worker_id)
+                .map(|acknowledged| FrontendOutcome::AttentionAcknowledged { acknowledged })
+                .map_err(|err| FrontendError::new(err.to_string())),
+            FrontendCommand::SpawnWorker {
+                project,
+                name,
+                model,
+                cli,
+                prompt,
+                use_worktree,
+                branch_name,
+                focus,
+            } => {
+                let params = CreateWorkerParams {
+                    project,
+                    name,
+                    model,
+                    cli,
+                    prompt,
+                    use_worktree,
+                    branch_name,
+                    focus,
+                };
+                self.0
+                    .create_worker(params)
+                    .await
+                    .map(|worker| FrontendOutcome::WorkerSpawned { worker })
+                    .map_err(|err| FrontendError::new(err.to_string()))
+            }
+            FrontendCommand::SetToolEnabled { .. }
+            | FrontendCommand::SetToolGroupEnabled { .. } => Err(FrontendError::new(
+                "dynamic tool toggles require the orchestrator controller",
+            )),
+        }
+    }
 }

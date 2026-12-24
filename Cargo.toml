@@ -5,6 +5,7 @@ members = [
     "crates/terminal",
     "crates/voice",
     "crates/daemon",
+    "crates/tui",
     "crates/cli",
 ]
 
@@ -17,6 +18,7 @@ hypersession-core = { path = "crates/core" }
 hypersession-terminal = { path = "crates/terminal" }
 hypersession-voice = { path = "crates/voice" }
 hypersession-daemon = { path = "crates/daemon" }
+hypersession-tui = { path = "crates/tui" }
 
 aec3 = "0.5.0"
 anyhow = "1"

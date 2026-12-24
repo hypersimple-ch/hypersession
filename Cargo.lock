@@ -1050,13 +1050,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
- "crossterm",
- "futures-util",
  "hypersession-core",
  "hypersession-daemon",
  "hypersession-terminal",
+ "hypersession-tui",
  "hypersession-voice",
- "ratatui",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1069,6 +1067,7 @@ name = "hypersession-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "dirs",
  "dotenvy",
@@ -1123,11 +1122,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypersession-tui"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "crossterm",
+ "futures-util",
+ "hypersession-core",
+ "ratatui",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hypersession-voice"
 version = "0.1.0"
 dependencies = [
  "aec3",
  "anyhow",
+ "async-trait",
  "audioadapter-buffers",
  "base64 0.22.1",
  "chrono",

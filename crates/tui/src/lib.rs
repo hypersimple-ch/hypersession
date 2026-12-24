@@ -1,7 +1,18 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hypersession_core::{CtlRequest, OrchestratorRole, VoiceState, WorkerCli, WorkerStatus};
-use hypersession_daemon::RuntimeSnapshot;
-use ratatui::Frame;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use futures_util::StreamExt;
+use hypersession_core::{
+    AttentionReason, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
+    OrchestratorRole, RuntimeFrontend, VoiceState, WorkerCli, WorkerStatus,
+};
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,6 +20,9 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
+use ratatui::{Frame, Terminal};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnField {
@@ -175,7 +189,7 @@ impl TuiState {
         }
     }
 
-    pub fn selected_worker_id<'a>(&self, snapshot: &'a RuntimeSnapshot) -> Option<&'a str> {
+    pub fn selected_worker_id<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a str> {
         snapshot
             .workers
             .get(self.selected_worker_index)
@@ -223,14 +237,208 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
     }
 }
 
-pub fn render_snapshot(frame: &mut Frame<'_>, snapshot: &RuntimeSnapshot) {
+pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut rev_rx = frontend.subscribe();
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tui_state = TuiState::default();
+
+    let res: io::Result<()> = async {
+        loop {
+            let snapshot = frontend.snapshot();
+            tui_state.clamp(snapshot.workers.len());
+            terminal.draw(|frame| render_snapshot_with_state(frame, &snapshot, &tui_state))?;
+
+            tokio::select! {
+                _ = sigint.recv() => break,
+                _ = sigterm.recv() => break,
+                _ = tick.tick() => {}
+                _ = rev_rx.changed() => {}
+                maybe_ev = events.next() => {
+                    match maybe_ev {
+                        Some(Ok(Event::Key(key))) => {
+                            if let Some(form) = tui_state.spawn_form.as_mut() {
+                                match handle_spawn_key_event(form, key) {
+                                    SpawnKeyOutcome::Continue => {}
+                                    SpawnKeyOutcome::Cancel => {
+                                        tui_state.spawn_form = None;
+                                        tui_state.status_notice = None;
+                                    }
+                                    SpawnKeyOutcome::Submit(submitted) => {
+                                        tui_state.spawn_form = None;
+                                        let project = submitted.project.trim().to_string();
+                                        if project.is_empty() {
+                                            tui_state.status_notice =
+                                                Some("Spawn cancelled: empty project".to_string());
+                                        } else {
+                                            let prompt = if submitted.prompt.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(submitted.prompt.trim().to_string())
+                                            };
+                                            let cmd = FrontendCommand::SpawnWorker {
+                                                project,
+                                                name: None,
+                                                model: None,
+                                                cli: submitted.cli,
+                                                prompt,
+                                                use_worktree: None,
+                                                branch_name: None,
+                                                focus: true,
+                                            };
+                                            match frontend.execute(cmd).await {
+                                                Ok(FrontendOutcome::WorkerSpawned { worker }) => {
+                                                    tui_state.status_notice =
+                                                        Some(format!("Spawned {}", worker.name));
+                                                }
+                                                Ok(_) => {
+                                                    tui_state.status_notice =
+                                                        Some("Spawned worker".to_string());
+                                                }
+                                                Err(err) => {
+                                                    error!(%err, "failed to spawn worker from TUI");
+                                                    tui_state.status_notice =
+                                                        Some(format!("Spawn error: {err}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            tui_state.status_notice = None;
+                            match handle_key_event(key) {
+                                KeyAction::Quit => break,
+                                KeyAction::SelectPrevWorker => {
+                                    tui_state.move_up(snapshot.workers.len());
+                                }
+                                KeyAction::SelectNextWorker => {
+                                    tui_state.move_down(snapshot.workers.len());
+                                }
+                                KeyAction::FocusSelectedWorker => {
+                                    if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
+                                        && let Err(err) = frontend
+                                            .execute(FrontendCommand::SwitchFocus {
+                                                worker_id: worker_id.to_string(),
+                                            })
+                                            .await
+                                    {
+                                        error!(%err, worker_id, "failed to switch focus from TUI");
+                                        tui_state.status_notice =
+                                            Some(format!("Focus error: {err}"));
+                                    }
+                                }
+                                KeyAction::OpenSpawnPrompt => {
+                                    tui_state.spawn_form = Some(SpawnForm::default());
+                                }
+                                KeyAction::AcknowledgeAttention => {
+                                    let target_id = tui_state
+                                        .selected_worker_id(&snapshot)
+                                        .filter(|id| {
+                                            snapshot.attention.iter().any(|a| a.worker_id == *id)
+                                        })
+                                        .or_else(|| {
+                                            snapshot
+                                                .attention
+                                                .first()
+                                                .map(|a| a.worker_id.as_str())
+                                        });
+                                    if let Some(wid) = target_id {
+                                        match frontend
+                                            .execute(FrontendCommand::AcknowledgeAttention {
+                                                worker_id: wid.to_string(),
+                                            })
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                tui_state.status_notice =
+                                                    Some(format!("Acknowledged {wid}"));
+                                            }
+                                            Err(err) => {
+                                                error!(%err, worker_id = wid, "failed to acknowledge attention");
+                                                tui_state.status_notice =
+                                                    Some(format!("Ack error: {err}"));
+                                            }
+                                        }
+                                    }
+                                }
+                                KeyAction::ScrollLogUp => {
+                                    let rows = terminal
+                                        .size()
+                                        .map(|s| {
+                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                                .saturating_sub(2)
+                                                .max(4)
+                                        })
+                                        .unwrap_or(16);
+                                    let total = snapshot.messages.len()
+                                        + snapshot.streaming_messages.len();
+                                    tui_state.scroll_log_up(total, rows);
+                                }
+                                KeyAction::ScrollLogDown => {
+                                    let rows = terminal
+                                        .size()
+                                        .map(|s| {
+                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                                .saturating_sub(2)
+                                                .max(4)
+                                        })
+                                        .unwrap_or(16);
+                                    let total = snapshot.messages.len()
+                                        + snapshot.streaming_messages.len();
+                                    tui_state.scroll_log_down(total, rows);
+                                }
+                                KeyAction::PttSpace => {
+                                    if snapshot.status.muted || snapshot.status.ptt_active {
+                                        let _ = frontend
+                                            .execute(FrontendCommand::Ctl {
+                                                request: CtlRequest::PttToggle,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                KeyAction::Ctl(req) => {
+                                    let _ = frontend
+                                        .execute(FrontendCommand::Ctl { request: req })
+                                        .await;
+                                }
+                                KeyAction::None => {}
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => return Err(err),
+                        None => break,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    res
+}
+
+pub fn render_snapshot(frame: &mut Frame<'_>, snapshot: &FrontendSnapshot) {
     let default_state = TuiState::default();
     render_snapshot_with_state(frame, snapshot, &default_state);
 }
 
 pub fn render_snapshot_with_state(
     frame: &mut Frame<'_>,
-    snapshot: &RuntimeSnapshot,
+    snapshot: &FrontendSnapshot,
     state: &TuiState,
 ) {
     let chunks = Layout::default()
@@ -382,7 +590,7 @@ fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
     frame.render_widget(modal, rect);
 }
 
-fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot) {
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnapshot) {
     let st = &snapshot.status;
     let (voice_dot, voice_label, voice_color) = match st.voice_state {
         VoiceState::Off => ("○", "OFF", Color::DarkGray),
@@ -487,7 +695,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapsh
 fn render_workers_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    snapshot: &RuntimeSnapshot,
+    snapshot: &FrontendSnapshot,
     state: &TuiState,
 ) {
     let focused_id = snapshot.status.focused_worker_id.as_deref();
@@ -584,7 +792,7 @@ fn render_workers_pane(
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
-fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot) {
+fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnapshot) {
     let has_items = !snapshot.attention.is_empty();
     let lines: Vec<Line<'_>> = if !has_items {
         vec![Line::from(Span::styled(
@@ -597,9 +805,9 @@ fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSn
         let mut out = Vec::with_capacity(snapshot.attention.len() * 2);
         for item in &snapshot.attention {
             let reason_color = match item.reason {
-                hypersession_core::AttentionReason::NeedsInput => Color::Yellow,
-                hypersession_core::AttentionReason::Failed => Color::Red,
-                hypersession_core::AttentionReason::Completed => Color::Green,
+                AttentionReason::NeedsInput => Color::Yellow,
+                AttentionReason::Failed => Color::Red,
+                AttentionReason::Completed => Color::Green,
             };
             out.push(Line::from(vec![
                 Span::styled(
@@ -671,7 +879,7 @@ fn wrapped_line_count(lines: &[Line<'_>], width: usize) -> usize {
 fn render_orchestrator_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    snapshot: &RuntimeSnapshot,
+    snapshot: &FrontendSnapshot,
     state: &TuiState,
 ) {
     let is_streaming = !snapshot.streaming_messages.is_empty();

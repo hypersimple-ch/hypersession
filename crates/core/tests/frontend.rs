@@ -1,0 +1,247 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use hypersession_core::{
+    AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus, FrontendCommand,
+    FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage, OrchestratorRole,
+    RuntimeFrontend, StreamingMessage, ToolSummary, VoiceProvider, VoiceState, Worker, WorkerCli,
+    WorkerStatus,
+};
+use tokio::sync::watch;
+
+struct FakeFrontend {
+    snapshot: Mutex<FrontendSnapshot>,
+    rev_tx: watch::Sender<u64>,
+}
+
+impl FakeFrontend {
+    fn new(snapshot: FrontendSnapshot) -> Self {
+        let (rev_tx, _) = watch::channel(0u64);
+        Self {
+            snapshot: Mutex::new(snapshot),
+            rev_tx,
+        }
+    }
+}
+
+#[async_trait]
+impl RuntimeFrontend for FakeFrontend {
+    fn snapshot(&self) -> FrontendSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    async fn execute(&self, command: FrontendCommand) -> Result<FrontendOutcome, FrontendError> {
+        match command {
+            FrontendCommand::Ctl {
+                request: CtlRequest::ToggleMute,
+            } => {
+                let mut snap = self.snapshot.lock().unwrap();
+                snap.status.muted = !snap.status.muted;
+                let next = *self.rev_tx.borrow() + 1;
+                let _ = self.rev_tx.send(next);
+                Ok(FrontendOutcome::Ctl {
+                    response: CtlResponse::Ok {
+                        message: Some("toggled".into()),
+                        status: Some(snap.status.clone()),
+                    },
+                })
+            }
+            FrontendCommand::SetToolEnabled { name, enabled } => {
+                let mut snap = self.snapshot.lock().unwrap();
+                let tool = snap
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| FrontendError::new(format!("unknown tool: {name}")))?;
+                tool.enabled = enabled;
+                let next = *self.rev_tx.borrow() + 1;
+                let _ = self.rev_tx.send(next);
+                Ok(FrontendOutcome::Ack)
+            }
+            _ => Ok(FrontendOutcome::Ack),
+        }
+    }
+}
+
+fn sample_snapshot() -> FrontendSnapshot {
+    FrontendSnapshot {
+        status: DaemonStatus {
+            pid: 1234,
+            socket_path: PathBuf::from("/tmp/hs.sock"),
+            voice_state: VoiceState::Standby,
+            voice_enabled: true,
+            provider: VoiceProvider::Openai,
+            muted: false,
+            ptt_active: false,
+            aec_enabled: true,
+            focused_worker_id: Some("w-1".into()),
+            worker_count: 1,
+            attention_count: 1,
+        },
+        workers: vec![Worker {
+            id: "w-1".into(),
+            cli: WorkerCli::Omp,
+            name: "api".into(),
+            adopted: true,
+            pid: 4200,
+            proc_start_time: Some(99),
+            kitty_socket: None,
+            kitty_window_id: None,
+            session_id: None,
+            transcript_path: None,
+            repo_path: PathBuf::from("/tmp/repo"),
+            worktree_path: None,
+            branch_name: Some("main".into()),
+            model: None,
+            status: WorkerStatus::Running,
+            last_summary: Some("Working".into()),
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        }],
+        attention: vec![AttentionItem {
+            id: "a-1".into(),
+            worker_id: "w-1".into(),
+            worker_name: "api".into(),
+            reason: AttentionReason::NeedsInput,
+            summary: "Confirm?".into(),
+            needs_from_user: Some("Yes/no".into()),
+            created_at: "2026-12-24T00:00:01Z".into(),
+            updated_at: "2026-12-24T00:00:01Z".into(),
+        }],
+        messages: vec![OrchestratorMessage {
+            id: "m-1".into(),
+            role: OrchestratorRole::Assistant,
+            text: "Ready.".into(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Openai),
+            created_at: "2026-12-24T00:00:02Z".into(),
+            updated_at: "2026-12-24T00:00:02Z".into(),
+        }],
+        streaming_messages: vec![StreamingMessage {
+            role: OrchestratorRole::User,
+            item_id: Some("item-1".into()),
+            text: "Check tests".into(),
+            started_at: "2026-12-24T00:00:03Z".into(),
+        }],
+        tools: vec![ToolSummary {
+            name: "list_workers".into(),
+            group: "workers".into(),
+            enabled: true,
+        }],
+    }
+}
+
+#[test]
+fn frontend_types_roundtrip_json() {
+    let snap = sample_snapshot();
+    let json = serde_json::to_string(&snap).unwrap();
+    let decoded: FrontendSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, snap);
+
+    let commands = vec![
+        FrontendCommand::Ctl {
+            request: CtlRequest::ToggleMute,
+        },
+        FrontendCommand::SwitchFocus {
+            worker_id: "w-1".into(),
+        },
+        FrontendCommand::AcknowledgeAttention {
+            worker_id: "w-1".into(),
+        },
+        FrontendCommand::SpawnWorker {
+            project: "api".into(),
+            name: Some("api-fix".into()),
+            model: None,
+            cli: WorkerCli::Agy,
+            prompt: Some("fix bug".into()),
+            use_worktree: Some(true),
+            branch_name: Some("fix/bug".into()),
+            focus: true,
+        },
+        FrontendCommand::SetToolEnabled {
+            name: "list_workers".into(),
+            enabled: false,
+        },
+        FrontendCommand::SetToolGroupEnabled {
+            group: "workers".into(),
+            enabled: true,
+        },
+    ];
+    for cmd in commands {
+        let s = serde_json::to_string(&cmd).unwrap();
+        let back: FrontendCommand = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, cmd);
+    }
+
+    let outcomes = vec![
+        FrontendOutcome::Ack,
+        FrontendOutcome::Ctl {
+            response: CtlResponse::Ok {
+                message: Some("ok".into()),
+                status: None,
+            },
+        },
+        FrontendOutcome::WorkerSpawned {
+            worker: snap.workers[0].clone(),
+        },
+        FrontendOutcome::AttentionAcknowledged { acknowledged: true },
+    ];
+    for outcome in outcomes {
+        let s = serde_json::to_string(&outcome).unwrap();
+        let back: FrontendOutcome = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, outcome);
+    }
+
+    let err = FrontendError::new("boom");
+    let err_json = serde_json::to_string(&err).unwrap();
+    let err_back: FrontendError = serde_json::from_str(&err_json).unwrap();
+    assert_eq!(err_back, err);
+    assert_eq!(err_back.to_string(), "boom");
+}
+
+#[tokio::test]
+async fn runtime_frontend_snapshot_subscribe_and_execute() {
+    let frontend = FakeFrontend::new(sample_snapshot());
+    let mut rx = frontend.subscribe();
+    assert_eq!(*rx.borrow_and_update(), 0);
+
+    let outcome = frontend
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::ToggleMute,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, FrontendOutcome::Ctl { .. }));
+    assert!(rx.has_changed().unwrap());
+    assert!(frontend.snapshot().status.muted);
+
+    let _ = rx.borrow_and_update();
+    frontend
+        .execute(FrontendCommand::SetToolEnabled {
+            name: "list_workers".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert!(!frontend.snapshot().tools[0].enabled);
+
+    let err = frontend
+        .execute(FrontendCommand::SetToolEnabled {
+            name: "missing".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("missing"));
+}

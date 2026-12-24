@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod config;
+pub mod frontend;
 pub mod projects;
 pub mod store;
 pub mod summarizer;
@@ -10,6 +11,10 @@ pub use attention::{
     preview_turn_boundary,
 };
 pub use config::{AppConfig, ConfigError, default_socket_path, expand_tilde};
+pub use frontend::{
+    FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,
+    StreamingMessage, ToolSummary,
+};
 pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     resolve_project,
