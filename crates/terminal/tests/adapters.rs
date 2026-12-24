@@ -174,6 +174,29 @@ async fn omp_adapter_uses_ipc_and_falls_back_to_kitty_when_unavailable() {
 }
 
 #[tokio::test]
+async fn omp_adapter_does_not_fallback_to_kitty_on_ipc_timeout_or_post_write_error() {
+    let t = RecordingTransport::default();
+
+    t.push_ipc(Err(TransportError::Timeout));
+    let err = dispatch_omp(&t, target(100), "no dup on timeout", DispatchMode::Steer)
+        .await
+        .unwrap_err();
+    assert_eq!(err, TransportError::Timeout);
+    assert!(t.sent_texts.lock().unwrap().is_empty());
+    assert!(t.sent_keys.lock().unwrap().is_empty());
+
+    t.push_ipc(Err(TransportError::Other(
+        "omp IPC closed before response for pid 100".into(),
+    )));
+    let err = dispatch_omp(&t, target(100), "no dup on eof", DispatchMode::Steer)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::Other(_)));
+    assert!(t.sent_texts.lock().unwrap().is_empty());
+    assert!(t.sent_keys.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn agy_adapter_queues_with_bracketed_paste_and_escapes_only_on_interrupt() {
     let t = RecordingTransport::default();
     dispatch_agy(&t, target(200), "queue me", DispatchMode::Queue)

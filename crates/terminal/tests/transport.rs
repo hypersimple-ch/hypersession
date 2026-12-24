@@ -266,3 +266,284 @@ echo "[]"
     assert!(resp.ok);
     assert_eq!(resp.message.as_deref(), Some("dispatched"));
 }
+
+#[tokio::test]
+async fn omp_ipc_request_returns_other_not_unavailable_on_post_write_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let transport = KittyOmpTransport::new()
+        .with_timeouts(Duration::from_millis(200), Duration::from_millis(200))
+        .with_ipc_socket_dir(dir.path().to_path_buf());
+
+    let ipc_sock = dir.path().join("hypersession-omp-23456.sock");
+    let listener = UnixListener::bind(&ipc_sock).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, _writer) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(reader).read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"dispatch\""));
+        // Drop stream without replying after request was already received.
+    });
+
+    let err = transport
+        .omp_ipc_request(
+            23456,
+            &OmpIpcRequest::Dispatch {
+                text: "do not resend via kitty".into(),
+                mode: Some(DispatchMode::Steer),
+            },
+        )
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert!(
+        matches!(err, TransportError::Other(_)),
+        "post-write EOF must not masquerade as OmpIpcUnavailable, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn omp_bridge_acknowledges_idle_dispatch_before_turn_completes_without_timeout() {
+    use std::process::Command;
+
+    let has_tsc = Command::new("tsc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_tsc || !has_node {
+        eprintln!("skipping JS bridge runtime test (tsc/node unavailable)");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_ts = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("hypersession-bridge.ts");
+
+    let tsc_out = Command::new("tsc")
+        .args([
+            "--noCheck",
+            "--target",
+            "es2022",
+            "--module",
+            "esnext",
+            "--outDir",
+            dir.path().to_str().unwrap(),
+            bridge_ts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tsc_out.status.success(),
+        "tsc failed: {}",
+        String::from_utf8_lossy(&tsc_out.stderr)
+    );
+    std::fs::write(dir.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
+
+    let delivered_path = dir.path().join("delivered.json");
+    let warnings_path = dir.path().join("warnings.json");
+    let ready_path = dir.path().join("ready.txt");
+    let harness_path = dir.path().join("harness.mjs");
+    std::fs::write(
+        &harness_path,
+        r#"
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const dir = process.argv[2];
+const deliveredPath = process.argv[3];
+const warningsPath = process.argv[4];
+const readyPath = process.argv[5];
+
+process.env.XDG_RUNTIME_DIR = dir;
+process.env.XDG_STATE_HOME = dir;
+process.env.HYPERSESSION_SOCKET = join(dir, "no-daemon.sock");
+
+process.on("unhandledRejection", (err) => {
+  console.error("UNHANDLED_REJECTION:", err);
+  process.exit(99);
+});
+
+const { default: register } = await import(join(dir, "hypersession-bridge.js"));
+
+const handlers = new Map();
+let idle = true;
+const delivered = [];
+const warnings = [];
+let rejectLateTurn;
+
+const ctx = {
+  cwd: dir,
+  isIdle: () => idle,
+  abort: () => {
+    idle = true;
+  },
+};
+
+const pi = {
+  on(event, fn) {
+    const arr = handlers.get(event) ?? [];
+    arr.push(fn);
+    handlers.set(event, arr);
+  },
+  sendUserMessage(text, opts) {
+    delivered.push({ text, opts: opts ?? null, wasIdle: idle });
+    writeFileSync(deliveredPath, JSON.stringify(delivered));
+    if (text === "__fail_immediately__") {
+      return Promise.reject(new Error("immediate dispatch failure"));
+    }
+    if (text === "__fail_late__") {
+      idle = false;
+      return new Promise((_, reject) => {
+        rejectLateTurn = () => reject(new Error("late turn failure"));
+      });
+    }
+    if (idle) {
+      idle = false;
+      // Resolves only after the full turn would finish (longer than client IPC timeout).
+      return new Promise(() => {});
+    }
+    return Promise.resolve();
+  },
+  logger: {
+    warn(msg, meta) {
+      warnings.push({ msg, meta });
+      writeFileSync(warningsPath, JSON.stringify(warnings));
+    },
+  },
+};
+
+register(pi);
+for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+writeFileSync(readyPath, String(process.pid));
+
+process.on("SIGUSR1", () => {
+  rejectLateTurn?.();
+});
+
+process.on("SIGTERM", () => {
+  for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+  process.exit(0);
+});
+
+setInterval(() => {}, 1000);
+"#,
+    )
+    .unwrap();
+
+    let mut child = tokio::process::Command::new("node")
+        .arg(&harness_path)
+        .arg(dir.path())
+        .arg(&delivered_path)
+        .arg(&warnings_path)
+        .arg(&ready_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_pid = None;
+    for _ in 0..50 {
+        if let Ok(raw) = std::fs::read_to_string(&ready_path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && dir
+                .path()
+                .join(format!("hypersession-omp-{pid}.sock"))
+                .exists()
+        {
+            child_pid = Some(pid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = child_pid.expect("bridge harness did not become ready");
+
+    let transport = KittyOmpTransport::new()
+        .with_timeouts(Duration::from_millis(300), Duration::from_millis(300))
+        .with_ipc_socket_dir(dir.path().to_path_buf());
+
+    // 1. Idle dispatch whose turn stays pending longer than the 300ms IPC timeout
+    //    must still succeed promptly so the Orchestrator never times out and retries.
+    let res = transport
+        .omp_ipc_request(
+            pid,
+            &OmpIpcRequest::Dispatch {
+                text: "check branch".into(),
+                mode: Some(DispatchMode::Steer),
+            },
+        )
+        .await;
+
+    // 2. Immediate async rejection must still surface as ok=false.
+    let imm_err = transport
+        .omp_ipc_request(
+            pid,
+            &OmpIpcRequest::Dispatch {
+                text: "__fail_immediately__".into(),
+                mode: Some(DispatchMode::Steer),
+            },
+        )
+        .await;
+
+    // 3. Late rejection after ack must not crash the bridge via unhandledRejection.
+    let late_ack = transport
+        .omp_ipc_request(
+            pid,
+            &OmpIpcRequest::Dispatch {
+                text: "__fail_late__".into(),
+                mode: Some(DispatchMode::Interrupt),
+            },
+        )
+        .await;
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "bridge process exited unexpectedly after late turn rejection"
+    );
+
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let ok_resp = res.unwrap_or_else(|e| panic!("idle dispatch should not time out: {e:?}; stderr={stderr}"));
+    assert!(ok_resp.ok, "expected ok=true, got {ok_resp:?}");
+
+    let imm_resp = imm_err.unwrap();
+    assert!(!imm_resp.ok, "immediate rejection must return ok=false");
+    assert!(
+        imm_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("immediate dispatch failure")),
+        "unexpected immediate error: {imm_resp:?}"
+    );
+
+    let late_resp = late_ack.unwrap();
+    assert!(late_resp.ok, "late-failing turn should still ack dispatch");
+
+    let delivered: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&delivered_path).unwrap()).unwrap();
+    assert_eq!(delivered.as_array().unwrap().len(), 3);
+    assert_eq!(delivered[0]["text"], "check branch");
+    assert_eq!(delivered[0]["wasIdle"], true);
+
+    let warnings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&warnings_path).unwrap()).unwrap();
+    assert!(
+        warnings
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["meta"]["error"] == "late turn failure"),
+        "expected late failure to be logged, got {warnings:?}"
+    );
+}

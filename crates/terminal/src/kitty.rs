@@ -401,7 +401,9 @@ impl TerminalTransport for KittyOmpTransport {
                 .await
                 .map_err(|err| TransportError::Other(format!("omp IPC read error: {err}")))?;
             if n == 0 {
-                return Err(TransportError::OmpIpcUnavailable(pid));
+                return Err(TransportError::Other(format!(
+                    "omp IPC closed before response for pid {pid}"
+                )));
             }
             serde_json::from_str::<OmpIpcResponse>(resp_line.trim())
                 .map_err(|err| TransportError::Other(format!("omp IPC decode error: {err}")))

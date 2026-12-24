@@ -73,6 +73,54 @@ interface ExtensionAPI {
 }
 
 let rootSessionRegistered = false;
+const DISPATCH_ACK_GRACE_MS = 50;
+
+/**
+ * Waits briefly for `sendUserMessage` to either settle immediately (e.g. busy steer/followUp
+ * or immediate validation rejection) or start an idle turn. When idle, `omp`'s `sendUserMessage`
+ * resolves only after the entire agent turn finishes, which would otherwise exceed the daemon's
+ * IPC timeout and cause the Orchestrator to retry and duplicate the message.
+ */
+async function awaitDispatchStart(
+  result: Promise<void> | void,
+  onLateError: (err: unknown) => void,
+): Promise<void> {
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("then" in result) ||
+    typeof result.then !== "function"
+  ) {
+    return;
+  }
+  let settled = false;
+  const guarded = Promise.resolve(result).then(
+    () => {
+      settled = true;
+    },
+    (err: unknown) => {
+      if (settled) {
+        onLateError(err);
+        return;
+      }
+      settled = true;
+      throw err;
+    },
+  );
+  const { promise: gracePromise, resolve: resolveGrace } = Promise.withResolvers<void>();
+  const timer = setTimeout(() => {
+    settled = true;
+    resolveGrace();
+  }, DISPATCH_ACK_GRACE_MS);
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
+  try {
+    await Promise.race([guarded, gracePromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function readProcStartTime(pid: number): number | undefined {
   try {
@@ -292,11 +340,14 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
           }
           const deliverAs: DeliverAs = req.mode === "queue" ? "followUp" : "steer";
           const idle = lastCtx?.isIdle?.() ?? true;
-          if (idle) {
-            await pi.sendUserMessage(text);
-          } else {
-            await pi.sendUserMessage(text, { deliverAs });
-          }
+          const sendResult = idle
+            ? pi.sendUserMessage(text)
+            : pi.sendUserMessage(text, { deliverAs });
+          await awaitDispatchStart(sendResult, (err) => {
+            pi.logger?.warn?.("hypersession-bridge dispatch turn failed", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
           return { id: req.id, ok: true, message: "dispatched" };
         }
         case "cancel": {
