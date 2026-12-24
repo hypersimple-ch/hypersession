@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod events;
+
+pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_question_text};
+
 use chrono::Utc;
 use hypersession_core::{
     AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    ProjectResolveError, Store, VoiceProvider, VoiceState, Worker, WorkerStatus,
+    ProjectResolveError, Store, TurnSummarizer, VoiceProvider, VoiceState, Worker, WorkerStatus,
 };
 use hypersession_terminal::{
     DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWindowInfo,
@@ -19,7 +23,7 @@ use hypersession_terminal::{
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -29,6 +33,7 @@ pub mod dispatch;
 pub use dispatch::WorkerContext;
 
 const LOG_HISTORY_LIMIT: usize = 50;
+const EVENT_CHANNEL_CAPACITY: usize = 64;
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -91,6 +96,8 @@ pub struct DaemonRuntime {
     store: Arc<Store>,
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
+    events: EventProcessor,
+    event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
     revision_tx: watch::Sender<u64>,
 }
@@ -112,12 +119,15 @@ impl DaemonRuntime {
         discovery_paths: DiscoveryPaths,
     ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             socket_path: config.socket_path.clone(),
             project_roots: config.project_roots.clone(),
             store,
             transport,
             discovery_paths,
+            events: EventProcessor::new(TurnSummarizer::from_config(config)),
+            event_tx,
             state: Mutex::new(RuntimeState {
                 voice_enabled: true,
                 provider: config.voice_provider,
@@ -639,6 +649,16 @@ async fn handle_connection(
             continue;
         }
         let response = match serde_json::from_str::<CtlRequest>(trimmed) {
+            Ok(CtlRequest::WorkerEvent { event }) => match runtime.process_worker_event(event).await
+            {
+                Ok(_) => CtlResponse::Ok {
+                    message: Some("worker_event_processed".to_string()),
+                    status: Some(runtime.status()),
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("worker_event error: {err}"),
+                },
+            },
             Ok(req) => runtime.handle_request(req),
             Err(err) => CtlResponse::Err {
                 error: format!("invalid request: {err}"),

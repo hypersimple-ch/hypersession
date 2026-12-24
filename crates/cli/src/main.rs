@@ -18,7 +18,7 @@ use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
 };
-use hypersession_terminal::{InstallOptions, install};
+use hypersession_terminal::{HookEnv, InstallOptions, handle_agy_hook, install};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -54,7 +54,7 @@ enum Commands {
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
     },
-    /// Receive CLI hook events (wired in issue #5).
+    /// Receive CLI hook events synchronously without heavy runtime initialization.
     Hook {
         /// Hook source CLI (e.g. agy).
         source: String,
@@ -91,10 +91,34 @@ impl From<ProviderArg> for VoiceProvider {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // Fast synchronous hook path: never initialize Tokio, tracing, or AppConfig.
+    if let Some(Commands::Hook { source }) = &cli.command {
+        if source == "agy" {
+            let mut stdin_buf = String::new();
+            let _ = io::Read::read_to_string(&mut io::stdin(), &mut stdin_buf);
+            let mut env = HookEnv::from_process();
+            if let Some(socket) = cli.socket {
+                env.daemon_socket = socket;
+            }
+            let out = handle_agy_hook(&stdin_buf, &env);
+            println!("{out}");
+            return Ok(());
+        }
+        println!("{{}}");
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to start async runtime")?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     if cli.headless || cli.command.is_some() {
@@ -136,9 +160,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::Hook { source }) => {
-            bail!("`hypersession hook {source}` is not implemented yet (scheduled for issue #5)");
-        }
+        Some(Commands::Hook { .. }) => unreachable!("handled synchronously in main"),
         Some(Commands::Install) => {
             let opts = InstallOptions::default_options(None)
                 .map_err(|err| anyhow::anyhow!(err))?;
