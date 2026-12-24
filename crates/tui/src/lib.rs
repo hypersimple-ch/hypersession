@@ -1,3 +1,9 @@
+pub mod settings;
+pub use crate::settings::{
+    SettingsField, SettingsKeyOutcome, SettingsSection, SettingsState, handle_settings_key_event,
+    render_settings_screen,
+};
+
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,10 +136,11 @@ pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOu
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TuiState {
     pub selected_worker_index: usize,
     pub spawn_form: Option<SpawnForm>,
+    pub settings: Option<SettingsState>,
     pub status_notice: Option<String>,
     /// `None` auto-follows the newest log lines at the bottom; `Some(offset)` pins scroll from top.
     pub log_scroll: Option<u16>,
@@ -204,6 +211,7 @@ pub enum KeyAction {
     SelectNextWorker,
     FocusSelectedWorker,
     OpenSpawnPrompt,
+    OpenSettings,
     AcknowledgeAttention,
     ScrollLogUp,
     ScrollLogDown,
@@ -223,6 +231,7 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
             KeyAction::Ctl(CtlRequest::SwitchProvider { provider: None })
         }
         (KeyCode::Char('n'), KeyModifiers::NONE) => KeyAction::OpenSpawnPrompt,
+        (KeyCode::Char('s'), KeyModifiers::NONE) => KeyAction::OpenSettings,
         (KeyCode::Char('a'), KeyModifiers::NONE) => KeyAction::AcknowledgeAttention,
         (KeyCode::PageUp, _) | (KeyCode::Char('['), KeyModifiers::NONE) => KeyAction::ScrollLogUp,
         (KeyCode::PageDown, _) | (KeyCode::Char(']'), KeyModifiers::NONE) => {
@@ -265,6 +274,34 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                 maybe_ev = events.next() => {
                     match maybe_ev {
                         Some(Ok(Event::Key(key))) => {
+                            if let Some(settings) = tui_state.settings.as_mut() {
+                                match handle_settings_key_event(settings, key) {
+                                    SettingsKeyOutcome::Continue => {}
+                                    SettingsKeyOutcome::Cancel => {
+                                        tui_state.settings = None;
+                                        tui_state.status_notice = None;
+                                    }
+                                    SettingsKeyOutcome::Save(updated, notice) => {
+                                        match frontend
+                                            .execute(FrontendCommand::SaveSettings {
+                                                config: updated,
+                                            })
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                tui_state.settings = None;
+                                                tui_state.status_notice = Some(notice);
+                                            }
+                                            Err(err) => {
+                                                error!(%err, "failed to save settings from TUI");
+                                                settings.error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
                             if let Some(form) = tui_state.spawn_form.as_mut() {
                                 match handle_spawn_key_event(form, key) {
                                     SpawnKeyOutcome::Continue => {}
@@ -288,10 +325,11 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                                 project,
                                                 name: None,
                                                 model: None,
-                                                cli: submitted.cli,
+                                                cli: Some(submitted.cli),
                                                 prompt,
                                                 use_worktree: None,
                                                 branch_name: None,
+                                                base_branch: None,
                                                 focus: true,
                                             };
                                             match frontend.execute(cmd).await {
@@ -339,6 +377,22 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                 }
                                 KeyAction::OpenSpawnPrompt => {
                                     tui_state.spawn_form = Some(SpawnForm::default());
+                                }
+                                KeyAction::OpenSettings => {
+                                    match frontend.execute(FrontendCommand::LoadSettings).await {
+                                        Ok(FrontendOutcome::SettingsLoaded { config }) => {
+                                            tui_state.settings = Some(SettingsState::new(config));
+                                        }
+                                        Ok(_) => {
+                                            tui_state.status_notice =
+                                                Some("Settings load returned unexpected outcome".to_string());
+                                        }
+                                        Err(err) => {
+                                            error!(%err, "failed to load settings from TUI");
+                                            tui_state.status_notice =
+                                                Some(format!("Settings load failed: {err}"));
+                                        }
+                                    }
                                 }
                                 KeyAction::AcknowledgeAttention => {
                                     let target_id = tui_state
@@ -453,6 +507,21 @@ pub fn render_snapshot_with_state(
 
     render_status_bar(frame, chunks[0], snapshot);
 
+    if let Some(settings) = &state.settings {
+        let body = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1)])
+            .split(Rect::new(
+                chunks[1].x,
+                chunks[1].y,
+                chunks[1].width,
+                chunks[1].height.saturating_add(chunks[2].height),
+            ));
+        render_settings_screen(frame, body[0], settings);
+        render_footer(frame, chunks[3], state);
+        return;
+    }
+
     let middle = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -469,7 +538,33 @@ pub fn render_snapshot_with_state(
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let line = if state.spawn_form.is_some() {
+    let line = if let Some(settings) = &state.settings {
+        if settings.is_editing() {
+            Line::from(vec![
+                hint_key(" Enter"),
+                hint_desc(":apply "),
+                hint_key("Ctrl+U"),
+                hint_desc(":clear "),
+                hint_key("Ctrl+S"),
+                hint_desc(":save "),
+                hint_key("Esc"),
+                hint_desc(":cancel edit"),
+            ])
+        } else {
+            Line::from(vec![
+                hint_key(" j/k"),
+                hint_desc(":nav "),
+                hint_key("Space"),
+                hint_desc(":toggle/edit "),
+                hint_key("e"),
+                hint_desc(":edit "),
+                hint_key("Enter/Ctrl+S"),
+                hint_desc(":save "),
+                hint_key("Esc"),
+                hint_desc(":cancel"),
+            ])
+        }
+    } else if state.spawn_form.is_some() {
         Line::from(vec![
             hint_key(" Tab"),
             hint_desc(":field  "),
@@ -490,23 +585,25 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     } else {
         Line::from(vec![
             hint_key(" j/k"),
-            hint_desc(":select  "),
+            hint_desc(":select "),
             hint_key("Enter"),
-            hint_desc(":focus  "),
+            hint_desc(":focus "),
             hint_key("n"),
-            hint_desc(":spawn  "),
+            hint_desc(":spawn "),
             hint_key("a"),
-            hint_desc(":ack  "),
+            hint_desc(":ack "),
             hint_key("[/]"),
-            hint_desc(":scroll  "),
+            hint_desc(":scroll "),
             hint_key("m"),
-            hint_desc(":mute  "),
+            hint_desc(":mute "),
             hint_key("Space"),
-            hint_desc(":PTT  "),
+            hint_desc(":PTT "),
             hint_key("v"),
-            hint_desc(":voice  "),
+            hint_desc(":voice "),
             hint_key("p"),
-            hint_desc(":provider  "),
+            hint_desc(":provider "),
+            hint_key("s"),
+            hint_desc(":settings "),
             hint_key("q"),
             hint_desc(":quit"),
         ])

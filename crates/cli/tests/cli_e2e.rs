@@ -61,6 +61,8 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     assert!(sock.exists());
 
     let child = isolated_command(&bin_path())
+        .current_dir(dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)
@@ -76,6 +78,8 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
 
     // 2. Concurrent second instance must fail clearly.
     let dup = isolated_command(&bin_path())
+        .current_dir(dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)
@@ -123,6 +127,8 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
 
     // 5. SIGINT removes socket cleanly as well.
     let child2 = isolated_command(&bin_path())
+        .current_dir(dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)

@@ -4,8 +4,8 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::{
-    AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage, OrchestratorRole,
-    Worker, WorkerCli,
+    AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
+    OrchestratorRole, Worker, WorkerCli,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ pub struct FrontendSnapshot {
     pub tools: Vec<ToolSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendCommand {
     Ctl {
@@ -53,13 +53,16 @@ pub enum FrontendCommand {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        cli: WorkerCli,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli: Option<WorkerCli>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         use_worktree: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_branch: Option<String>,
         #[serde(default = "default_true")]
         focus: bool,
     },
@@ -71,19 +74,24 @@ pub enum FrontendCommand {
         group: String,
         enabled: bool,
     },
+    LoadSettings,
+    SaveSettings {
+        config: AppConfig,
+    },
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FrontendOutcome {
     Ack,
     Ctl { response: CtlResponse },
     WorkerSpawned { worker: Worker },
     AttentionAcknowledged { acknowledged: bool },
+    SettingsLoaded { config: AppConfig },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]

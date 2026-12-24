@@ -83,7 +83,7 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     let snap = controller.snapshot();
     assert_eq!(snap.workers.len(), 1);
     assert_eq!(snap.attention.len(), 1);
-    assert_eq!(snap.tools.len(), 13);
+    assert_eq!(snap.tools.len(), 14);
     assert!(snap.tools.iter().all(|t| t.enabled));
     assert_eq!(snap.streaming_messages.len(), 1);
     assert_eq!(snap.streaming_messages[0].text, "On it");
@@ -232,4 +232,52 @@ async fn controller_subscribe_forwards_external_runtime_and_registry_changes() {
         .find(|t| t.name == "list_projects")
         .unwrap();
     assert!(!proj.enabled);
+}
+
+#[tokio::test]
+async fn controller_loads_and_saves_settings_in_sqlite() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let db_path = PathBuf::from("/tmp/test-ctrl.db");
+    let sock_path = PathBuf::from("/tmp/test-ctrl.sock");
+    let controller = OrchestratorController::with_paths(
+        runtime,
+        registry,
+        db_path.clone(),
+        sock_path.clone(),
+    );
+
+    // Initially empty SQLite returns defaults.
+    let loaded = controller
+        .execute(FrontendCommand::LoadSettings)
+        .await
+        .unwrap();
+    let FrontendOutcome::SettingsLoaded { mut config } = loaded else {
+        panic!("expected SettingsLoaded, got {loaded:?}");
+    };
+    assert_eq!(config.db_path, db_path);
+    assert_eq!(config.socket_path, sock_path);
+
+    // Save updated settings and reload.
+    config.default_worker_cli = WorkerCli::Agy;
+    config.default_worker_model = Some("gemini-4-neon-high".into());
+    config.gemini_api_key = Some("sk-gem-test".into());
+    let saved = controller
+        .execute(FrontendCommand::SaveSettings {
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved, FrontendOutcome::Ack);
+
+    let reloaded = controller
+        .execute(FrontendCommand::LoadSettings)
+        .await
+        .unwrap();
+    let FrontendOutcome::SettingsLoaded { config: got } = reloaded else {
+        panic!("expected SettingsLoaded, got {reloaded:?}");
+    };
+    assert_eq!(got.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(got.default_worker_model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(got.gemini_api_key.as_deref(), Some("sk-gem-test"));
 }

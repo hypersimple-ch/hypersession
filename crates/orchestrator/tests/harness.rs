@@ -35,6 +35,7 @@ struct FakeModelState {
     sent_silent: Vec<String>,
     sent_user_text: Vec<String>,
     sent_tool_outputs: Vec<(String, String, Value)>,
+    applied_settings: Vec<HashMap<String, Option<String>>>,
     close_count: usize,
 }
 
@@ -91,6 +92,14 @@ impl RealtimeModel for FakeRealtimeModel {
 
     fn update_support(&self) -> SessionUpdateSupport {
         self.update_support
+    }
+
+    fn apply_settings_entries(&self, entries: &HashMap<String, Option<String>>) {
+        self.state
+            .lock()
+            .unwrap()
+            .applied_settings
+            .push(entries.clone());
     }
 
     async fn connect(
@@ -473,7 +482,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
         state.lock().unwrap().connect_calls.len() == 1
     })
     .await;
-    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 13);
+    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 14);
 
     registry.set_tool_enabled("list_projects", false).unwrap();
 
@@ -484,7 +493,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
 
     let st = state.lock().unwrap();
     assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
-    assert_eq!(st.update_calls[0].tools.len(), 12);
+    assert_eq!(st.update_calls[0].tools.len(), 13);
     assert!(
         !st.update_calls[0]
             .tools
@@ -549,7 +558,7 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
     assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
     let (cfg, resumed) = &st.connect_calls[1];
     assert!(*resumed, "reconnect must mark resumed=true");
-    assert_eq!(cfg.tools.len(), 12);
+    assert_eq!(cfg.tools.len(), 13);
     assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
     assert!(
         cfg.instructions.contains("Remember the billing bug"),
@@ -847,4 +856,51 @@ async fn harness_forwards_silent_context_sync_directly_to_session() {
     .await;
 
     handle.shutdown().await;
+}
+
+#[test]
+fn harness_refreshes_voice_config_from_sqlite_live() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let mut harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: false,
+            enable_audio_io: false,
+        },
+    );
+
+    // Empty settings table returns false and does not call apply_settings_entries.
+    assert!(!harness.refresh_voice_config_from_store());
+    assert!(state.lock().unwrap().applied_settings.is_empty());
+
+    // Saving settings to SQLite pushes entries to all models without disrupting sessions.
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/h.db"), PathBuf::from("/tmp/h.sock"));
+    cfg.openai_api_key = Some("sk-oa-refreshed".into());
+    cfg.voice_idle_sleep_ms = 12_345;
+    store.save_settings(&cfg).unwrap();
+
+    assert!(harness.refresh_voice_config_from_store());
+    let applied = state.lock().unwrap().applied_settings.clone();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(
+        applied[0].get("openai_api_key").and_then(|v| v.as_deref()),
+        Some("sk-oa-refreshed")
+    );
+    assert_eq!(
+        applied[0]
+            .get("voice_idle_sleep_ms")
+            .and_then(|v| v.as_deref()),
+        Some("12345")
+    );
+    assert_eq!(state.lock().unwrap().close_count, 0);
 }

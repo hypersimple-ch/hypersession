@@ -813,3 +813,54 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     );
     assert_eq!(session.next_event().await.unwrap(), None);
 }
+
+#[test]
+fn provider_models_apply_settings_entries_live() {
+    use hypersession_core::AppConfig;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let base_cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+
+    let openai = OpenAiRealtimeModel::new(ProviderEndpointConfig::from_app_config(
+        &base_cfg,
+        VoiceProvider::Openai,
+    ));
+    let el = ElevenLabsRealtimeModel::new(ProviderEndpointConfig::from_app_config(
+        &base_cfg,
+        VoiceProvider::Elevenlabs,
+    ));
+    let gemini = GeminiLiveModel::new(ProviderEndpointConfig::from_app_config(
+        &base_cfg,
+        VoiceProvider::Gemini,
+    ));
+
+    assert!(!openai.has_api_key());
+    assert!(!el.has_api_key());
+    assert!(!gemini.has_api_key());
+
+    let mut entries = HashMap::new();
+    entries.insert("openai_api_key".into(), Some("sk-oa-live".into()));
+    entries.insert("elevenlabs_api_key".into(), Some("sk-el-live".into()));
+    entries.insert("gemini_api_key".into(), Some("sk-gem-live".into()));
+    entries.insert("voice_speed".into(), Some("1.25".into()));
+    entries.insert("gemini_thinking_level".into(), Some("low".into()));
+
+    openai.apply_settings_entries(&entries);
+    el.apply_settings_entries(&entries);
+    gemini.apply_settings_entries(&entries);
+
+    assert!(openai.has_api_key());
+    assert!(el.has_api_key());
+    assert!(gemini.has_api_key());
+
+    // Clearing a key removes it cleanly.
+    let mut cleared = HashMap::new();
+    cleared.insert("openai_api_key".into(), Some("".into()));
+    cleared.insert("gemini_api_key".into(), None);
+    openai.apply_settings_entries(&cleared);
+    gemini.apply_settings_entries(&cleared);
+    assert!(!openai.has_api_key());
+    assert!(el.has_api_key());
+    assert!(!gemini.has_api_key());
+}

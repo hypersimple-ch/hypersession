@@ -18,7 +18,10 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(CancelWorkerTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(ArchiveWorkerTool { runtime }),
+        Arc::new(ArchiveWorkerTool {
+            runtime: runtime.clone(),
+        }),
+        Arc::new(ResetWorkerBranchTool { runtime }),
     ]
 }
 
@@ -32,17 +35,18 @@ impl Tool for CreateWorkerTool {
         ToolSpec {
             name: "create_worker".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Fuzzy-match project, auto-create isolated git worktree when repo shared (or useWorktree: true), spawn Worker, and optionally set Focus. Ask user for model first if unspecified.".to_string(),
+            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn immediately using configured SQLite defaults (do not ask for a model first). Returns the created Worker and resolved baseBranch.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Project name or path." },
-                    "name": { "type": "string", "description": "Optional Worker display name." },
-                    "model": { "type": "string", "description": "Model identifier to launch with." },
-                    "provider": { "type": "string", "description": "CLI provider ('agy' or 'omp')." },
+                    "name": { "type": "string", "description": "Optional Worker display name (auto-assigned if omitted)." },
+                    "model": { "type": "string", "description": "Optional model identifier override (defaults to configured SQLite default)." },
+                    "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
                     "prompt": { "type": "string", "description": "Initial task prompt." },
-                    "useWorktree": { "type": "boolean", "description": "Create an isolated git worktree." },
-                    "branchName": { "type": "string", "description": "Optional branch name for worktree." },
+                    "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
+                    "branchName": { "type": "string", "description": "Optional branch name for worktree (defaults to worker/<name>)." },
+                    "baseBranch": { "type": "string", "description": "Optional local base branch or ref (defaults to local main, master, then HEAD)." },
                     "focus": { "type": "boolean", "description": "Switch Focus to the new Worker (default true)." }
                 },
                 "required": ["project"]
@@ -53,9 +57,11 @@ impl Tool for CreateWorkerTool {
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let project = req_str(&args, "project")?;
         let cli = match opt_str(&args, "provider") {
-            Some(raw) => WorkerCli::parse(&raw.to_ascii_lowercase())
-                .ok_or_else(|| format!("invalid provider '{raw}' (expected 'agy' or 'omp')"))?,
-            None => WorkerCli::Omp,
+            Some(raw) => Some(
+                WorkerCli::parse(&raw.to_ascii_lowercase())
+                    .ok_or_else(|| format!("invalid provider '{raw}' (expected 'agy' or 'omp')"))?,
+            ),
+            None => None,
         };
         let params = CreateWorkerParams {
             project: project.to_string(),
@@ -65,14 +71,18 @@ impl Tool for CreateWorkerTool {
             prompt: opt_str(&args, "prompt").map(str::to_string),
             use_worktree: args.get("useWorktree").and_then(Value::as_bool),
             branch_name: opt_str(&args, "branchName").map(str::to_string),
+            base_branch: opt_str(&args, "baseBranch").map(str::to_string),
             focus: args.get("focus").and_then(Value::as_bool).unwrap_or(true),
         };
-        let worker = self
+        let created = self
             .runtime
-            .create_worker(params)
+            .create_worker_detailed(params)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({
+            "worker": created.worker,
+            "baseBranch": created.base_branch,
+        }))
     }
 }
 
@@ -118,7 +128,7 @@ impl Tool for ArchiveWorkerTool {
         ToolSpec {
             name: "archive_worker".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Archive a finished Worker; remove worktree only if clean (or force: true). Never auto-merge or delete branch.".to_string(),
+            description: "Archive a finished Worker while retaining its worktree in the reusable pool. Never auto-deletes worktrees, auto-merges, or deletes branches.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -137,6 +147,44 @@ impl Tool for ArchiveWorkerTool {
         let worker = self
             .runtime
             .archive_worker(&worker_id, force)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "worker": worker }))
+    }
+}
+
+struct ResetWorkerBranchTool {
+    runtime: Arc<DaemonRuntime>,
+}
+
+#[async_trait]
+impl Tool for ResetWorkerBranchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "reset_worker_branch".to_string(),
+            group: GROUP_WORKERS_LIFECYCLE.to_string(),
+            description: "Recreate a Worker's branch on the same worktree from a different local base branch via git checkout -B (never rebasing, cherry-picking, or running git fetch), update SQLite branch_name, and send /clear to reset conversation context. Refuses dirty worktrees unless force is true.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "baseBranch": { "type": "string", "description": "Local base branch or commit ref to reset from." },
+                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "branchName": { "type": "string", "description": "Optional branch name (defaults to current branch or worker/<slug(name)>)." },
+                    "force": { "type": "boolean", "description": "Force reset even if the worktree has uncommitted changes (default false)." }
+                },
+                "required": ["baseBranch"]
+            }),
+        }
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+        let base_branch = req_str(&args, "baseBranch")?;
+        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let branch_name = opt_str(&args, "branchName");
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let worker = self
+            .runtime
+            .reset_worker_branch(worker_id.as_deref(), base_branch, branch_name, force)
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({ "worker": worker }))

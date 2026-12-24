@@ -1,7 +1,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
@@ -441,4 +441,138 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
         "expected AttentionEnqueued for unfocused omp window, got {ev_unfocused:?}"
     );
     assert_eq!(store.list_attention().unwrap().len(), 1);
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git command failed");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_path() {
+    let (runtime, _transport, store) = make_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("hypersession");
+    let main_repo = project_dir.join("hypersession-main");
+    let linked_wt = project_dir.join("hypersession-1");
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&main_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(main_repo.join("README.md"), "# demo\n").unwrap();
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    let wt_str = linked_wt.to_string_lossy().into_owned();
+    run_git(&main_repo, &["worktree", "add", "-b", "worker/reg-1", &wt_str]);
+
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_wt = std::fs::canonicalize(&linked_wt).unwrap();
+
+    // 1. Registering a new worker inside a linked worktree resolves main repo_path, worktree_path, and branch.
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 5001,
+            proc_start_time: Some(101),
+            cwd: linked_wt.clone(),
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(51),
+            session_id: Some("sess-reg-1".into()),
+            title: Some("RegWt".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let w1 = store
+        .list_workers(false)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.pid == 5001)
+        .unwrap();
+    assert_eq!(w1.repo_path, canonical_main);
+    assert_eq!(w1.worktree_path, Some(canonical_wt.clone()));
+    assert_eq!(w1.branch_name.as_deref(), Some("worker/reg-1"));
+
+    // 2. Updating an existing worker (e.g. spawned with canonical repo_path) from its linked worktree
+    // MUST preserve canonical main repo_path and update worktree_path/branch_name.
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 5001,
+            proc_start_time: Some(101),
+            cwd: linked_wt.join("subdir_that_does_not_exist_falls_back_or_wt"),
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(51),
+            session_id: Some("sess-reg-1b".into()),
+            title: Some("RegWt".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let w1_after_nonexistent = store.get_worker(&w1.id).unwrap().unwrap();
+    assert_eq!(w1_after_nonexistent.repo_path, canonical_main);
+    assert_eq!(w1_after_nonexistent.worktree_path, Some(canonical_wt.clone()));
+    assert_eq!(
+        w1_after_nonexistent.branch_name.as_deref(),
+        Some("worker/reg-1")
+    );
+
+    // 3. Re-registering with the actual linked worktree cwd still keeps canonical repo_path.
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 5001,
+            proc_start_time: Some(101),
+            cwd: linked_wt,
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(51),
+            session_id: Some("sess-reg-1c".into()),
+            title: Some("RegWt".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let w1_after_wt = store.get_worker(&w1.id).unwrap().unwrap();
+    assert_eq!(w1_after_wt.repo_path, canonical_main);
+    assert_eq!(w1_after_wt.worktree_path, Some(canonical_wt));
+    assert_eq!(w1_after_wt.branch_name.as_deref(), Some("worker/reg-1"));
+
+    // 4. Registering a new worker inside main checkout sets worktree_path = None and branch_name = Some("main").
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Agy,
+            pid: 5002,
+            proc_start_time: Some(202),
+            cwd: main_repo,
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(52),
+            session_id: Some("sess-reg-2".into()),
+            title: Some("RegMain".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let w2 = store
+        .list_workers(false)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.pid == 5002)
+        .unwrap();
+    assert_eq!(w2.repo_path, canonical_main);
+    assert_eq!(w2.worktree_path, None);
+    assert_eq!(w2.branch_name.as_deref(), Some("main"));
 }

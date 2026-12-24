@@ -7,7 +7,7 @@ pub use hypersession_terminal::WorkerContext;
 use crate::{DaemonError, DaemonRuntime};
 
 impl DaemonRuntime {
-    fn resolve_target_worker(&self, worker_id: Option<&str>) -> Result<Worker, DaemonError> {
+    pub(crate) fn resolve_target_worker(&self, worker_id: Option<&str>) -> Result<Worker, DaemonError> {
         let target_id = match worker_id {
             Some(id) => id.to_string(),
             None => self

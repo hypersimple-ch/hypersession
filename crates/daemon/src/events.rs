@@ -10,7 +10,7 @@ use hypersession_core::{
     WorkerCli, WorkerEvent, WorkerStatus, evaluate_turn_boundary, format_silent_context_sync,
     format_turn_boundary_prompt,
 };
-use hypersession_terminal::{TranscriptRole, WorkerContext};
+use hypersession_terminal::{TranscriptRole, WorkerContext, resolve_git_metadata};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -158,7 +158,18 @@ impl DaemonRuntime {
                 transcript_path,
             } => {
                 let name = default_worker_name(title.as_deref(), &cwd, cli, pid);
-                let mut worker = find_worker_for_event(&workers, cli, pid).unwrap_or_else(|| {
+                let git_meta = resolve_git_metadata(&cwd);
+                let existing = find_worker_for_event(&workers, cli, pid);
+                let is_existing = existing.is_some();
+                let mut worker = existing.unwrap_or_else(|| {
+                    let (repo_path, worktree_path, branch_name) = match &git_meta {
+                        Some(meta) => (
+                            meta.repo_path.clone(),
+                            meta.worktree_path.clone(),
+                            meta.branch_name.clone(),
+                        ),
+                        None => (cwd.clone(), None, None),
+                    };
                     Worker {
                         id: format!("{}-{}", cli.as_str(), Uuid::new_v4().simple()),
                         cli,
@@ -170,9 +181,9 @@ impl DaemonRuntime {
                         kitty_window_id,
                         session_id: session_id.clone(),
                         transcript_path: transcript_path.clone(),
-                        repo_path: cwd.clone(),
-                        worktree_path: None,
-                        branch_name: None,
+                        repo_path,
+                        worktree_path,
+                        branch_name,
                         model: None,
                         status: WorkerStatus::Idle,
                         last_summary: None,
@@ -186,7 +197,13 @@ impl DaemonRuntime {
                 });
 
                 worker.proc_start_time = proc_start_time.or(worker.proc_start_time);
-                worker.repo_path = cwd;
+                if let Some(meta) = git_meta {
+                    worker.repo_path = meta.repo_path;
+                    worker.worktree_path = meta.worktree_path;
+                    worker.branch_name = meta.branch_name;
+                } else if !is_existing {
+                    worker.repo_path = cwd;
+                }
                 worker.kitty_socket = kitty_socket.or(worker.kitty_socket);
                 worker.kitty_window_id = kitty_window_id.or(worker.kitty_window_id);
                 worker.session_id = session_id.or(worker.session_id);

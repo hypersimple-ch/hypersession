@@ -1,7 +1,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
@@ -186,4 +186,97 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
         *backend.presented_worker_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
     );
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git command failed");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let project_dir = dir.path().join("hypersession");
+    let main_repo = project_dir.join("hypersession-main");
+    let linked_wt = project_dir.join("hypersession-1");
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&main_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(main_repo.join("README.md"), "# demo\n").unwrap();
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    let wt_str = linked_wt.to_string_lossy().into_owned();
+    run_git(&main_repo, &["worktree", "add", "-b", "worker/feat-1", &wt_str]);
+
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_wt = std::fs::canonicalize(&linked_wt).unwrap();
+
+    let backend = Arc::new(FakeWorkerBackend::default());
+    *backend.discovered.lock().unwrap() = vec![
+        DiscoveredWorker {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            proc_start_time: Some(3333),
+            name: "wt-worker".into(),
+            cwd: linked_wt.clone(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(31),
+            kitty_focused: Some(false),
+            ipc_socket: None,
+            session_id: None,
+            status: WorkerStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredWorker {
+            cli: WorkerCli::Agy,
+            pid: 3002,
+            proc_start_time: Some(4444),
+            name: "main-worker".into(),
+            cwd: main_repo.clone(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(32),
+            kitty_focused: Some(true),
+            ipc_socket: None,
+            session_id: Some("conv-main".into()),
+            status: WorkerStatus::Idle,
+            source: DescriptorSource::SessionBridge,
+        },
+    ];
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend);
+
+    let report = runtime.reconcile_workers().await.unwrap();
+    assert_eq!(report.adopted.len(), 2);
+
+    let workers = store.list_workers(false).unwrap();
+    let wt_worker = workers.iter().find(|w| w.pid == 3001).unwrap();
+    assert_eq!(wt_worker.repo_path, canonical_main);
+    assert_eq!(wt_worker.worktree_path, Some(canonical_wt));
+    assert_eq!(wt_worker.branch_name.as_deref(), Some("worker/feat-1"));
+
+    let main_worker = workers.iter().find(|w| w.pid == 3002).unwrap();
+    assert_eq!(main_worker.repo_path, canonical_main);
+    assert_eq!(main_worker.worktree_path, None);
+    assert_eq!(main_worker.branch_name.as_deref(), Some("main"));
 }

@@ -85,6 +85,11 @@ pub trait RealtimeModel: Send + Sync {
     fn provider(&self) -> VoiceProvider;
     fn has_api_key(&self) -> bool;
     fn update_support(&self) -> SessionUpdateSupport;
+    fn apply_settings_entries(
+        &self,
+        _entries: &std::collections::HashMap<String, Option<String>>,
+    ) {
+    }
     async fn connect(
         &self,
         config: &SessionConfig,

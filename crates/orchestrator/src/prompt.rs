@@ -71,7 +71,8 @@ Match the user's spoken language (French or English)."
    - Never interrupt mid-topic for background updates.\n\
    - `[TURN_BOUNDARY:AUTO_FOCUS]`: Focus already switched; state update + blocker in 1 short sentence.\n\
    - `[TURN_BOUNDARY:BRIEFING]`: Focus unchanged; 1 short phrase per waiting Worker (name + need), then ask in 3–5 words which to focus, then call `switch_focus`.\n\
-7. Creating a Worker & model selection: if user did NOT specify a model, ask in 3–5 words which model they want (calling `list_models` if needed), then pass `model` to `create_worker`. Prefer `useWorktree: true` when repo already has an active Worker."
+7. Creating a Worker: call `create_worker` immediately using configured SQLite defaults (never ask for a model first). Pass optional `baseBranch`, `model`, `provider`, or `name` only when requested. After spawning, confirm concisely with the Worker's name, model, and base branch.\n\
+8. Resetting a Worker's base branch: if the user asks to start an existing Worker from a different local branch, call `reset_worker_branch` with `baseBranch` (only set `force: true` if explicitly requested after a dirty-worktree refusal)."
             .to_string(),
     );
 

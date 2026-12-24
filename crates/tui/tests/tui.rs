@@ -4,13 +4,14 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::{
-    AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus, FrontendCommand,
-    FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage, OrchestratorRole,
-    RuntimeFrontend, StreamingMessage, TurnSource, VoiceProvider, VoiceState, Worker, WorkerCli,
-    WorkerStatus,
+    AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
+    FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
+    OrchestratorRole, RuntimeFrontend, StreamingMessage, TurnSource, VoiceProvider, VoiceState,
+    Worker, WorkerCli, WorkerStatus,
 };
 use hypersession_tui::{
-    KeyAction, SpawnForm, SpawnKeyOutcome, TuiState, handle_key_event, handle_spawn_key_event,
+    KeyAction, SettingsField, SettingsKeyOutcome, SettingsState, SpawnForm, SpawnKeyOutcome,
+    TuiState, handle_key_event, handle_settings_key_event, handle_spawn_key_event,
     render_snapshot, render_snapshot_with_state,
 };
 use ratatui::Terminal;
@@ -19,6 +20,7 @@ use tokio::sync::watch;
 
 struct FakeFrontend {
     snapshot: Mutex<FrontendSnapshot>,
+    settings: Mutex<AppConfig>,
     rev_tx: watch::Sender<u64>,
     commands: Mutex<Vec<FrontendCommand>>,
 }
@@ -28,6 +30,10 @@ impl FakeFrontend {
         let (rev_tx, _) = watch::channel(0u64);
         Self {
             snapshot: Mutex::new(snapshot),
+            settings: Mutex::new(AppConfig::defaults(
+                PathBuf::from("/tmp/fake-tui.db"),
+                PathBuf::from("/tmp/fake-tui.sock"),
+            )),
             rev_tx,
             commands: Mutex::new(Vec::new()),
         }
@@ -109,6 +115,14 @@ impl RuntimeFrontend for FakeFrontend {
                 drop(snap);
                 self.bump();
                 Ok(FrontendOutcome::AttentionAcknowledged { acknowledged })
+            }
+            FrontendCommand::LoadSettings => Ok(FrontendOutcome::SettingsLoaded {
+                config: self.settings.lock().unwrap().clone(),
+            }),
+            FrontendCommand::SaveSettings { config } => {
+                *self.settings.lock().unwrap() = config;
+                self.bump();
+                Ok(FrontendOutcome::Ack)
             }
             _ => Ok(FrontendOutcome::Ack),
         }
@@ -702,4 +716,252 @@ fn tui_renders_live_streaming_user_and_assistant_messages_until_finalized() {
         frame4.contains("Salut, je vérifie tout ça."),
         "missing finalized assistant message:\n{frame4}"
     );
+}
+
+#[test]
+fn tui_footer_shows_settings_hint_and_s_key_opens_settings() {
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot(frame, &frontend.snapshot()))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(
+        rendered.contains("s:settings"),
+        "expected main footer to include s:settings hint:\n{rendered}"
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        KeyAction::OpenSettings
+    );
+}
+
+#[test]
+fn settings_screen_renders_all_sections_and_masks_api_keys() {
+    let mut cfg = AppConfig::defaults(
+        PathBuf::from("/tmp/tui_settings_render.db"),
+        PathBuf::from("/tmp/tui_settings_render.sock"),
+    );
+    cfg.elevenlabs_api_key = Some("sk-el-secret-123".into());
+    cfg.openai_api_key = Some("sk-oa-secret-456".into());
+    cfg.gemini_api_key = Some("sk-gem-secret-789".into());
+    cfg.summarizer_api_key = Some("sk-sum-secret-000".into());
+
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
+    let mut state = TuiState::default();
+    state.settings = Some(SettingsState::new(cfg));
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+
+    for section in ["Worker Defaults", "Projects", "Voice", "Summarizer", "API Keys"] {
+        assert!(
+            rendered.contains(section),
+            "missing section '{section}':\n{rendered}"
+        );
+    }
+
+    for key in [
+        "default_worker_cli",
+        "default_worker_model",
+        "project_roots",
+        "voice_provider",
+        "voice_speed",
+        "voice_idle_sleep_ms",
+        "elevenlabs_realtime_model",
+        "elevenlabs_realtime_voice",
+        "elevenlabs_language",
+        "elevenlabs_api_base_url",
+        "openai_realtime_model",
+        "openai_realtime_voice",
+        "gemini_live_model",
+        "gemini_live_voice",
+        "gemini_language",
+        "gemini_thinking_level",
+        "gemini_api_base_url",
+        "summarizer_api_url",
+        "summarizer_model",
+        "elevenlabs_api_key",
+        "openai_api_key",
+        "gemini_api_key",
+        "summarizer_api_key",
+    ] {
+        assert!(rendered.contains(key), "missing field '{key}':\n{rendered}");
+    }
+
+    for secret in [
+        "sk-el-secret-123",
+        "sk-oa-secret-456",
+        "sk-gem-secret-789",
+        "sk-sum-secret-000",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "secret '{secret}' leaked into Settings screen:\n{rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("••••"),
+        "expected masked secret indicator '••••':\n{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend() {
+    let mut initial = AppConfig::defaults(
+        PathBuf::from("/tmp/tui_settings_flow.db"),
+        PathBuf::from("/tmp/tui_settings_flow.sock"),
+    );
+    initial.openai_api_key = Some("sk-initial-openai".into());
+    initial.gemini_api_key = Some("sk-initial-gemini".into());
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
+    frontend
+        .execute(FrontendCommand::SaveSettings {
+            config: initial.clone(),
+        })
+        .await
+        .unwrap();
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let type_str = |s: &mut SettingsState, text: &str| {
+        for ch in text.chars() {
+            assert_eq!(
+                handle_settings_key_event(s, key(KeyCode::Char(ch))),
+                SettingsKeyOutcome::Continue
+            );
+        }
+    };
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        while s.selected_field() != target {
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+
+    // 1. Discarding with Esc does not mutate frontend settings
+    let mut discard_state = SettingsState::new(initial.clone());
+    handle_settings_key_event(&mut discard_state, key(KeyCode::Char(' ')));
+    assert_eq!(
+        handle_settings_key_event(&mut discard_state, key(KeyCode::Esc)),
+        SettingsKeyOutcome::Cancel
+    );
+    let FrontendOutcome::SettingsLoaded { config: loaded } = frontend
+        .execute(FrontendCommand::LoadSettings)
+        .await
+        .unwrap()
+    else {
+        panic!("expected SettingsLoaded");
+    };
+    assert_eq!(loaded.default_worker_cli, WorkerCli::Omp);
+
+    // 2. Toggle enum fields, edit numeric & secrets, validate invalid speed, save via Enter
+    let mut state = SettingsState::new(loaded);
+    assert_eq!(state.selected_field(), SettingsField::DefaultWorkerCli);
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert_eq!(state.config.default_worker_cli, WorkerCli::Agy);
+
+    jump_to(&mut state, SettingsField::DefaultWorkerModel);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "claude-opus");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        state.config.default_worker_model.as_deref(),
+        Some("claude-opus")
+    );
+
+    jump_to(&mut state, SettingsField::ProjectRoots);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "/tmp/proj-a, /tmp/proj-b");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+
+    jump_to(&mut state, SettingsField::VoiceProvider);
+    assert_eq!(state.config.voice_provider, VoiceProvider::Elevenlabs);
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Openai);
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
+
+    jump_to(&mut state, SettingsField::VoiceSpeed);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "nope");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(state.error.is_some());
+    assert!(state.is_editing());
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "1.25");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(state.error.is_none());
+
+    jump_to(&mut state, SettingsField::OpenaiApiKey);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.config.openai_api_key, None);
+
+    jump_to(&mut state, SettingsField::GeminiApiKey);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "sk-temp-discard");
+    assert_eq!(
+        handle_settings_key_event(&mut state, key(KeyCode::Esc)),
+        SettingsKeyOutcome::Continue
+    );
+    assert_eq!(
+        state.config.gemini_api_key.as_deref(),
+        Some("sk-initial-gemini")
+    );
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "sk-new-gemini");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+
+    let (saved_cfg, notice) = match handle_settings_key_event(&mut state, key(KeyCode::Enter)) {
+        SettingsKeyOutcome::Save(c, n) => (c, n),
+        other => panic!("expected Save, got {other:?}"),
+    };
+    assert!(notice.contains("Settings saved"), "unexpected notice: {notice}");
+    frontend
+        .execute(FrontendCommand::SaveSettings { config: saved_cfg })
+        .await
+        .unwrap();
+
+    let FrontendOutcome::SettingsLoaded { config: reloaded } = frontend
+        .execute(FrontendCommand::LoadSettings)
+        .await
+        .unwrap()
+    else {
+        panic!("expected SettingsLoaded");
+    };
+    assert_eq!(reloaded.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(reloaded.default_worker_model.as_deref(), Some("claude-opus"));
+    assert_eq!(
+        reloaded.project_roots,
+        vec![PathBuf::from("/tmp/proj-a"), PathBuf::from("/tmp/proj-b")]
+    );
+    assert_eq!(reloaded.voice_provider, VoiceProvider::Gemini);
+    assert!((reloaded.voice_speed - 1.25).abs() < f32::EPSILON);
+    assert_eq!(reloaded.openai_api_key, None);
+    assert_eq!(reloaded.gemini_api_key.as_deref(), Some("sk-new-gemini"));
+
+    // 3. Ctrl+S saves directly even while editing
+    let mut state2 = SettingsState::new(reloaded);
+    jump_to(&mut state2, SettingsField::GeminiLiveVoice);
+    handle_settings_key_event(&mut state2, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state2, ctrl('u'));
+    type_str(&mut state2, "Aoede");
+    let (saved2, notice2) = match handle_settings_key_event(&mut state2, ctrl('s')) {
+        SettingsKeyOutcome::Save(c, n) => (c, n),
+        other => panic!("expected Save on Ctrl+S, got {other:?}"),
+    };
+    assert!(
+        notice2.contains("reconnect") || notice2.contains("restart"),
+        "unexpected notice2: {notice2}"
+    );
+    assert_eq!(saved2.gemini_live_voice, "Aoede");
 }

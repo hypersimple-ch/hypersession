@@ -3,10 +3,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use hypersession_core::{
-    AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus, FrontendCommand,
-    FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage, OrchestratorRole,
-    RuntimeFrontend, StreamingMessage, ToolSummary, VoiceProvider, VoiceState, Worker, WorkerCli,
-    WorkerStatus,
+    AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
+    FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
+    OrchestratorRole, RuntimeFrontend, StreamingMessage, ToolSummary, VoiceProvider, VoiceState,
+    Worker, WorkerCli, WorkerStatus,
 };
 use tokio::sync::watch;
 
@@ -162,10 +162,11 @@ fn frontend_types_roundtrip_json() {
             project: "api".into(),
             name: Some("api-fix".into()),
             model: None,
-            cli: WorkerCli::Agy,
+            cli: Some(WorkerCli::Agy),
             prompt: Some("fix bug".into()),
             use_worktree: Some(true),
             branch_name: Some("fix/bug".into()),
+            base_branch: Some("main".into()),
             focus: true,
         },
         FrontendCommand::SetToolEnabled {
@@ -175,6 +176,10 @@ fn frontend_types_roundtrip_json() {
         FrontendCommand::SetToolGroupEnabled {
             group: "workers".into(),
             enabled: true,
+        },
+        FrontendCommand::LoadSettings,
+        FrontendCommand::SaveSettings {
+            config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
         },
     ];
     for cmd in commands {
@@ -195,6 +200,9 @@ fn frontend_types_roundtrip_json() {
             worker: snap.workers[0].clone(),
         },
         FrontendOutcome::AttentionAcknowledged { acknowledged: true },
+        FrontendOutcome::SettingsLoaded {
+            config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
+        },
     ];
     for outcome in outcomes {
         let s = serde_json::to_string(&outcome).unwrap();

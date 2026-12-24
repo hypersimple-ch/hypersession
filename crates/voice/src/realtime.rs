@@ -92,6 +92,80 @@ impl ProviderEndpointConfig {
         }
     }
 
+    /// Applies raw SQLite `settings` entries for this provider in place,
+    /// preserving runtime/test overrides (`ws_url_override`, `openai_direct_bearer`).
+    pub fn apply_settings_entries(
+        &mut self,
+        entries: &std::collections::HashMap<String, Option<String>>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let get = |key: &str| -> Option<String> {
+            entries
+                .get(key)
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(raw) = get("voice_speed")
+            && let Ok(speed) = raw.parse::<f32>()
+        {
+            self.speed = speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED);
+        }
+        match self.provider {
+            VoiceProvider::Elevenlabs => {
+                if entries.contains_key("elevenlabs_api_key") {
+                    self.api_key = get("elevenlabs_api_key");
+                }
+                if let Some(v) = get("elevenlabs_realtime_model") {
+                    self.model = v;
+                }
+                if let Some(v) = get("elevenlabs_realtime_voice") {
+                    self.voice = v;
+                }
+                if entries.contains_key("elevenlabs_language") {
+                    self.language = get("elevenlabs_language");
+                }
+                if let Some(v) = get("elevenlabs_api_base_url") {
+                    self.api_base_url = v;
+                }
+            }
+            VoiceProvider::Openai => {
+                if entries.contains_key("openai_api_key") {
+                    self.api_key = get("openai_api_key");
+                }
+                if let Some(v) = get("openai_realtime_model") {
+                    self.model = v;
+                }
+                if let Some(v) = get("openai_realtime_voice") {
+                    self.voice = v;
+                }
+            }
+            VoiceProvider::Gemini => {
+                if entries.contains_key("gemini_api_key") {
+                    self.api_key = get("gemini_api_key");
+                }
+                if let Some(v) = get("gemini_live_model") {
+                    self.model = v;
+                }
+                if let Some(v) = get("gemini_live_voice") {
+                    self.voice = v;
+                }
+                if entries.contains_key("gemini_language") {
+                    self.language = get("gemini_language");
+                }
+                if entries.contains_key("gemini_thinking_level") {
+                    self.thinking_level = get("gemini_thinking_level");
+                }
+                if let Some(v) = get("gemini_api_base_url") {
+                    self.api_base_url = v;
+                }
+            }
+        }
+    }
+
     pub fn client_secrets_url(&self) -> String {
         let base = self.api_base_url.trim_end_matches('/');
         match self.provider {

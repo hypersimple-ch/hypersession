@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, RuntimeFrontend, Store, VoiceProvider,
+    AppConfig, CtlRequest, CtlResponse, RuntimeFrontend, Store, VoiceProvider, default_db_path,
+    default_socket_path, legacy_dotenv_paths,
 };
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
@@ -135,13 +136,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             .init();
     }
 
-    let mut config = AppConfig::load().context("failed to load configuration")?;
-    if let Some(socket) = cli.socket {
-        config.socket_path = socket;
-    }
-    if let Some(db) = cli.db {
-        config.db_path = db;
-    }
+    let socket_path = cli.socket.unwrap_or_else(|| {
+        default_socket_path(std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
+    });
 
     match cli.command {
         Some(Commands::Ctl { action, provider }) => {
@@ -158,9 +155,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     provider: provider.map(Into::into),
                 },
             };
-            let resp = send_ctl_request(&config.socket_path, &req)
+            let resp = send_ctl_request(&socket_path, &req)
                 .await
-                .with_context(|| format!("failed to contact {}", config.socket_path.display()))?;
+                .with_context(|| format!("failed to contact {}", socket_path.display()))?;
             println!("{}", serde_json::to_string(&resp)?);
             if let CtlResponse::Err { error } = resp {
                 bail!(error);
@@ -181,7 +178,15 @@ async fn async_main(cli: Cli) -> Result<()> {
             println!("\n{}", report.compositor_snippets);
             Ok(())
         }
-        None => run_daemon(config, cli.headless).await,
+        None => {
+            let db_path = cli.db.unwrap_or_else(|| {
+                default_db_path(
+                    std::env::var("XDG_STATE_HOME").ok().as_deref(),
+                    std::env::var("HOME").ok().as_deref(),
+                )
+            });
+            run_daemon(db_path, socket_path, cli.headless).await
+        }
     }
 }
 
@@ -208,11 +213,20 @@ fn build_realtime_models(config: &AppConfig) -> HashMap<VoiceProvider, Arc<dyn R
     models
 }
 
-async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
+async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> Result<()> {
     let store = Arc::new(
-        Store::open(&config.db_path)
-            .with_context(|| format!("failed to open SQLite DB at {}", config.db_path.display()))?,
+        Store::open(&db_path)
+            .with_context(|| format!("failed to open SQLite DB at {}", db_path.display()))?,
     );
+    let process_env: HashMap<String, String> = std::env::vars().collect();
+    let config = AppConfig::bootstrap_from_store(
+        &store,
+        db_path,
+        socket_path,
+        &legacy_dotenv_paths(),
+        &process_env,
+    )
+    .context("failed to bootstrap configuration from SQLite")?;
     let backend: Arc<dyn WorkerBackend> = Arc::new(KittyWorkerBackend::new(
         Arc::new(KittyOmpTransport::new()),
         DiscoveryPaths::default_paths(),
@@ -252,8 +266,12 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     let res = if headless {
         run_headless().await
     } else {
-        let frontend: Arc<dyn RuntimeFrontend> =
-            Arc::new(OrchestratorController::new(runtime.clone(), registry));
+        let frontend: Arc<dyn RuntimeFrontend> = Arc::new(OrchestratorController::with_paths(
+            runtime.clone(),
+            registry,
+            config.db_path.clone(),
+            config.socket_path.clone(),
+        ));
         run_tui(frontend).await.map_err(Into::into)
     };
 

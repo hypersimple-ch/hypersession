@@ -165,7 +165,7 @@ fn init_git_repo(path: &Path) {
 }
 
 #[tokio::test]
-async fn all_13_builtin_tools_match_schemas_groups_and_execute_against_daemon_runtime() {
+async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
     let repo = projects_root.join("alpha");
@@ -191,9 +191,9 @@ async fn all_13_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 13 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 14 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 13);
+    assert_eq!(active_specs.len(), 14);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -217,6 +217,7 @@ async fn all_13_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         ("create_worker", GROUP_WORKERS_LIFECYCLE),
         ("cancel_worker", GROUP_WORKERS_LIFECYCLE),
         ("archive_worker", GROUP_WORKERS_LIFECYCLE),
+        ("reset_worker_branch", GROUP_WORKERS_LIFECYCLE),
         ("drain_attention_queue", GROUP_ATTENTION),
     ]
     .into_iter()
@@ -484,4 +485,160 @@ async fn all_13_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute("list_workers", json!({}), ToolContext::default())
         .await;
     assert_eq!(still_ok["ok"], true);
+}
+
+#[tokio::test]
+async fn create_worker_tool_applies_live_sqlite_defaults_auto_names_and_returns_base_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    init_git_repo(&repo);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    cfg.project_roots = vec![projects_root.clone()];
+    cfg.default_worker_cli = WorkerCli::Agy;
+    cfg.default_worker_model = Some("gemini-4-neon-high".into());
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    store.save_settings(&cfg).unwrap();
+
+    let backend = Arc::new(FakeWorkerBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let registry = builtin_tool_registry(runtime);
+
+    // First spawn omits name, provider, model, and baseBranch.
+    let r1 = registry
+        .execute(
+            "create_worker",
+            json!({ "project": "alpha", "focus": false }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["baseBranch"], "main");
+    assert_eq!(r1["worker"]["name"], "Milou");
+    assert_eq!(r1["worker"]["cli"], "agy");
+    assert_eq!(r1["worker"]["model"], "gemini-4-neon-high");
+    assert_eq!(r1["worker"]["branch_name"], "worker/milou");
+
+    // Mutate SQLite defaults live; next tool call picks up omp + claude-opus-5-5 immediately.
+    cfg.default_worker_cli = WorkerCli::Omp;
+    cfg.default_worker_model = Some("anthropic/claude-opus-5-5".into());
+    store.save_settings(&cfg).unwrap();
+
+    let r2 = registry
+        .execute(
+            "create_worker",
+            json!({ "project": "alpha", "focus": false }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["baseBranch"], "main");
+    assert_eq!(r2["worker"]["name"], "Paf");
+    assert_eq!(r2["worker"]["cli"], "omp");
+    assert_eq!(r2["worker"]["model"], "anthropic/claude-opus-5-5");
+    assert_eq!(r2["worker"]["branch_name"], "worker/paf");
+}
+
+#[tokio::test]
+async fn reset_worker_branch_tool_handles_clean_dirty_and_force_and_dispatches_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    init_git_repo(&repo);
+
+    let run = |path: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&repo, &["checkout", "-b", "feat/new-base"]);
+    std::fs::write(repo.join("new-base.txt"), "hello\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-m", "new base commit"]);
+    run(&repo, &["checkout", "main"]);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    cfg.project_roots = vec![projects_root];
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeWorkerBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = builtin_tool_registry(runtime);
+
+    let spawned = registry
+        .execute(
+            "create_worker",
+            json!({ "project": "alpha", "useWorktree": true, "focus": true }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(spawned["ok"], true, "{spawned}");
+    let worker_id = spawned["worker"]["id"].as_str().unwrap().to_string();
+    let wt_path = spawned["worker"]["worktree_path"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+
+    // Clean reset succeeds and dispatches /clear.
+    let reset = registry
+        .execute(
+            "reset_worker_branch",
+            json!({
+                "worker": worker_id,
+                "baseBranch": "feat/new-base",
+                "branchName": "worker/restarted"
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert_eq!(reset["worker"]["branch_name"], "worker/restarted");
+    assert!(wt_path.join("new-base.txt").exists());
+    assert!(
+        backend
+            .controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, act)| id == &worker_id && matches!(act, CliControlAction::Clear))
+    );
+
+    // Dirty reset refused without force.
+    std::fs::write(wt_path.join("dirty.txt"), "wip\n").unwrap();
+    let refused = registry
+        .execute(
+            "reset_worker_branch",
+            json!({ "worker": worker_id, "baseBranch": "main" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    // Force reset succeeds on dirty worktree.
+    let forced = registry
+        .execute(
+            "reset_worker_branch",
+            json!({ "worker": worker_id, "baseBranch": "main", "force": true }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(forced["ok"], true, "{forced}");
 }

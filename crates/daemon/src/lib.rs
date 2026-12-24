@@ -1,6 +1,6 @@
 pub mod lifecycle;
 
-pub use lifecycle::CreateWorkerParams;
+pub use lifecycle::{CreateWorkerParams, CreatedWorker, DEFAULT_WORKER_NAMES};
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use hypersession_core::{
 };
 use hypersession_terminal::{
     DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWorkerBackend,
-    TerminalTransport, TransportError, WorkerBackend,
+    TerminalTransport, TransportError, WorkerBackend, resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -171,6 +171,19 @@ impl DaemonRuntime {
 
     pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
         &self.backend
+    }
+
+    /// Reads `project_roots` live from SQLite, falling back to the startup config
+    /// when the `project_roots` row is not yet present in the `settings` table.
+    pub fn project_roots(&self) -> Vec<PathBuf> {
+        match self.store.load_project_roots() {
+            Ok(Some(roots)) => roots,
+            Ok(None) => self.project_roots.clone(),
+            Err(err) => {
+                warn!(%err, "failed to load project_roots from SQLite; using startup fallback");
+                self.project_roots.clone()
+            }
+        }
     }
 
     pub fn set_voice_state(&self, voice_state: VoiceState) {
@@ -484,6 +497,10 @@ impl DaemonRuntime {
                 }
             } else {
                 let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
+                let (repo_path, worktree_path, branch_name) = match resolve_git_metadata(&item.cwd) {
+                    Some(meta) => (meta.repo_path, meta.worktree_path, meta.branch_name),
+                    None => (item.cwd.clone(), None, None),
+                };
                 let worker = Worker {
                     id: id.clone(),
                     cli: item.cli,
@@ -495,9 +512,9 @@ impl DaemonRuntime {
                     kitty_window_id: item.kitty_window_id,
                     session_id: item.session_id.clone(),
                     transcript_path: None,
-                    repo_path: item.cwd.clone(),
-                    worktree_path: None,
-                    branch_name: None,
+                    repo_path,
+                    worktree_path,
+                    branch_name,
                     model: None,
                     status: item.status,
                     last_summary: None,

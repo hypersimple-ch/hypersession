@@ -104,13 +104,22 @@ pub fn build_gemini_setup_event(
 /// Reports `SessionUpdateSupport::ReconnectRequired` because Gemini binds
 /// system instructions and tool declarations at WebSocket setup handshake.
 pub struct GeminiLiveModel {
-    cfg: ProviderEndpointConfig,
+    cfg: std::sync::RwLock<ProviderEndpointConfig>,
 }
 
 impl GeminiLiveModel {
     pub fn new(mut cfg: ProviderEndpointConfig) -> Self {
         cfg.provider = VoiceProvider::Gemini;
-        Self { cfg }
+        Self {
+            cfg: std::sync::RwLock::new(cfg),
+        }
+    }
+
+    fn snapshot_cfg(&self) -> ProviderEndpointConfig {
+        self.cfg
+            .read()
+            .expect("gemini provider config lock poisoned")
+            .clone()
     }
 }
 
@@ -121,11 +130,24 @@ impl RealtimeModel for GeminiLiveModel {
     }
 
     fn has_api_key(&self) -> bool {
-        self.cfg.api_key.as_deref().is_some_and(|s| !s.is_empty())
+        self.snapshot_cfg()
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
         SessionUpdateSupport::ReconnectRequired
+    }
+
+    fn apply_settings_entries(
+        &self,
+        entries: &std::collections::HashMap<String, Option<String>>,
+    ) {
+        self.cfg
+            .write()
+            .expect("gemini provider config lock poisoned")
+            .apply_settings_entries(entries);
     }
 
     async fn connect(
@@ -133,14 +155,14 @@ impl RealtimeModel for GeminiLiveModel {
         config: &SessionConfig,
         resumed: bool,
     ) -> Result<Box<dyn RealtimeSession>, VoiceError> {
-        let token = self
-            .cfg
+        let cfg = self.snapshot_cfg();
+        let token = cfg
             .api_key
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or(VoiceError::MissingApiKey(VoiceProvider::Gemini.as_str()))?;
 
-        let mut ws_url = self.cfg.websocket_url();
+        let mut ws_url = cfg.websocket_url();
         if !ws_url.contains("key=") {
             let sep = if ws_url.contains('?') { '&' } else { '?' };
             ws_url = format!("{ws_url}{sep}key={token}");
@@ -154,7 +176,7 @@ impl RealtimeModel for GeminiLiveModel {
         info!(provider = "gemini", ws_url = %redacted_url, "connecting Gemini Live WebSocket");
         let mut ws = WsJsonStream::connect(request).await?;
 
-        let setup = build_gemini_setup_event(&self.cfg, config);
+        let setup = build_gemini_setup_event(&cfg, config);
         ws.send_json(&setup).await?;
 
         let setup_res = tokio::time::timeout(GEMINI_SETUP_TIMEOUT, async {

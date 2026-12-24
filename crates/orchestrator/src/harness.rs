@@ -267,7 +267,32 @@ impl OrchestratorHarness {
         let _ = self.event_tx.send(event);
     }
 
+    /// Refreshes provider endpoint configs, API keys, and idle sleep timeout from the
+    /// runtime's SQLite `Store` without disrupting an active session.
+    pub fn refresh_voice_config_from_store(&mut self) -> bool {
+        let Ok(entries) = self.runtime.store().load_settings_entries() else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        if let Some(raw) = entries
+            .get("voice_idle_sleep_ms")
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(ms) = raw.parse::<u64>()
+        {
+            self.config.idle_sleep_ms = ms;
+        }
+        for model in self.models.values() {
+            model.apply_settings_entries(&entries);
+        }
+        true
+    }
+
     async fn connect_session(&mut self, resumed: bool) -> Result<(), String> {
+        self.refresh_voice_config_from_store();
         let model = self
             .active_model()
             .ok_or_else(|| format!("no RealtimeModel configured for {}", self.provider.as_str()))?;
@@ -296,6 +321,7 @@ impl OrchestratorHarness {
         if self.session.is_some() {
             return;
         }
+        self.refresh_voice_config_from_store();
         let resumed = self.has_ever_connected
             || !self
                 .runtime
@@ -411,6 +437,7 @@ impl OrchestratorHarness {
                 active_tools,
             });
         } else {
+            self.refresh_voice_config_from_store();
             self.cancel_all_in_flight_tools();
             if let Some(mut old) = self.session.take() {
                 let _ = old.close().await;
@@ -468,10 +495,13 @@ impl OrchestratorHarness {
             if !st.voice_enabled {
                 self.speech_detector.reset();
                 self.sleep().await;
-            } else if self.has_active_api_key() && self.session.is_none() {
-                self.wake(WakeReason::Manual).await;
             } else {
-                self.sync_voice_state_to_runtime();
+                self.refresh_voice_config_from_store();
+                if self.has_active_api_key() && self.session.is_none() {
+                    self.wake(WakeReason::Manual).await;
+                } else {
+                    self.sync_voice_state_to_runtime();
+                }
             }
         }
 
@@ -485,6 +515,7 @@ impl OrchestratorHarness {
                 if let Some(mut old) = self.session.take() {
                     let _ = old.close().await;
                 }
+                self.refresh_voice_config_from_store();
                 if self.has_active_api_key() {
                     let _ = self.connect_session(true).await;
                 } else {
@@ -495,12 +526,11 @@ impl OrchestratorHarness {
 
         let ptt_rising = st.ptt_active && !self.last_ptt;
         self.last_ptt = st.ptt_active;
-        if ptt_rising
-            && self.last_voice_enabled
-            && self.session.is_none()
-            && self.has_active_api_key()
-        {
-            self.wake(WakeReason::Ptt).await;
+        if ptt_rising && self.last_voice_enabled && self.session.is_none() {
+            self.refresh_voice_config_from_store();
+            if self.has_active_api_key() {
+                self.wake(WakeReason::Ptt).await;
+            }
         }
     }
 

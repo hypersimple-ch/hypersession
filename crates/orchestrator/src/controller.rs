@@ -1,8 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hypersession_core::{
-    CtlResponse, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,
+    AppConfig, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot,
+    RuntimeFrontend, default_db_path, default_socket_path,
 };
 use hypersession_daemon::{CreateWorkerParams, DaemonRuntime};
 use hypersession_tools::ToolRegistry;
@@ -14,17 +16,35 @@ use tokio::task::JoinHandle;
 pub struct OrchestratorController {
     runtime: Arc<DaemonRuntime>,
     registry: Arc<ToolRegistry>,
+    db_path: PathBuf,
+    socket_path: PathBuf,
     revision_tx: watch::Sender<u64>,
     forwarder: Option<JoinHandle<()>>,
 }
 
 impl OrchestratorController {
     pub fn new(runtime: Arc<DaemonRuntime>, registry: Arc<ToolRegistry>) -> Self {
+        Self::with_paths(
+            runtime,
+            registry,
+            default_db_path(None, None),
+            default_socket_path(None),
+        )
+    }
+
+    pub fn with_paths(
+        runtime: Arc<DaemonRuntime>,
+        registry: Arc<ToolRegistry>,
+        db_path: PathBuf,
+        socket_path: PathBuf,
+    ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         let forwarder = Self::spawn_forwarder(&runtime, &registry, revision_tx.clone());
         Self {
             runtime,
             registry,
+            db_path,
+            socket_path,
             revision_tx,
             forwarder,
         }
@@ -135,6 +155,7 @@ impl RuntimeFrontend for OrchestratorController {
                 prompt,
                 use_worktree,
                 branch_name,
+                base_branch,
                 focus,
             } => {
                 let worker = self
@@ -147,6 +168,7 @@ impl RuntimeFrontend for OrchestratorController {
                         prompt,
                         use_worktree,
                         branch_name,
+                        base_branch,
                         focus,
                     })
                     .await
@@ -165,6 +187,25 @@ impl RuntimeFrontend for OrchestratorController {
                 self.registry
                     .set_group_enabled(&group, enabled)
                     .map_err(FrontendError::new)?;
+                self.notify_changed();
+                Ok(FrontendOutcome::Ack)
+            }
+            FrontendCommand::LoadSettings => {
+                let config = self
+                    .runtime
+                    .store()
+                    .load_settings(&self.db_path, &self.socket_path)
+                    .map_err(|err| FrontendError::new(err.to_string()))?
+                    .unwrap_or_else(|| {
+                        AppConfig::defaults(self.db_path.clone(), self.socket_path.clone())
+                    });
+                Ok(FrontendOutcome::SettingsLoaded { config })
+            }
+            FrontendCommand::SaveSettings { config } => {
+                self.runtime
+                    .store()
+                    .save_settings(&config)
+                    .map_err(|err| FrontendError::new(err.to_string()))?;
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }

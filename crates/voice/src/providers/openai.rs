@@ -93,7 +93,7 @@ pub fn build_openai_session_update_event(
 /// Isolated `RealtimeModel` adapter for OpenAI Realtime API.
 pub struct OpenAiRealtimeModel {
     http: reqwest::Client,
-    cfg: ProviderEndpointConfig,
+    cfg: std::sync::RwLock<ProviderEndpointConfig>,
 }
 
 impl OpenAiRealtimeModel {
@@ -101,7 +101,7 @@ impl OpenAiRealtimeModel {
         cfg.provider = VoiceProvider::Openai;
         Self {
             http: reqwest::Client::new(),
-            cfg,
+            cfg: std::sync::RwLock::new(cfg),
         }
     }
 
@@ -110,15 +110,25 @@ impl OpenAiRealtimeModel {
         self
     }
 
-    async fn mint_client_secret(&self, session_cfg: &SessionConfig) -> Result<ClientSecret, VoiceError> {
-        let api_key = self
-            .cfg
+    fn snapshot_cfg(&self) -> ProviderEndpointConfig {
+        self.cfg
+            .read()
+            .expect("openai provider config lock poisoned")
+            .clone()
+    }
+
+    async fn mint_client_secret(
+        &self,
+        cfg: &ProviderEndpointConfig,
+        session_cfg: &SessionConfig,
+    ) -> Result<ClientSecret, VoiceError> {
+        let api_key = cfg
             .api_key
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or(VoiceError::MissingApiKey(VoiceProvider::Openai.as_str()))?;
-        let url = self.cfg.client_secrets_url();
-        let body = build_openai_client_secret_payload(&self.cfg, session_cfg);
+        let url = cfg.client_secrets_url();
+        let body = build_openai_client_secret_payload(cfg, session_cfg);
         let resp = self.http.post(&url).bearer_auth(api_key).json(&body).send().await?;
         let status = resp.status();
         let text = resp.text().await?;
@@ -139,11 +149,24 @@ impl RealtimeModel for OpenAiRealtimeModel {
     }
 
     fn has_api_key(&self) -> bool {
-        self.cfg.api_key.as_deref().is_some_and(|s| !s.is_empty())
+        self.snapshot_cfg()
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
         SessionUpdateSupport::InPlace
+    }
+
+    fn apply_settings_entries(
+        &self,
+        entries: &std::collections::HashMap<String, Option<String>>,
+    ) {
+        self.cfg
+            .write()
+            .expect("openai provider config lock poisoned")
+            .apply_settings_entries(entries);
     }
 
     async fn connect(
@@ -151,18 +174,18 @@ impl RealtimeModel for OpenAiRealtimeModel {
         config: &SessionConfig,
         resumed: bool,
     ) -> Result<Box<dyn RealtimeSession>, VoiceError> {
-        let token = if self.cfg.openai_direct_bearer {
-            self.cfg
-                .api_key
+        let cfg = self.snapshot_cfg();
+        let token = if cfg.openai_direct_bearer {
+            cfg.api_key
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .ok_or(VoiceError::MissingApiKey(VoiceProvider::Openai.as_str()))?
                 .to_string()
         } else {
-            self.mint_client_secret(config).await?.value
+            self.mint_client_secret(&cfg, config).await?.value
         };
 
-        let ws_url = self.cfg.websocket_url();
+        let ws_url = cfg.websocket_url();
         let mut request = ws_url
             .as_str()
             .into_client_request()
@@ -174,7 +197,7 @@ impl RealtimeModel for OpenAiRealtimeModel {
 
         info!(provider = "openai", ws_url = %ws_url, "connecting OpenAI Realtime WebSocket");
         let mut ws = WsJsonStream::connect(request).await?;
-        let update = build_openai_session_update_event(&self.cfg, config);
+        let update = build_openai_session_update_event(&cfg, config);
         ws.send_json(&update).await?;
         info!(provider = "openai", "OpenAI Realtime WebSocket connected; session.update sent");
 
@@ -185,7 +208,7 @@ impl RealtimeModel for OpenAiRealtimeModel {
         });
 
         Ok(Box::new(OpenAiRealtimeSession {
-            cfg: self.cfg.clone(),
+            cfg,
             ws: Some(ws),
             pending,
         }))
