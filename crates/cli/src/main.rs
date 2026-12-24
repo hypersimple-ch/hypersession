@@ -12,8 +12,8 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use hypersession_cli::tui::{
-    KeyAction, SpawnForm, TuiState, handle_key_event, handle_spawn_key_event,
-    render_snapshot_with_state,
+    KeyAction, SettingsKeyOutcome, SettingsState, SpawnForm, TuiState, handle_key_event,
+    handle_settings_key_event, handle_spawn_key_event, render_snapshot_with_state,
 };
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider, default_db_path, default_socket_path,
@@ -219,7 +219,7 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
     let res = if headless {
         run_headless().await
     } else {
-        run_tui(runtime.clone()).await
+        run_tui(runtime.clone(), config.clone()).await
     };
 
     server.shutdown().await;
@@ -245,7 +245,7 @@ async fn run_headless() -> Result<()> {
     Ok(())
 }
 
-async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
+async fn run_tui(runtime: Arc<DaemonRuntime>, startup_config: AppConfig) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -273,6 +273,30 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                 maybe_ev = events.next() => {
                     match maybe_ev {
                         Some(Ok(Event::Key(key))) => {
+                            if let Some(settings) = tui_state.settings.as_mut() {
+                                match handle_settings_key_event(settings, key) {
+                                    SettingsKeyOutcome::Continue => {}
+                                    SettingsKeyOutcome::Cancel => {
+                                        tui_state.settings = None;
+                                        tui_state.status_notice = None;
+                                    }
+                                    SettingsKeyOutcome::Save(new_cfg, notice) => {
+                                        match runtime.store().save_settings(&new_cfg) {
+                                            Ok(()) => {
+                                                tui_state.settings = None;
+                                                tui_state.status_notice = Some(notice);
+                                            }
+                                            Err(err) => {
+                                                error!(%err, "failed to save settings to SQLite");
+                                                settings.error =
+                                                    Some(format!("Save error: {err}"));
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
                             if let Some(form) = tui_state.spawn_form.as_mut() {
                                 match handle_spawn_key_event(form, key) {
                                     hypersession_cli::tui::SpawnKeyOutcome::Continue => {}
@@ -335,6 +359,18 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                 }
                                 KeyAction::OpenSpawnPrompt => {
                                     tui_state.spawn_form = Some(SpawnForm::default());
+                                }
+                                KeyAction::OpenSettings => {
+                                    let current = runtime
+                                        .store()
+                                        .load_settings(
+                                            &startup_config.db_path,
+                                            &startup_config.socket_path,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| startup_config.clone());
+                                    tui_state.settings = Some(SettingsState::new(current));
                                 }
                                 KeyAction::AcknowledgeAttention => {
                                     let target_id = tui_state
