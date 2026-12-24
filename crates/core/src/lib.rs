@@ -9,7 +9,10 @@ pub use attention::{
     evaluate_turn_boundary, format_silent_context_sync, format_turn_boundary_prompt,
     preview_turn_boundary,
 };
-pub use config::{AppConfig, ConfigError, default_socket_path, expand_tilde};
+pub use config::{
+    AppConfig, ConfigError, default_db_path, default_socket_path, expand_tilde,
+    legacy_dotenv_paths,
+};
 pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     resolve_project,

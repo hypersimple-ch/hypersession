@@ -815,9 +815,30 @@ impl RealtimeVoiceEngine {
         build_orchestrator_instructions(&workers, focus.as_deref(), &ctx)
     }
 
+    /// Refreshes provider endpoint configs, API keys, and idle sleep timeout from the
+    /// attached SQLite `Store` without disrupting an active WebSocket session.
+    /// Returns `true` if settings were loaded from SQLite.
+    pub fn refresh_config_from_store(&mut self) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let Ok(Some(cfg)) = store.load_settings(
+            std::path::Path::new(""),
+            std::path::Path::new(""),
+        ) else {
+            return false;
+        };
+        self.elevenlabs_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Elevenlabs);
+        self.openai_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Openai);
+        self.gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
+        self.idle_sleep_ms = cfg.voice_idle_sleep_ms;
+        true
+    }
+
     /// Opens the WebSocket connection (minting ephemeral secret unless OpenAI direct bearer),
     /// sends `session.update`, and flushes any queued wake audio / silent syncs / texts / turn boundary prompt.
     pub async fn connect(&mut self, resumed_from_sleep: bool) -> Result<String, VoiceError> {
+        self.refresh_config_from_store();
         let instructions = self.build_instructions(resumed_from_sleep);
         let cfg = self.current_cfg().clone();
         let mut conn = RealtimeConnection::connect(&self.http, &cfg, &instructions).await?;

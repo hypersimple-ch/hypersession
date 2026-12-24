@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::VoiceProvider;
+use crate::{VoiceProvider, WorkerCli};
 
-pub const DEFAULT_DB_PATH: &str = "./data/hypersession.db";
 pub const DEFAULT_VOICE_SPEED: f32 = 1.15;
 pub const MIN_VOICE_SPEED: f32 = 0.25;
 pub const MAX_VOICE_SPEED: f32 = 1.5;
@@ -20,11 +19,14 @@ pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const DEFAULT_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const DEFAULT_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
+pub const DEFAULT_WORKER_CLI: WorkerCli = WorkerCli::Omp;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("invalid VOICE_PROVIDER value '{0}' (expected 'elevenlabs', 'openai', or 'gemini')")]
     InvalidVoiceProvider(String),
+    #[error("invalid DEFAULT_WORKER_CLI value '{0}' (expected 'omp' or 'agy')")]
+    InvalidWorkerCli(String),
     #[error("invalid numeric value for {key}: '{value}'")]
     InvalidNumber { key: &'static str, value: String },
     #[error("failed to read dotenv file {path}: {source}")]
@@ -59,6 +61,8 @@ pub struct AppConfig {
     pub summarizer_api_key: Option<String>,
     pub summarizer_model: String,
     pub project_roots: Vec<PathBuf>,
+    pub default_worker_cli: WorkerCli,
+    pub default_worker_model: Option<String>,
 }
 
 /// Return `$XDG_CONFIG_HOME/hypersession/.env` (fallback `~/.config/hypersession/.env`).
@@ -120,7 +124,12 @@ impl AppConfig {
 
         let db_path = get("DB_PATH")
             .map(|p| expand_tilde(&p))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DB_PATH));
+            .unwrap_or_else(|| {
+                default_db_path(
+                    env.get("XDG_STATE_HOME").map(String::as_str),
+                    env.get("HOME").map(String::as_str),
+                )
+            });
 
         let socket_path = get("HYPERSESSION_SOCKET")
             .map(|p| expand_tilde(&p))
@@ -173,14 +182,18 @@ impl AppConfig {
             .unwrap_or_else(|| DEFAULT_SUMMARIZER_MODEL.to_string());
 
         let project_roots = match get("PROJECT_ROOTS") {
-            Some(raw) => raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(expand_tilde)
-                .collect(),
+            Some(raw) => parse_project_roots(&raw),
             None => vec![expand_tilde("~/Codes")],
         };
+
+        let default_worker_cli = match get("DEFAULT_WORKER_CLI") {
+            Some(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?
+            }
+            None => DEFAULT_WORKER_CLI,
+        };
+        let default_worker_model = get("DEFAULT_WORKER_MODEL");
 
         Ok(Self {
             db_path,
@@ -215,8 +228,301 @@ impl AppConfig {
             summarizer_api_key,
             summarizer_model,
             project_roots,
+            default_worker_cli,
+            default_worker_model,
         })
     }
+
+    pub fn defaults(db_path: PathBuf, socket_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            socket_path,
+            voice_provider: VoiceProvider::Elevenlabs,
+            voice_speed: DEFAULT_VOICE_SPEED,
+            voice_idle_sleep_ms: DEFAULT_VOICE_IDLE_SLEEP_MS,
+            elevenlabs_api_key: None,
+            elevenlabs_realtime_model: DEFAULT_ELEVENLABS_REALTIME_MODEL.to_string(),
+            elevenlabs_realtime_voice: DEFAULT_ELEVENLABS_REALTIME_VOICE.to_string(),
+            elevenlabs_language: None,
+            elevenlabs_api_base_url: DEFAULT_ELEVENLABS_API_BASE_URL.to_string(),
+            openai_api_key: None,
+            openai_realtime_model: DEFAULT_OPENAI_REALTIME_MODEL.to_string(),
+            openai_realtime_voice: DEFAULT_OPENAI_REALTIME_VOICE.to_string(),
+            gemini_api_key: None,
+            gemini_live_model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            gemini_live_voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            gemini_language: None,
+            gemini_thinking_level: None,
+            gemini_api_base_url: DEFAULT_GEMINI_API_BASE_URL.to_string(),
+            summarizer_api_url: DEFAULT_SUMMARIZER_API_URL.to_string(),
+            summarizer_api_key: None,
+            summarizer_model: DEFAULT_SUMMARIZER_MODEL.to_string(),
+            project_roots: vec![expand_tilde("~/Codes")],
+            default_worker_cli: DEFAULT_WORKER_CLI,
+            default_worker_model: None,
+        }
+    }
+
+    /// Serializes all persisted configuration fields (excluding runtime bootstrap paths
+    /// `db_path` and `socket_path`) as SQLite `settings` key/value pairs.
+    pub fn settings_entries(&self) -> Vec<(&'static str, Option<String>)> {
+        let project_roots_joined = self
+            .project_roots
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(",");
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        vec![
+            (
+                "voice_provider",
+                Some(self.voice_provider.as_str().to_string()),
+            ),
+            ("voice_speed", Some(self.voice_speed.to_string())),
+            (
+                "voice_idle_sleep_ms",
+                Some(self.voice_idle_sleep_ms.to_string()),
+            ),
+            ("elevenlabs_api_key", clean(&self.elevenlabs_api_key)),
+            (
+                "elevenlabs_realtime_model",
+                Some(self.elevenlabs_realtime_model.clone()),
+            ),
+            (
+                "elevenlabs_realtime_voice",
+                Some(self.elevenlabs_realtime_voice.clone()),
+            ),
+            ("elevenlabs_language", clean(&self.elevenlabs_language)),
+            (
+                "elevenlabs_api_base_url",
+                Some(self.elevenlabs_api_base_url.clone()),
+            ),
+            ("openai_api_key", clean(&self.openai_api_key)),
+            (
+                "openai_realtime_model",
+                Some(self.openai_realtime_model.clone()),
+            ),
+            (
+                "openai_realtime_voice",
+                Some(self.openai_realtime_voice.clone()),
+            ),
+            ("gemini_api_key", clean(&self.gemini_api_key)),
+            ("gemini_live_model", Some(self.gemini_live_model.clone())),
+            ("gemini_live_voice", Some(self.gemini_live_voice.clone())),
+            ("gemini_language", clean(&self.gemini_language)),
+            ("gemini_thinking_level", clean(&self.gemini_thinking_level)),
+            (
+                "gemini_api_base_url",
+                Some(self.gemini_api_base_url.clone()),
+            ),
+            ("summarizer_api_url", Some(self.summarizer_api_url.clone())),
+            ("summarizer_api_key", clean(&self.summarizer_api_key)),
+            ("summarizer_model", Some(self.summarizer_model.clone())),
+            ("project_roots", Some(project_roots_joined)),
+            (
+                "default_worker_cli",
+                Some(self.default_worker_cli.as_str().to_string()),
+            ),
+            ("default_worker_model", clean(&self.default_worker_model)),
+        ]
+    }
+
+    /// Reconstructs `AppConfig` strictly from persisted SQLite `settings` entries,
+    /// falling back to struct defaults only for individual keys absent from the table.
+    pub fn from_settings_entries(
+        db_path: PathBuf,
+        socket_path: PathBuf,
+        entries: &HashMap<String, Option<String>>,
+    ) -> Result<Self, ConfigError> {
+        let mut cfg = Self::defaults(db_path, socket_path);
+        let opt = |key: &str| -> Option<String> {
+            entries
+                .get(key)
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        if let Some(raw) = opt("voice_provider") {
+            cfg.voice_provider =
+                VoiceProvider::parse(&raw).ok_or(ConfigError::InvalidVoiceProvider(raw))?;
+        }
+        if let Some(raw) = opt("voice_speed") {
+            cfg.voice_speed = raw
+                .parse::<f32>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    key: "VOICE_SPEED",
+                    value: raw,
+                })?
+                .clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED);
+        }
+        if let Some(raw) = opt("voice_idle_sleep_ms") {
+            cfg.voice_idle_sleep_ms = raw.parse::<u64>().map_err(|_| ConfigError::InvalidNumber {
+                key: "VOICE_IDLE_SLEEP_MS",
+                value: raw,
+            })?;
+        }
+        if entries.contains_key("elevenlabs_api_key") {
+            cfg.elevenlabs_api_key = opt("elevenlabs_api_key");
+        }
+        if let Some(v) = opt("elevenlabs_realtime_model") {
+            cfg.elevenlabs_realtime_model = v;
+        }
+        if let Some(v) = opt("elevenlabs_realtime_voice") {
+            cfg.elevenlabs_realtime_voice = v;
+        }
+        if entries.contains_key("elevenlabs_language") {
+            cfg.elevenlabs_language = opt("elevenlabs_language");
+        }
+        if let Some(v) = opt("elevenlabs_api_base_url") {
+            cfg.elevenlabs_api_base_url = v;
+        }
+        if entries.contains_key("openai_api_key") {
+            cfg.openai_api_key = opt("openai_api_key");
+        }
+        if let Some(v) = opt("openai_realtime_model") {
+            cfg.openai_realtime_model = v;
+        }
+        if let Some(v) = opt("openai_realtime_voice") {
+            cfg.openai_realtime_voice = v;
+        }
+        if entries.contains_key("gemini_api_key") {
+            cfg.gemini_api_key = opt("gemini_api_key");
+        }
+        if let Some(v) = opt("gemini_live_model") {
+            cfg.gemini_live_model = v;
+        }
+        if let Some(v) = opt("gemini_live_voice") {
+            cfg.gemini_live_voice = v;
+        }
+        if entries.contains_key("gemini_language") {
+            cfg.gemini_language = opt("gemini_language");
+        }
+        if entries.contains_key("gemini_thinking_level") {
+            cfg.gemini_thinking_level = opt("gemini_thinking_level");
+        }
+        if let Some(v) = opt("gemini_api_base_url") {
+            cfg.gemini_api_base_url = v;
+        }
+        if let Some(v) = opt("summarizer_api_url") {
+            cfg.summarizer_api_url = v;
+        }
+        if entries.contains_key("summarizer_api_key") {
+            cfg.summarizer_api_key = opt("summarizer_api_key");
+        }
+        if let Some(v) = opt("summarizer_model") {
+            cfg.summarizer_model = v;
+        }
+        if let Some(raw_opt) = entries.get("project_roots") {
+            cfg.project_roots = raw_opt
+                .as_deref()
+                .map(parse_project_roots)
+                .unwrap_or_default();
+        }
+        if let Some(raw) = opt("default_worker_cli") {
+            let normalized = raw.to_ascii_lowercase();
+            cfg.default_worker_cli =
+                WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?;
+        }
+        if entries.contains_key("default_worker_model") {
+            cfg.default_worker_model = opt("default_worker_model");
+        }
+
+        Ok(cfg)
+    }
+
+    /// Bootstraps configuration from SQLite `store`.
+    ///
+    /// If the SQLite `settings` table already contains rows, reads strictly from SQLite
+    /// and ignores `legacy_dotenv_paths` and `process_env`.
+    /// If the `settings` table is empty, imports values one time from `legacy_dotenv_paths`
+    /// (earlier paths take precedence over later paths) and `process_env` (highest
+    /// precedence), persists them into SQLite, and returns the resulting `AppConfig`.
+    ///
+    /// `db_path` and `socket_path` always come from the runtime arguments (never overridden
+    /// by `DB_PATH` or `HYPERSESSION_SOCKET` in legacy `.env` files or env vars).
+    pub fn bootstrap_from_store(
+        store: &crate::Store,
+        db_path: PathBuf,
+        socket_path: PathBuf,
+        legacy_dotenv_paths: &[PathBuf],
+        process_env: &HashMap<String, String>,
+    ) -> Result<Self, crate::StoreError> {
+        if let Some(cfg) = store.load_settings(&db_path, &socket_path)? {
+            return Ok(cfg);
+        }
+
+        let mut merged = HashMap::new();
+        for dotenv_path in legacy_dotenv_paths.iter().rev() {
+            if !dotenv_path.exists() {
+                continue;
+            }
+            if let Ok(iter) = dotenvy::from_path_iter(dotenv_path) {
+                for (k, v) in iter.flatten() {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in process_env {
+            merged.insert(k.clone(), v.clone());
+        }
+
+        let mut cfg = Self::from_map(&merged)?;
+        cfg.db_path = db_path;
+        cfg.socket_path = socket_path;
+        store.save_settings(&cfg)?;
+        Ok(cfg)
+    }
+}
+
+/// Returns candidate legacy `.env` paths in descending precedence order:
+/// working directory `.env`, then `$XDG_CONFIG_HOME/hypersession/.env`.
+pub fn legacy_dotenv_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(".env"));
+    }
+    if let Some(global) = global_config_dotenv_path() {
+        paths.push(global);
+    }
+    paths
+}
+
+/// Parses a comma-separated list of project root paths, expanding `~`.
+pub fn parse_project_roots(raw: &str) -> Vec<PathBuf> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde)
+        .collect()
+}
+
+/// Resolves the default SQLite database path:
+/// `$XDG_STATE_HOME/hypersession/hypersession.db`, falling back to
+/// `$HOME/.local/state/hypersession/hypersession.db` (or `dirs::home_dir()`).
+pub fn default_db_path(xdg_state_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(dir) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir)
+            .join("hypersession")
+            .join("hypersession.db");
+    }
+    let home_dir = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home_dir
+        .join(".local")
+        .join("state")
+        .join("hypersession")
+        .join("hypersession.db")
 }
 
 /// Resolves the default Unix control socket path:
