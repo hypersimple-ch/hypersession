@@ -1,0 +1,303 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Mutex;
+
+use hypersession_core::DispatchMode;
+use hypersession_terminal::{
+    CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
+    TransportError, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    dispatch_omp, list_omp_models,
+};
+
+#[derive(Default)]
+struct RecordingTransport {
+    ipc_calls: Mutex<Vec<(u32, OmpIpcRequest)>>,
+    ipc_results: Mutex<VecDeque<Result<OmpIpcResponse, TransportError>>>,
+    sent_texts: Mutex<Vec<(String, u64, String, bool)>>,
+    sent_keys: Mutex<Vec<(String, u64, Vec<String>)>>,
+    screen_texts: Mutex<VecDeque<String>>,
+}
+
+impl RecordingTransport {
+    fn push_ipc(&self, res: Result<OmpIpcResponse, TransportError>) {
+        self.ipc_results.lock().unwrap().push_back(res);
+    }
+
+    fn push_screen(&self, text: &str) {
+        self.screen_texts.lock().unwrap().push_back(text.to_string());
+    }
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for RecordingTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    async fn get_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _lines: usize,
+    ) -> Result<String, TransportError> {
+        Ok(self
+            .screen_texts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default())
+    }
+
+    async fn send_text(
+        &self,
+        socket: &str,
+        window_id: u64,
+        text: &str,
+        bracketed_paste: bool,
+    ) -> Result<(), TransportError> {
+        self.sent_texts.lock().unwrap().push((
+            socket.to_string(),
+            window_id,
+            text.to_string(),
+            bracketed_paste,
+        ));
+        Ok(())
+    }
+
+    async fn send_key(
+        &self,
+        socket: &str,
+        window_id: u64,
+        keys: &[&str],
+    ) -> Result<(), TransportError> {
+        self.sent_keys.lock().unwrap().push((
+            socket.to_string(),
+            window_id,
+            keys.iter().map(|k| (*k).to_string()).collect(),
+        ));
+        Ok(())
+    }
+
+    async fn launch_tab(
+        &self,
+        _socket: &str,
+        _cwd: &Path,
+        _title: Option<&str>,
+        _cmd: &[String],
+    ) -> Result<u64, TransportError> {
+        Ok(1)
+    }
+
+    async fn omp_ipc_request(
+        &self,
+        pid: u32,
+        request: &OmpIpcRequest,
+    ) -> Result<OmpIpcResponse, TransportError> {
+        self.ipc_calls.lock().unwrap().push((pid, request.clone()));
+        self.ipc_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok(OmpIpcResponse {
+                    ok: true,
+                    message: Some("ok".to_string()),
+                    models: None,
+                    error: None,
+                })
+            })
+    }
+}
+
+fn target(pid: u32) -> WorkerTarget<'static> {
+    WorkerTarget {
+        pid,
+        kitty_socket: Some("unix:/tmp/kitty-1"),
+        kitty_window_id: Some(7),
+    }
+}
+
+#[tokio::test]
+async fn omp_adapter_uses_ipc_and_falls_back_to_kitty_when_unavailable() {
+    let t = RecordingTransport::default();
+    dispatch_omp(&t, target(100), "steer now", DispatchMode::Steer)
+        .await
+        .unwrap();
+    assert!(t.sent_texts.lock().unwrap().is_empty());
+    assert_eq!(
+        t.ipc_calls.lock().unwrap()[0],
+        (
+            100,
+            OmpIpcRequest::Dispatch {
+                text: "steer now".into(),
+                mode: Some(DispatchMode::Steer),
+            }
+        )
+    );
+
+    t.push_ipc(Err(TransportError::OmpIpcUnavailable(100)));
+    dispatch_omp(&t, target(100), "fallback queue", DispatchMode::Queue)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_texts.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, "fallback queue".into(), true)]
+    );
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()])]
+    );
+
+    t.push_ipc(Err(TransportError::OmpIpcUnavailable(100)));
+    cancel_omp(&t, target(100)).await.unwrap();
+    assert_eq!(
+        t.sent_keys.lock().unwrap().last().unwrap(),
+        &("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()])
+    );
+
+    t.push_ipc(Ok(OmpIpcResponse {
+        ok: true,
+        message: None,
+        models: Some(vec!["claude-sonnet".into(), "gemini-4".into()]),
+        error: None,
+    }));
+    let models = list_omp_models(&t, 100).await.unwrap();
+    assert_eq!(models, vec!["claude-sonnet", "gemini-4"]);
+}
+
+#[tokio::test]
+async fn agy_adapter_queues_with_bracketed_paste_and_escapes_only_on_interrupt() {
+    let t = RecordingTransport::default();
+    dispatch_agy(&t, target(200), "queue me", DispatchMode::Queue)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_texts.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, "queue me".into(), true)]
+    );
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()])]
+    );
+
+    t.sent_keys.lock().unwrap().clear();
+    dispatch_agy(&t, target(200), "stop and do this", DispatchMode::Interrupt)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+        ]
+    );
+
+    t.sent_keys.lock().unwrap().clear();
+    cancel_agy(&t, target(200)).await.unwrap();
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()])]
+    );
+}
+
+#[tokio::test]
+async fn control_actions_cover_agy_and_omp_including_plan_screen_check() {
+    let t = RecordingTransport::default();
+    t.push_screen("ready [auto]");
+    t.push_screen("ready [auto]");
+    t.push_screen("ready [plan]");
+
+    control_agy(&t, target(300), &CliControlAction::TogglePlan)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Shift+Tab".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Shift+Tab".into()]),
+        ]
+    );
+
+    control_agy(
+        &t,
+        target(300),
+        &CliControlAction::SetModel("gemini-4-neon-high".into()),
+    )
+    .await
+    .unwrap();
+    control_agy(
+        &t,
+        target(300),
+        &CliControlAction::SetEffort("high".into()),
+    )
+    .await
+    .unwrap();
+    control_agy(&t, target(300), &CliControlAction::Compact)
+        .await
+        .unwrap();
+    control_agy(&t, target(300), &CliControlAction::Clear)
+        .await
+        .unwrap();
+
+    let commands: Vec<String> = t
+        .sent_texts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, text, paste)| {
+            assert!(!paste);
+            text.clone()
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "/model gemini-4-neon-high",
+            "/effort high",
+            "/compact",
+            "/clear"
+        ]
+    );
+
+    // omp controls go through IPC when available, except clear/toggle_plan which use Kitty.
+    t.sent_texts.lock().unwrap().clear();
+    control_omp(
+        &t,
+        target(301),
+        &CliControlAction::SetModel("opus".into()),
+    )
+    .await
+    .unwrap();
+    control_omp(
+        &t,
+        target(301),
+        &CliControlAction::SetEffort("medium".into()),
+    )
+    .await
+    .unwrap();
+    control_omp(&t, target(301), &CliControlAction::Compact)
+        .await
+        .unwrap();
+    control_omp(&t, target(301), &CliControlAction::Clear)
+        .await
+        .unwrap();
+
+    assert_eq!(t.ipc_calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        t.sent_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, s, _)| s.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/clear"]
+    );
+}
