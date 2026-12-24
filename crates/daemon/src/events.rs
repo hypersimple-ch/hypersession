@@ -10,10 +10,14 @@ use hypersession_core::{
     WorkerCli, WorkerEvent, WorkerStatus, evaluate_turn_boundary, format_silent_context_sync,
     format_turn_boundary_prompt,
 };
+use hypersession_terminal::{TranscriptRole, read_transcript_tail};
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::dispatch::resolve_transcript_path;
 use crate::{DaemonError, DaemonRuntime};
+
+const SUMMARY_TRANSCRIPT_TAIL_LIMIT: usize = 8;
 
 /// Events broadcast to runtime subscribers (e.g. voice orchestrator, TUI) when
 /// worker lifecycle events produce silent context syncs or attention updates.
@@ -221,7 +225,9 @@ impl DaemonRuntime {
                 worker.updated_at = now.clone();
                 self.store.upsert_worker(&worker)?;
 
-                let input = build_summary_input(&worker, AttentionReason::NeedsInput, None, Vec::new());
+                let transcript = self.read_summary_transcript(&worker).await;
+                let input =
+                    build_summary_input(&worker, AttentionReason::NeedsInput, None, transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
                 worker.last_summary = Some(summary.summary.clone());
                 worker.needs_from_user = summary.needs_from_user.clone();
@@ -278,12 +284,18 @@ impl DaemonRuntime {
                 worker.updated_at = now.clone();
                 self.store.upsert_worker(&worker)?;
 
-                let input = build_summary_input(&worker, reason, error.clone(), Vec::new());
+                let transcript = self.read_summary_transcript(&worker).await;
+                let input = build_summary_input(&worker, reason, error.clone(), transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
                 worker.last_summary = Some(summary.summary.clone());
                 worker.needs_from_user = summary.needs_from_user.clone();
                 worker.updated_at = Utc::now().to_rfc3339();
                 self.store.upsert_worker(&worker)?;
+
+                let resolved_kitty_focused = match kitty_focused {
+                    Some(focused) => Some(focused),
+                    None => self.query_worker_kitty_focused(&worker).await,
+                };
 
                 // ADR-0003 routing:
                 // Keyboard-initiated normal completion in a focused Kitty window
@@ -293,7 +305,7 @@ impl DaemonRuntime {
                 let is_silent_keyboard_completion = !canceled
                     && !has_error
                     && turn_source == TurnSource::Keyboard
-                    && kitty_focused == Some(true)
+                    && resolved_kitty_focused == Some(true)
                     && summary.status == AttentionReason::Completed;
 
                 let ev = if is_silent_keyboard_completion {
@@ -384,6 +396,62 @@ impl DaemonRuntime {
     /// Subscribes to semantic runtime events (`SilentContextSync`, `AttentionEnqueued`, `TurnBoundary`).
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<RuntimeEvent> {
         self.event_tx.subscribe()
+    }
+
+    async fn read_summary_transcript(&self, worker: &Worker) -> Vec<TranscriptExcerpt> {
+        if let Some(path) = resolve_transcript_path(worker)
+            && let Ok(entries) =
+                read_transcript_tail(worker.cli, &path, SUMMARY_TRANSCRIPT_TAIL_LIMIT)
+        {
+            let excerpts: Vec<TranscriptExcerpt> = entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let role = match entry.role {
+                        TranscriptRole::User => "user",
+                        TranscriptRole::Assistant => "assistant",
+                        TranscriptRole::ToolCall => "tool_call",
+                        TranscriptRole::ToolResult => "tool_result",
+                    };
+                    let text = entry.text.trim();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(TranscriptExcerpt {
+                            role: role.to_string(),
+                            text: text.to_string(),
+                        })
+                    }
+                })
+                .collect();
+            if !excerpts.is_empty() {
+                return excerpts;
+            }
+        }
+
+        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id)
+            && let Ok(screen) = self.transport.get_text(sock, wid, 40).await
+        {
+            let trimmed = screen.trim();
+            if !trimmed.is_empty() {
+                return vec![TranscriptExcerpt {
+                    role: "assistant".to_string(),
+                    text: trimmed.to_string(),
+                }];
+            }
+        }
+
+        Vec::new()
+    }
+
+    async fn query_worker_kitty_focused(&self, worker: &Worker) -> Option<bool> {
+        let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) else {
+            return None;
+        };
+        let windows = self.transport.list_windows(sock).await.ok()?;
+        windows
+            .into_iter()
+            .find(|w| w.window_id == wid)
+            .map(|w| w.is_focused)
     }
 
     fn emit_runtime_event(&self, event: RuntimeEvent) {

@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hypersession_core::{CtlRequest, OrchestratorRole, VoiceState, WorkerStatus};
+use hypersession_core::{CtlRequest, OrchestratorRole, VoiceState, WorkerCli, WorkerStatus};
 use hypersession_daemon::RuntimeSnapshot;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -35,7 +35,7 @@ impl SpawnField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnForm {
     pub project: String,
-    pub cli: String,
+    pub cli: WorkerCli,
     pub prompt: String,
     pub active_field: SpawnField,
 }
@@ -44,7 +44,7 @@ impl Default for SpawnForm {
     fn default() -> Self {
         Self {
             project: String::new(),
-            cli: "omp".to_string(),
+            cli: WorkerCli::Omp,
             prompt: String::new(),
             active_field: SpawnField::Project,
         }
@@ -52,19 +52,10 @@ impl Default for SpawnForm {
 }
 
 impl SpawnForm {
-    pub fn active_value_mut(&mut self) -> &mut String {
-        match self.active_field {
-            SpawnField::Project => &mut self.project,
-            SpawnField::Cli => &mut self.cli,
-            SpawnField::Prompt => &mut self.prompt,
-        }
-    }
-
     pub fn toggle_cli(&mut self) {
-        self.cli = if self.cli == "omp" {
-            "agy".to_string()
-        } else {
-            "omp".to_string()
+        self.cli = match self.cli {
+            WorkerCli::Omp => WorkerCli::Agy,
+            WorkerCli::Agy => WorkerCli::Omp,
         };
     }
 }
@@ -89,7 +80,15 @@ pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOu
             SpawnKeyOutcome::Continue
         }
         (KeyCode::Backspace, _) => {
-            form.active_value_mut().pop();
+            match form.active_field {
+                SpawnField::Project => {
+                    form.project.pop();
+                }
+                SpawnField::Prompt => {
+                    form.prompt.pop();
+                }
+                SpawnField::Cli => form.toggle_cli(),
+            }
             SpawnKeyOutcome::Continue
         }
         (KeyCode::Char(' '), _) if form.active_field == SpawnField::Cli => {
@@ -97,7 +96,17 @@ pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOu
             SpawnKeyOutcome::Continue
         }
         (KeyCode::Char(c), m) if m == KeyModifiers::NONE || m == KeyModifiers::SHIFT => {
-            form.active_value_mut().push(c);
+            match form.active_field {
+                SpawnField::Project => form.project.push(c),
+                SpawnField::Prompt => form.prompt.push(c),
+                SpawnField::Cli => {
+                    if c == 'o' || c == 'O' {
+                        form.cli = WorkerCli::Omp;
+                    } else if c == 'a' || c == 'A' {
+                        form.cli = WorkerCli::Agy;
+                    }
+                }
+            }
             SpawnKeyOutcome::Continue
         }
         _ => SpawnKeyOutcome::Continue,
@@ -109,6 +118,8 @@ pub struct TuiState {
     pub selected_worker_index: usize,
     pub spawn_form: Option<SpawnForm>,
     pub status_notice: Option<String>,
+    /// `None` auto-follows the newest log lines at the bottom; `Some(offset)` pins scroll from top.
+    pub log_scroll: Option<u16>,
 }
 
 impl TuiState {
@@ -142,6 +153,25 @@ impl TuiState {
         }
     }
 
+    pub fn scroll_log_up(&mut self, total_lines: usize, visible_rows: usize) {
+        let max_scroll = total_lines.saturating_sub(visible_rows) as u16;
+        let step = (visible_rows / 2).max(1) as u16;
+        let current = self.log_scroll.unwrap_or(max_scroll);
+        self.log_scroll = Some(current.saturating_sub(step));
+    }
+
+    pub fn scroll_log_down(&mut self, total_lines: usize, visible_rows: usize) {
+        let max_scroll = total_lines.saturating_sub(visible_rows) as u16;
+        let step = (visible_rows / 2).max(1) as u16;
+        let current = self.log_scroll.unwrap_or(max_scroll);
+        let next = current.saturating_add(step);
+        if next >= max_scroll {
+            self.log_scroll = None;
+        } else {
+            self.log_scroll = Some(next);
+        }
+    }
+
     pub fn selected_worker_id<'a>(&self, snapshot: &'a RuntimeSnapshot) -> Option<&'a str> {
         snapshot
             .workers
@@ -158,6 +188,8 @@ pub enum KeyAction {
     FocusSelectedWorker,
     OpenSpawnPrompt,
     AcknowledgeAttention,
+    ScrollLogUp,
+    ScrollLogDown,
     PttSpace,
     Ctl(CtlRequest),
     Quit,
@@ -175,6 +207,10 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         }
         (KeyCode::Char('n'), KeyModifiers::NONE) => KeyAction::OpenSpawnPrompt,
         (KeyCode::Char('a'), KeyModifiers::NONE) => KeyAction::AcknowledgeAttention,
+        (KeyCode::PageUp, _) | (KeyCode::Char('['), KeyModifiers::NONE) => KeyAction::ScrollLogUp,
+        (KeyCode::PageDown, _) | (KeyCode::Char(']'), KeyModifiers::NONE) => {
+            KeyAction::ScrollLogDown
+        }
         (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevWorker,
         (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
             KeyAction::SelectNextWorker
@@ -213,14 +249,14 @@ pub fn render_snapshot_with_state(
 
     render_workers_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
-    render_orchestrator_pane(frame, chunks[2], snapshot);
+    render_orchestrator_pane(frame, chunks[2], snapshot, state);
 
     let footer_text = if state.spawn_form.is_some() {
         " Tab: field | Space(CLI): omp/agy | Enter: spawn | Esc: cancel ".to_string()
     } else if let Some(note) = &state.status_notice {
         format!(" {note} ")
     } else {
-        " j/k: select | Enter: focus | n: spawn | a: ack | m: mute | Space: PTT | v: voice | p: provider | q: quit "
+        " j/k: select | Enter: focus | n: spawn | a: ack | [/]: scroll | m: mute | Space: PTT | v: voice | p: provider | q: quit "
             .to_string()
     };
     let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
@@ -257,7 +293,7 @@ fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
 
     let lines = vec![
         mark(SpawnField::Project, "Project", &form.project),
-        mark(SpawnField::Cli, "CLI", &form.cli),
+        mark(SpawnField::Cli, "CLI", form.cli.as_str()),
         mark(SpawnField::Prompt, "Prompt", &form.prompt),
         Line::from(""),
         Line::from(Span::styled(
@@ -424,6 +460,7 @@ fn render_orchestrator_pane(
     frame: &mut Frame<'_>,
     area: ratatui::layout::Rect,
     snapshot: &RuntimeSnapshot,
+    state: &TuiState,
 ) {
     let text: Vec<Line<'_>> = if snapshot.messages.is_empty() {
         vec![Line::from("No orchestrator messages yet.")]
@@ -449,8 +486,14 @@ fn render_orchestrator_pane(
             .collect()
     };
 
+    let visible_rows = area.height.saturating_sub(2) as usize;
+    let total_lines = text.len();
+    let max_scroll = total_lines.saturating_sub(visible_rows) as u16;
+    let scroll_y = state.log_scroll.unwrap_or(max_scroll).min(max_scroll);
+
     let log = Paragraph::new(text)
         .wrap(Wrap { trim: true })
+        .scroll((scroll_y, 0))
         .block(Block::default().borders(Borders::ALL).title("Orchestrator"));
     frame.render_widget(log, area);
 }

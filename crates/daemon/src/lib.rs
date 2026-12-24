@@ -281,9 +281,11 @@ impl DaemonRuntime {
                     changed = true;
                     Some(format!("provider={}", next.as_str()))
                 }
-                CtlRequest::WorkerEvent { event } => {
-                    debug!(?event, "received worker_event (placeholder ack)");
-                    Some("worker_event_accepted".to_string())
+                CtlRequest::WorkerEvent { .. } => {
+                    return CtlResponse::Err {
+                        error: "worker_event must be dispatched asynchronously via process_worker_event"
+                            .to_string(),
+                    };
                 }
             }
         };

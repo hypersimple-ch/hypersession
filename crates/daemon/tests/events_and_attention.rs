@@ -370,3 +370,240 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     assert_eq!(store.list_attention().unwrap().len(), 2);
     assert!(transport.focused_calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn turn_completed_feeds_real_transcript_tail_to_summarizer() {
+    let (runtime, _transport, store) = make_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let transcript_path = dir.path().join("omp-session.jsonl");
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the auth bug\"}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Patched JWT expiry check and all auth tests pass.\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            proc_start_time: Some(77),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(31),
+            session_id: Some("sess-transcript".into()),
+            title: Some("AuthWorker".into()),
+            transcript_path: Some(transcript_path),
+        })
+        .await
+        .unwrap();
+
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            source: Some(TurnSource::Voice),
+        })
+        .await
+        .unwrap();
+
+    let ev = runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            kitty_focused: Some(false),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+
+    match ev {
+        Some(RuntimeEvent::AttentionEnqueued { item }) => {
+            assert!(
+                item.summary.contains("Patched JWT expiry check"),
+                "expected transcript text in summary, got: {}",
+                item.summary
+            );
+        }
+        other => panic!("expected AttentionEnqueued, got {other:?}"),
+    }
+    let worker = store.list_workers(false).unwrap().into_iter().next().unwrap();
+    assert!(
+        worker
+            .last_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("Patched JWT expiry check"))
+    );
+}
+
+#[tokio::test]
+async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
+    struct FocusMockTransport {
+        windows: Mutex<Vec<KittyWindowInfo>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalTransport for FocusMockTransport {
+        async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+            Ok(vec!["unix:/tmp/kitty-omp".into()])
+        }
+        async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+            Ok(self.windows.lock().unwrap().clone())
+        }
+        async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn get_text(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _lines: usize,
+        ) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+        async fn send_text(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _text: &str,
+            _bracketed_paste: bool,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn send_key(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _keys: &[&str],
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn launch_tab(
+            &self,
+            _socket: &str,
+            _cwd: &Path,
+            _title: Option<&str>,
+            _cmd: &[String],
+        ) -> Result<u64, TransportError> {
+            Ok(1)
+        }
+        async fn omp_ipc_request(
+            &self,
+            _pid: u32,
+            _request: &OmpIpcRequest,
+        ) -> Result<OmpIpcResponse, TransportError> {
+            Ok(OmpIpcResponse {
+                ok: true,
+                message: None,
+                models: None,
+                error: None,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::from_map(&Default::default()).unwrap();
+    cfg.socket_path = tmp.path().join("hs.sock");
+    cfg.summarizer_api_key = None;
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let transport = Arc::new(FocusMockTransport {
+        windows: Mutex::new(vec![KittyWindowInfo {
+            socket: "unix:/tmp/kitty-omp".into(),
+            os_window_id: 1,
+            tab_id: 1,
+            window_id: 42,
+            pid: 4001,
+            cwd: Some("/tmp/repo-omp".into()),
+            title: Some("OmpWorker".into()),
+            cmdline: vec!["omp".into()],
+            is_focused: true,
+            os_window_focused: true,
+            tab_focused: true,
+            window_focused: true,
+            foreground_processes: Vec::new(),
+        }]),
+    });
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: tmp.path().join("workers"),
+        session_bridge_dir: tmp.path().join("bridge"),
+        proc_root: tmp.path().join("proc"),
+    };
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport.clone(),
+        paths,
+    ));
+
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 4001,
+            proc_start_time: Some(88),
+            cwd: PathBuf::from("/tmp/repo-omp"),
+            kitty_socket: Some("unix:/tmp/kitty-omp".into()),
+            kitty_window_id: Some(42),
+            session_id: Some("sess-omp".into()),
+            title: Some("OmpWorker".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    // Focused window with kitty_focused: None -> SilentContextSync, NO Attention Queue
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 4001,
+            source: Some(TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+    let ev_focused = runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 4001,
+            kitty_focused: None,
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(ev_focused, Some(RuntimeEvent::SilentContextSync { .. })),
+        "expected SilentContextSync for focused omp window, got {ev_focused:?}"
+    );
+    assert!(store.list_attention().unwrap().is_empty());
+
+    // Unfocused window with kitty_focused: None -> AttentionEnqueued
+    transport.windows.lock().unwrap()[0].is_focused = false;
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 4001,
+            source: Some(TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+    let ev_unfocused = runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 4001,
+            kitty_focused: None,
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(ev_unfocused, Some(RuntimeEvent::AttentionEnqueued { .. })),
+        "expected AttentionEnqueued for unfocused omp window, got {ev_unfocused:?}"
+    );
+    assert_eq!(store.list_attention().unwrap().len(), 1);
+}

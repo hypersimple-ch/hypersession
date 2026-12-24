@@ -16,13 +16,15 @@ use hypersession_terminal::{
 use hypersession_voice::orchestrator_tools;
 use serde_json::{Value, json};
 
+type LaunchCall = (String, PathBuf, Option<String>, Vec<String>);
+
 #[derive(Default)]
 struct MockTransport {
     sockets: Vec<String>,
     next_window_id: Mutex<u64>,
     windows: Mutex<Vec<KittyWindowInfo>>,
     focused: Mutex<Vec<(String, u64)>>,
-    launched: Mutex<Vec<(String, PathBuf, Option<String>, Vec<String>)>>,
+    launched: Mutex<Vec<LaunchCall>>,
     ipc_calls: Mutex<Vec<(u32, OmpIpcRequest)>>,
     sent_texts: Mutex<Vec<(String, u64, String, bool)>>,
     sent_keys: Mutex<Vec<(String, u64, Vec<String>)>>,

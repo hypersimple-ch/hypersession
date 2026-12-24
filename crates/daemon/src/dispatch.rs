@@ -27,11 +27,11 @@ fn worker_target(worker: &Worker) -> WorkerTarget<'_> {
     }
 }
 
-fn resolve_transcript_path(worker: &Worker) -> Option<std::path::PathBuf> {
-    if let Some(path) = &worker.transcript_path {
-        if path.is_file() {
-            return Some(path.clone());
-        }
+pub(crate) fn resolve_transcript_path(worker: &Worker) -> Option<std::path::PathBuf> {
+    if let Some(path) = &worker.transcript_path
+        && path.is_file()
+    {
+        return Some(path.clone());
     }
     match worker.cli {
         WorkerCli::Agy => {

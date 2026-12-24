@@ -832,16 +832,141 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(runtime.status().voice_state, VoiceState::Off);
 
-    // Confirm all 13 tool logs persisted in SQLite.
+    // Confirm all 13 tool calls produced exactly 1 SQLite OrchestratorRole::Tool row each.
     let tool_count = store
         .list_orchestrator_messages(50)
         .unwrap()
         .into_iter()
         .filter(|m| m.role == OrchestratorRole::Tool)
         .count();
-    assert!(tool_count >= 13, "expected >= 13 tool logs, got {tool_count}");
+    assert_eq!(
+        tool_count, 13,
+        "expected exactly 13 tool logs (1 per tool call), got {tool_count}"
+    );
 
     ctl_server.shutdown().await;
     bridge_handle.shutdown().await;
     assert!(!sock.exists());
+}
+
+#[tokio::test]
+async fn hands_free_speech_wakes_voice_bridge_from_standby_without_ptt() {
+    struct SpeechAudioIo {
+        sent: bool,
+        reads: usize,
+    }
+
+    impl AudioIo for SpeechAudioIo {
+        fn sample_rate(&self) -> u32 {
+            INTERNAL_SAMPLE_RATE
+        }
+        fn read_capture(&mut self, out: &mut [f32]) -> Result<usize, AudioError> {
+            self.reads += 1;
+            // Send 60 frames (600ms) of loud speech-like sine wave then silence.
+            if self.reads <= 60 {
+                let len = out.len();
+                for (i, sample) in out.iter_mut().enumerate() {
+                    let t = (self.reads * len + i) as f32 / INTERNAL_SAMPLE_RATE as f32;
+                    *sample = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 0.25;
+                }
+                self.sent = true;
+            } else {
+                out.fill(0.0);
+            }
+            Ok(out.len())
+        }
+        fn write_playback(&mut self, samples: &[f32]) -> Result<usize, AudioError> {
+            Ok(samples.len())
+        }
+        fn flush_playback(&mut self) -> Result<(), AudioError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("wake.sock");
+    let db = tmp.path().join("wake.db");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert("VOICE_PROVIDER".into(), "elevenlabs".into());
+    env.insert("ELEVENLABS_API_KEY".into(), "test-key".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let backend = EphemeralBackend::start().await;
+    let store = Arc::new(Store::open(&db).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: tmp.path().join("workers"),
+        session_bridge_dir: tmp.path().join("bridge"),
+        proc_root: tmp.path().join("proc"),
+    };
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store,
+        transport,
+        paths,
+    ));
+
+    let el_cfg = ProviderEndpointConfig {
+        provider: VoiceProvider::Elevenlabs,
+        api_key: Some("el-key".into()),
+        api_base_url: backend.http_base(),
+        ws_url_override: Some(backend.ws_url("/v1/convai/realtime")),
+        model: "eleven_realtime_v1_max".into(),
+        voice: "brian".into(),
+        language: None,
+        speed: 1.1,
+        openai_direct_bearer: false,
+    };
+    let oai_cfg = ProviderEndpointConfig {
+        provider: VoiceProvider::Openai,
+        api_key: Some("oai-key".into()),
+        api_base_url: backend.http_base(),
+        ws_url_override: Some(backend.ws_url("/v1/realtime")),
+        model: "gpt-realtime".into(),
+        voice: "marin".into(),
+        language: None,
+        speed: 1.1,
+        openai_direct_bearer: false,
+    };
+
+    let bridge = VoiceBridge::new(
+        runtime.clone(),
+        VoiceBridgeConfig {
+            elevenlabs: el_cfg,
+            openai: oai_cfg,
+            initial_provider: VoiceProvider::Elevenlabs,
+            idle_sleep_ms: 0,
+            auto_connect: false,
+            enable_audio_io: false,
+        },
+    );
+    let handle = bridge.spawn_with_audio(
+        Some(Box::new(SpeechAudioIo {
+            sent: false,
+            reads: 0,
+        })),
+        true,
+    );
+
+    // Wait for hands-free speech to wake the bridge and flush pre-roll audio.
+    let msgs = wait_for_ws_predicate(&backend.capture, "hands-free wake session.update", |msgs| {
+        msgs.iter().any(|m| m["type"] == "session.update")
+            && msgs
+                .iter()
+                .any(|m| m["type"] == "input_audio_buffer.append")
+    })
+    .await;
+    assert!(msgs.iter().any(|m| m["type"] == "session.update"));
+    assert!(
+        msgs.iter()
+            .any(|m| m["type"] == "input_audio_buffer.append")
+    );
+    assert_eq!(runtime.status().voice_state, VoiceState::Listening);
+
+    handle.shutdown().await;
 }

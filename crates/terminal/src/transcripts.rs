@@ -170,7 +170,7 @@ pub fn parse_agy_transcript_line(line: &str) -> Vec<TranscriptEntry> {
                         let question = parse_agy_ask_question(args, timestamp.as_deref());
                         let text = question
                             .as_ref()
-                            .map(|q| format_question_summary(q))
+                            .map(format_question_summary)
                             .unwrap_or_else(|| "ask_question".to_string());
                         out.push(TranscriptEntry {
                             role: TranscriptRole::ToolCall,
@@ -215,12 +215,12 @@ fn extract_agy_recorded_answer(content: &str) -> Option<String> {
     let mut answers = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('A') {
-            if let Some((idx, val)) = rest.split_once(':') {
-                if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
-                    answers.push(format!("A{idx}: {}", val.trim()));
-                }
-            }
+        if let Some(rest) = trimmed.strip_prefix('A')
+            && let Some((idx, val)) = rest.split_once(':')
+            && !idx.is_empty()
+            && idx.bytes().all(|b| b.is_ascii_digit())
+        {
+            answers.push(format!("A{idx}: {}", val.trim()));
         }
     }
     if answers.is_empty() {
@@ -584,10 +584,10 @@ pub fn resolve_omp_transcript_path(
 
     let slug = omp_cwd_slug(cwd, home_dir);
     let slug_dir = sessions_dir.join(slug);
-    if slug_dir.is_dir() {
-        if let Some(found) = newest_matching_omp_jsonl(&slug_dir, cwd, session_id, true) {
-            return Some(found);
-        }
+    if slug_dir.is_dir()
+        && let Some(found) = newest_matching_omp_jsonl(&slug_dir, cwd, session_id, true)
+    {
+        return Some(found);
     }
 
     // Header fallback across all slug subdirectories.

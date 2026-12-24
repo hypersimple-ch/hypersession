@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use hypersession_core::{AppConfig, TurnBoundaryDecision, VoiceProvider, VoiceState};
 use hypersession_voice::{
-    AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, PlaybackRingBuffer,
-    ProviderEndpointConfig, RealtimeEvent, RealtimeVoiceEngine, WakeReason,
-    open_default_audio_or_null,
+    AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, LocalSpeechDetector,
+    PlaybackRingBuffer, ProviderEndpointConfig, RealtimeEvent, RealtimeVoiceEngine, WakeReason,
+    open_default_audio_or_null, pcm16_le_to_f32,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -79,6 +79,7 @@ pub struct VoiceBridge {
     engine: RealtimeVoiceEngine,
     gates: Arc<AudioGates>,
     playback_ring: Arc<PlaybackRingBuffer>,
+    speech_detector: LocalSpeechDetector,
     enable_audio_io: bool,
     auto_connect: bool,
     last_provider: VoiceProvider,
@@ -107,6 +108,7 @@ impl VoiceBridge {
             engine,
             gates,
             playback_ring,
+            speech_detector: LocalSpeechDetector::default(),
             enable_audio_io: config.enable_audio_io,
             auto_connect: config.auto_connect,
             last_provider: initial_status.provider,
@@ -226,9 +228,27 @@ impl VoiceBridge {
                 }
                 Some(pcm16) = mic_rx.recv() => {
                     if self.last_voice_enabled && self.gates.should_transmit_mic() {
-                        if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
+                        if !self.engine.is_connected() {
+                            if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
+                                debug!(%err, "failed to buffer pre-roll mic audio chunk");
+                            }
+                            if !self.gates.is_muted() && self.engine.has_active_api_key() {
+                                let samples = pcm16_le_to_f32(&pcm16);
+                                if self.speech_detector.push_frame(&samples) {
+                                    self.speech_detector.reset();
+                                    if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
+                                        warn!(%err, "failed to wake voice engine on unmuted speech");
+                                        self.runtime.set_voice_state(VoiceState::Error);
+                                    } else {
+                                        self.sync_voice_state_to_runtime();
+                                    }
+                                }
+                            }
+                        } else if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
                             debug!(%err, "failed to send mic audio chunk");
                         }
+                    } else {
+                        self.speech_detector.reset();
                     }
                 }
                 _ = idle_tick.tick() => {
@@ -290,8 +310,16 @@ impl VoiceBridge {
         if st.voice_enabled != self.last_voice_enabled {
             self.last_voice_enabled = st.voice_enabled;
             if !st.voice_enabled {
+                self.speech_detector.reset();
                 self.engine.sleep().await;
                 self.runtime.set_voice_state(VoiceState::Off);
+            } else if self.engine.has_active_api_key() && !self.engine.is_connected() {
+                if let Err(err) = self.engine.wake(WakeReason::Manual).await {
+                    warn!(%err, "failed to wake voice engine on voice toggle");
+                    self.runtime.set_voice_state(VoiceState::Error);
+                } else {
+                    self.sync_voice_state_to_runtime();
+                }
             } else {
                 self.runtime.set_voice_state(self.engine.state());
             }
@@ -348,7 +376,11 @@ impl VoiceBridge {
                 } => {
                     let output = self.executor.execute(&name, &arguments).await;
                     let ok = output.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                    if let Err(err) = self.engine.send_tool_output(&call_id, &name, ok, &output).await
+                    // OrchestratorToolExecutor already persists the single SQLite Tool row.
+                    if let Err(err) = self
+                        .engine
+                        .send_tool_output_with_log(&call_id, &name, ok, &output, false)
+                        .await
                     {
                         warn!(%err, tool = %name, "failed to send tool output to Realtime WS");
                     }

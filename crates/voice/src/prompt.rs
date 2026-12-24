@@ -203,49 +203,12 @@ fn sanitize_history_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Builds the exact Turn Boundary prompt strings from `01-legacy-contracts.md`.
+/// Builds the exact Turn Boundary prompt strings (delegating to `hypersession_core`).
 pub fn build_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<String> {
-    match decision {
-        TurnBoundaryDecision::None => None,
-        TurnBoundaryDecision::AutoFocus { item } => {
-            let needs = item
-                .needs_from_user
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" Besoin pour avancer : {s}"))
-                .unwrap_or_default();
-            Some(format!(
-                "[TURN_BOUNDARY:AUTO_FOCUS] Focus basculé sur \"{}\" ({}). Résumé : {}.{needs} Annonce-le en 1 phrase très courte (max 15 mots), sans préambule.",
-                item.worker_name,
-                item.reason.as_str(),
-                item.summary,
-            ))
-        }
-        TurnBoundaryDecision::Briefing { items } => {
-            if items.is_empty() {
-                return None;
-            }
-            let mut lines = vec![
-                "[TURN_BOUNDARY:BRIEFING] Plusieurs Workers attendent (Focus inchangé). Briefing ultra-court : 1 bribe par Worker (nom + besoin), puis demande en 3-5 mots sur lequel passer :"
-                    .to_string(),
-            ];
-            for item in items {
-                let needs = item
-                    .needs_from_user
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" — besoin : {s}"))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "- {} [{}]: {}{needs}",
-                    item.worker_name,
-                    item.reason.as_str(),
-                    item.summary,
-                ));
-            }
-            Some(lines.join("\n"))
-        }
+    if matches!(decision, TurnBoundaryDecision::Briefing { items } if items.is_empty()) {
+        return None;
     }
+    hypersession_core::format_turn_boundary_prompt(decision)
 }
 
 /// All 13 Orchestrator tool definitions (12 legacy + `control_worker_cli`)
