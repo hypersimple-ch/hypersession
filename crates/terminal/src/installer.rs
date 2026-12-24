@@ -83,11 +83,7 @@ pub fn build_hypersession_hooks_group(hypersession_bin: &str) -> Value {
                 "hooks": hook_entry.clone(),
             }
         ],
-        "Stop": [
-            {
-                "hooks": hook_entry,
-            }
-        ]
+        "Stop": hook_entry
     })
 }
 

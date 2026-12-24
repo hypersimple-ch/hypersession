@@ -54,10 +54,13 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
         hs["PostToolUse"][0]["hooks"][0]["command"],
         "/usr/local/bin/hypersession hook agy"
     );
+    assert_eq!(hs["Stop"][0]["type"], "command");
     assert_eq!(
-        hs["Stop"][0]["hooks"][0]["command"],
+        hs["Stop"][0]["command"],
         "/usr/local/bin/hypersession hook agy"
     );
+    assert_eq!(hs["Stop"][0]["timeout"], 3);
+    assert!(hs["Stop"][0].get("hooks").is_none());
 
     // Self-contained omp extension installed, sibling extension untouched
     assert_eq!(report1.omp_extension_path, omp_ext_dir.join(OMP_EXTENSION_FILENAME));
