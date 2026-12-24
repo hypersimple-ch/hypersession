@@ -15,5 +15,4 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-hypersession-voice.workspace = true
 tempfile.workspace = true

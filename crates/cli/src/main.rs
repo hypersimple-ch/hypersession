@@ -1,22 +1,32 @@
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome,
-    FrontendSnapshot, RuntimeFrontend, Store, VoiceProvider,
+    AppConfig, CtlRequest, CtlResponse, RuntimeFrontend, Store, VoiceProvider,
 };
 use hypersession_daemon::{
-    CreateWorkerParams, DaemonRuntime, RECONCILE_INTERVAL, VoiceBridge, VoiceBridgeConfig,
-    send_ctl_request, start_ctl_server,
+    DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
 };
-use hypersession_terminal::{HookEnv, InstallOptions, handle_agy_hook, install};
+use hypersession_orchestrator::{
+    HarnessConfig, OrchestratorController, OrchestratorHarness, PromptProfile,
+    UltraBriefBilingualProfile,
+};
+use hypersession_terminal::{
+    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyWorkerBackend, WorkerBackend,
+    handle_agy_hook, install,
+};
+use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
+use hypersession_voice::{
+    ElevenLabsRealtimeModel, GeminiLiveModel, OpenAiRealtimeModel, ProviderEndpointConfig,
+    RealtimeModel,
+};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
 use tracing::{error, info};
 
 #[derive(Parser, Debug)]
@@ -159,11 +169,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Some(Commands::Hook { .. }) => unreachable!("handled synchronously in main"),
         Some(Commands::Install) => {
-            let opts = InstallOptions::default_options(None)
-                .map_err(|err| anyhow::anyhow!(err))?;
+            let opts =
+                InstallOptions::default_options(None).map_err(|err| anyhow::anyhow!(err))?;
             let report = install(&opts).map_err(|err| anyhow::anyhow!(err))?;
             println!("Updated agy hooks: {}", report.hooks_path.display());
-            println!("Installed omp extension: {}", report.omp_extension_path.display());
+            println!(
+                "Installed omp extension: {}",
+                report.omp_extension_path.display()
+            );
             println!("\n{}", report.kitty_snippets);
             println!("\n{}", report.compositor_snippets);
             Ok(())
@@ -172,14 +185,57 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
 }
 
+fn build_realtime_models(config: &AppConfig) -> HashMap<VoiceProvider, Arc<dyn RealtimeModel>> {
+    let mut models: HashMap<VoiceProvider, Arc<dyn RealtimeModel>> = HashMap::new();
+    models.insert(
+        VoiceProvider::Elevenlabs,
+        Arc::new(ElevenLabsRealtimeModel::new(
+            ProviderEndpointConfig::from_app_config(config, VoiceProvider::Elevenlabs),
+        )),
+    );
+    models.insert(
+        VoiceProvider::Openai,
+        Arc::new(OpenAiRealtimeModel::new(
+            ProviderEndpointConfig::from_app_config(config, VoiceProvider::Openai),
+        )),
+    );
+    models.insert(
+        VoiceProvider::Gemini,
+        Arc::new(GeminiLiveModel::new(
+            ProviderEndpointConfig::from_app_config(config, VoiceProvider::Gemini),
+        )),
+    );
+    models
+}
+
 async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     let store = Arc::new(
         Store::open(&config.db_path)
             .with_context(|| format!("failed to open SQLite DB at {}", config.db_path.display()))?,
     );
-    let runtime = Arc::new(DaemonRuntime::new(&config, store));
-    let voice_bridge = VoiceBridge::new(runtime.clone(), VoiceBridgeConfig::from_app_config(&config))
-        .spawn();
+    let backend: Arc<dyn WorkerBackend> = Arc::new(KittyWorkerBackend::new(
+        Arc::new(KittyOmpTransport::new()),
+        DiscoveryPaths::default_paths(),
+    ));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let models = build_realtime_models(&config);
+    let profile: Arc<dyn PromptProfile> = Arc::new(UltraBriefBilingualProfile);
+    let harness_cfg = HarnessConfig {
+        initial_provider: config.voice_provider,
+        idle_sleep_ms: config.voice_idle_sleep_ms,
+        idle_check_interval: Duration::from_millis(500),
+        auto_connect: false,
+        enable_audio_io: true,
+    };
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry.clone(),
+        models,
+        profile,
+        harness_cfg,
+    )
+    .spawn();
     let reconcile = runtime.spawn_reconcile_loop(RECONCILE_INTERVAL);
     let server = start_ctl_server(config.socket_path.clone(), runtime.clone())
         .await
@@ -196,12 +252,13 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     let res = if headless {
         run_headless().await
     } else {
-        let frontend: Arc<dyn RuntimeFrontend> = Arc::new(DaemonFrontendAdapter(runtime.clone()));
+        let frontend: Arc<dyn RuntimeFrontend> =
+            Arc::new(OrchestratorController::new(runtime.clone(), registry));
         run_tui(frontend).await.map_err(Into::into)
     };
 
     server.shutdown().await;
-    voice_bridge.shutdown().await;
+    harness.shutdown().await;
     reconcile.shutdown().await;
     if let Err(err) = &res {
         error!(%err, "hypersession exited with error");
@@ -221,77 +278,4 @@ async fn run_headless() -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Temporary `RuntimeFrontend` adapter backed by `DaemonRuntime` until the
-/// dedicated Orchestrator controller lands (#22).
-struct DaemonFrontendAdapter(Arc<DaemonRuntime>);
-
-#[async_trait]
-impl RuntimeFrontend for DaemonFrontendAdapter {
-    fn snapshot(&self) -> FrontendSnapshot {
-        let snap = self.0.snapshot();
-        FrontendSnapshot {
-            status: snap.status,
-            workers: snap.workers,
-            attention: snap.attention,
-            messages: snap.messages,
-            streaming_messages: snap.streaming_messages,
-            tools: Vec::new(),
-        }
-    }
-
-    fn subscribe(&self) -> watch::Receiver<u64> {
-        self.0.subscribe()
-    }
-
-    async fn execute(&self, command: FrontendCommand) -> Result<FrontendOutcome, FrontendError> {
-        match command {
-            FrontendCommand::Ctl { request } => {
-                let response = self.0.handle_request(request);
-                Ok(FrontendOutcome::Ctl { response })
-            }
-            FrontendCommand::SwitchFocus { worker_id } => self
-                .0
-                .switch_focus(&worker_id)
-                .await
-                .map(|_| FrontendOutcome::Ack)
-                .map_err(|err| FrontendError::new(err.to_string())),
-            FrontendCommand::AcknowledgeAttention { worker_id } => self
-                .0
-                .acknowledge_attention(&worker_id)
-                .map(|acknowledged| FrontendOutcome::AttentionAcknowledged { acknowledged })
-                .map_err(|err| FrontendError::new(err.to_string())),
-            FrontendCommand::SpawnWorker {
-                project,
-                name,
-                model,
-                cli,
-                prompt,
-                use_worktree,
-                branch_name,
-                focus,
-            } => {
-                let params = CreateWorkerParams {
-                    project,
-                    name,
-                    model,
-                    cli,
-                    prompt,
-                    use_worktree,
-                    branch_name,
-                    focus,
-                };
-                self.0
-                    .create_worker(params)
-                    .await
-                    .map(|worker| FrontendOutcome::WorkerSpawned { worker })
-                    .map_err(|err| FrontendError::new(err.to_string()))
-            }
-            FrontendCommand::SetToolEnabled { .. }
-            | FrontendCommand::SetToolGroupEnabled { .. } => Err(FrontendError::new(
-                "dynamic tool toggles require the orchestrator controller",
-            )),
-        }
-    }
 }

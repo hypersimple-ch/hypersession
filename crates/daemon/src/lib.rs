@@ -31,12 +31,8 @@ use uuid::Uuid;
 
 pub mod dispatch;
 pub mod questions;
-pub mod tools;
-pub mod voice_bridge;
 
 pub use hypersession_terminal::WorkerContext;
-pub use tools::OrchestratorToolExecutor;
-pub use voice_bridge::{VoiceBridge, VoiceBridgeConfig, VoiceBridgeHandle};
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;

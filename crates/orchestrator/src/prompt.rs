@@ -1,8 +1,11 @@
-use hypersession_core::{AttentionItem, Store, ToolSpec, Worker};
-use hypersession_voice::{
-    DEFAULT_HISTORY_CHAR_BUDGET, MAX_HISTORY_ENTRIES, OrchestratorPromptContext, SessionConfig,
-    build_orchestrator_instructions, format_conversation_history,
+use hypersession_core::{
+    AttentionItem, OrchestratorMessage, OrchestratorRole, Store, ToolSpec, Worker, WorkerStatus,
 };
+use hypersession_voice::SessionConfig;
+
+pub const MAX_HISTORY_ENTRIES: usize = 40;
+pub const MAX_HISTORY_ENTRY_CHARS: usize = 600;
+pub const DEFAULT_HISTORY_CHAR_BUDGET: usize = 4_000;
 
 /// Snapshot of dynamic runtime state fed into a `PromptProfile`.
 #[derive(Debug, Clone, Default)]
@@ -27,12 +30,194 @@ pub struct UltraBriefBilingualProfile;
 
 impl PromptProfile for UltraBriefBilingualProfile {
     fn build_instructions(&self, ctx: &PromptContext) -> String {
-        let prompt_ctx = OrchestratorPromptContext {
-            attention_queue: ctx.attention_queue.clone(),
-            history_text: ctx.history_text.clone(),
-            resumed_from_sleep: ctx.resumed_from_sleep,
+        build_orchestrator_instructions(&ctx.workers, ctx.focused_worker_id.as_deref(), ctx)
+    }
+}
+
+/// Builds the Orchestrator system instructions enforcing brevity, voice cadence,
+/// autonomous dispatch, Turn Boundary rules, and resume context.
+pub fn build_orchestrator_instructions(
+    workers: &[Worker],
+    focused_worker_id: Option<&str>,
+    context: &PromptContext,
+) -> String {
+    let mut parts = Vec::new();
+
+    parts.push(
+        "You are the Orchestrator of a Hypersession: a voice-first coordinator managing multiple concurrent coding-agent Workers.\n\
+Match the user's spoken language (French or English)."
+            .to_string(),
+    );
+
+    parts.push(
+        "Voice & Brevity (STRICT):\n\
+- Speak at a brisk, fast pace with crisp cadence—no slow pauses or drawn-out delivery.\n\
+- Be extremely brief: 1 short sentence max (~10–15 words) per turn by default. Only elaborate if the user explicitly asks for details.\n\
+- Zero filler, pleasantries, preambles, or sign-offs (never say \"Bien sûr\", \"D'accord, je vais...\", \"C'est noté\", \"Sure\", \"Got it, let me...\").\n\
+- Confirm actions in 2–5 words (e.g. \"Envoyé à Nav.\", \"Focus sur Auth.\", \"Dispatched to Nav.\").\n\
+- Never repeat or paraphrase the user's request, never narrate your steps, never read out IDs or raw paths unless asked.\n\
+- Prefer crisp fragments over full prose."
+            .to_string(),
+    );
+
+    parts.push(
+        "Core rules:\n\
+1. Never write code yourself; all codebase inspection, edits, and technical questions beyond immediate recent summary belong to Workers.\n\
+2. Autonomous Dispatch: on directive OR question not answerable from recent summary, immediately call `dispatch_to_worker` without asking confirmation. If enough context exists to clarify first, ask in 1 short sentence then dispatch.\n\
+3. Running Workers: `dispatch_to_worker` defaults to `steer` (or `queue` for `agy`) without cancelling. Call `cancel_worker` only on explicit user stop/cancel request.\n\
+4. Structured clarifications: when `status == needs_input` with a pending question, state the question in 1 short sentence and call `answer_worker_question`.\n\
+5. Deep inspection: call `read_worker_context` or `get_worker_diff` when more detail than summary is needed.\n\
+6. Turn Boundary & Attention Queue:\n\
+   - Never interrupt mid-topic for background updates.\n\
+   - `[TURN_BOUNDARY:AUTO_FOCUS]`: Focus already switched; state update + blocker in 1 short sentence.\n\
+   - `[TURN_BOUNDARY:BRIEFING]`: Focus unchanged; 1 short phrase per waiting Worker (name + need), then ask in 3–5 words which to focus, then call `switch_focus`.\n\
+7. Creating a Worker & model selection: if user did NOT specify a model, ask in 3–5 words which model they want (calling `list_models` if needed), then pass `model` to `create_worker`. Prefer `useWorktree: true` when repo already has an active Worker."
+            .to_string(),
+    );
+
+    let active_workers: Vec<&Worker> = workers
+        .iter()
+        .filter(|w| w.status != WorkerStatus::Archived)
+        .collect();
+
+    let focused = focused_worker_id.and_then(|id| active_workers.iter().find(|w| w.id == id));
+    match focused {
+        Some(w) => parts.push(format!("Current Focus: {} ({})", w.name, w.id)),
+        None => parts.push("Current Focus: none".to_string()),
+    }
+
+    if active_workers.is_empty() {
+        parts.push("Active Workers:\nNo active Workers yet.".to_string());
+    } else {
+        let mut lines = vec!["Active Workers:".to_string()];
+        for w in active_workers {
+            let focus_tag = if focused_worker_id == Some(w.id.as_str()) {
+                " [FOCUS]"
+            } else {
+                ""
+            };
+            let branch = w
+                .branch_name
+                .as_deref()
+                .map(|b| format!(", branch={b}"))
+                .unwrap_or_default();
+            let summary = w
+                .last_summary
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            let needs = w
+                .needs_from_user
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" (needs: {s})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {}{} (id={}, status={}, repo={}{}){}{}",
+                w.name,
+                focus_tag,
+                w.id,
+                w.status.as_str(),
+                w.repo_path.display(),
+                branch,
+                summary,
+                needs,
+            ));
+        }
+        parts.push(lines.join("\n"));
+    }
+
+    if !context.attention_queue.is_empty() {
+        let mut lines = vec!["Pending Attention Queue:".to_string()];
+        for item in &context.attention_queue {
+            let needs = item
+                .needs_from_user
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" (needs: {s})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {} [{}]: {}{}",
+                item.worker_name,
+                item.reason.as_str(),
+                item.summary,
+                needs,
+            ));
+        }
+        parts.push(lines.join("\n"));
+    }
+
+    let history_text = context
+        .history_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if context.resumed_from_sleep || history_text.is_some() {
+        let mut resume_block = String::from(
+            "Session resumed from idle standby: continue the ongoing conversation seamlessly without greeting again or re-introducing yourself. Respond directly to what the user is saying now using the recent context and current Worker state.",
+        );
+        if let Some(history) = history_text {
+            resume_block.push_str("\nRecent conversation context (oldest to newest):\n");
+            resume_block.push_str(history);
+        }
+        parts.push(resume_block);
+    }
+
+    parts.join("\n\n")
+}
+
+/// Formats SQLite `OrchestratorMessage` history entries (oldest to newest)
+/// respecting sanitization caps (`MAX_HISTORY_ENTRIES`, `MAX_HISTORY_ENTRY_CHARS`,
+/// `DEFAULT_HISTORY_CHAR_BUDGET`).
+pub fn format_conversation_history(
+    messages: &[OrchestratorMessage],
+    char_budget: usize,
+) -> Option<String> {
+    if messages.is_empty() || char_budget == 0 {
+        return None;
+    }
+
+    let slice_start = messages.len().saturating_sub(MAX_HISTORY_ENTRIES);
+    let mut formatted_reversed = Vec::new();
+    let mut used_chars = 0usize;
+
+    for msg in messages[slice_start..].iter().rev() {
+        let text = sanitize_history_text(&msg.text, MAX_HISTORY_ENTRY_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        let label = match msg.role {
+            OrchestratorRole::User => "User",
+            OrchestratorRole::Assistant => "Orchestrator",
+            OrchestratorRole::Tool => "Tool",
+            OrchestratorRole::System => "Context",
         };
-        build_orchestrator_instructions(&ctx.workers, ctx.focused_worker_id.as_deref(), &prompt_ctx)
+        let line = format!("[{label}] {text}");
+        let line_len = line.chars().count() + usize::from(!formatted_reversed.is_empty());
+        if !formatted_reversed.is_empty() && used_chars + line_len > char_budget {
+            break;
+        }
+        used_chars += line_len;
+        formatted_reversed.push(line);
+    }
+
+    if formatted_reversed.is_empty() {
+        return None;
+    }
+
+    formatted_reversed.reverse();
+    Some(formatted_reversed.join("\n"))
+}
+
+fn sanitize_history_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 

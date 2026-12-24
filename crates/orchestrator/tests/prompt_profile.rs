@@ -6,8 +6,8 @@ use hypersession_core::{
 };
 use hypersession_orchestrator::{
     PromptContext, PromptProfile, UltraBriefBilingualProfile, build_session_config,
+    format_conversation_history,
 };
-use hypersession_voice::{OrchestratorPromptContext, build_orchestrator_instructions};
 use serde_json::json;
 
 fn sample_worker(id: &str, name: &str, status: WorkerStatus, summary: Option<&str>) -> Worker {
@@ -51,7 +51,7 @@ fn sample_attention(worker_id: &str, worker_name: &str) -> AttentionItem {
 }
 
 #[test]
-fn ultra_brief_profile_matches_legacy_instructions_exactly() {
+fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     let w1 = sample_worker("w1", "Auth", WorkerStatus::Running, Some("Refactoring JWT"));
     let mut w2 = sample_worker("w2", "Billing", WorkerStatus::NeedsInput, None);
     w2.needs_from_user = Some("Approve rename?".to_string());
@@ -60,25 +60,51 @@ fn ultra_brief_profile_matches_legacy_instructions_exactly() {
 
     let profile = UltraBriefBilingualProfile;
 
+    let messages = vec![
+        OrchestratorMessage {
+            id: "m-1".into(),
+            role: OrchestratorRole::User,
+            text: "Check auth".into(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Openai),
+            created_at: "2026-01-01T00:00:01Z".into(),
+            updated_at: "2026-01-01T00:00:01Z".into(),
+        },
+        OrchestratorMessage {
+            id: "m-2".into(),
+            role: OrchestratorRole::Assistant,
+            text: "Dispatched.".into(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Openai),
+            created_at: "2026-01-01T00:00:02Z".into(),
+            updated_at: "2026-01-01T00:00:02Z".into(),
+        },
+    ];
+    let history = format_conversation_history(&messages, 4000).unwrap();
+    assert!(history.contains("[User] Check auth"));
+    assert!(history.contains("[Orchestrator] Dispatched."));
+
     let ctx = PromptContext {
-        workers: vec![w1.clone(), w2.clone(), w_archived.clone()],
+        workers: vec![w1, w2, w_archived],
         focused_worker_id: Some("w1".to_string()),
-        attention_queue: attention.clone(),
-        history_text: Some("[User] Check auth\n[Orchestrator] Dispatched.".to_string()),
+        attention_queue: attention,
+        history_text: Some(history),
         resumed_from_sleep: true,
     };
 
-    let expected = build_orchestrator_instructions(
-        &[w1, w2, w_archived],
-        Some("w1"),
-        &OrchestratorPromptContext {
-            attention_queue: attention,
-            history_text: Some("[User] Check auth\n[Orchestrator] Dispatched.".to_string()),
-            resumed_from_sleep: true,
-        },
-    );
-
-    assert_eq!(profile.build_instructions(&ctx), expected);
+    let instructions = profile.build_instructions(&ctx);
+    assert!(instructions.contains("Voice & Brevity (STRICT):"));
+    assert!(instructions.contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
+    assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
+    assert!(instructions.contains("Current Focus: Auth (w1)"));
+    assert!(instructions.contains("Auth [FOCUS]"));
+    assert!(instructions.contains("Billing (id=w2"));
+    assert!(!instructions.contains("Old (id=w3"));
+    assert!(instructions.contains("Pending Attention Queue:"));
+    assert!(instructions.contains("Session resumed from idle standby"));
+    assert!(instructions.contains("[User] Check auth"));
 }
 
 #[test]

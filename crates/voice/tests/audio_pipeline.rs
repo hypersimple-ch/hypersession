@@ -2,17 +2,11 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use hypersession_core::{
-    AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, TurnBoundaryDecision,
-    VoiceProvider, Worker, WorkerCli, WorkerStatus,
-};
 use hypersession_voice::{
     Aec3Processor, AudioError, AudioGates, AudioIo, AudioPipeline, AudioResampler,
     FRAME_48K_SAMPLES, INTERNAL_SAMPLE_RATE, IdleActivityTracker, LocalSpeechDetector,
-    PlaybackRingBuffer, REALTIME_SAMPLE_RATE, build_orchestrator_instructions,
-    build_turn_boundary_prompt, compute_rms, elevenlabs_orchestrator_tools,
-    f32_to_pcm16_le, format_conversation_history, open_audio_with_fallback, orchestrator_tools,
-    pcm16_le_to_f32, OrchestratorPromptContext,
+    PlaybackRingBuffer, REALTIME_SAMPLE_RATE, compute_rms, f32_to_pcm16_le,
+    open_audio_with_fallback, pcm16_le_to_f32,
 };
 
 struct SyntheticAudioIo {
@@ -283,117 +277,3 @@ fn local_speech_detector_and_idle_tracker() {
     assert_eq!(tracker.next_sleep_delay_ms(1_000, 30_000), Some(34_000));
 }
 
-#[test]
-fn orchestrator_prompt_and_13_tool_schemas_match_contracts() {
-    let tools = orchestrator_tools();
-    assert_eq!(tools.len(), 13);
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    for expected in [
-        "list_workers",
-        "list_projects",
-        "list_models",
-        "create_worker",
-        "dispatch_to_worker",
-        "answer_worker_question",
-        "switch_focus",
-        "read_worker_context",
-        "get_worker_diff",
-        "cancel_worker",
-        "archive_worker",
-        "drain_attention_queue",
-        "control_worker_cli",
-    ] {
-        assert!(names.contains(&expected), "missing tool schema {expected}");
-    }
-
-    let el_tools = elevenlabs_orchestrator_tools();
-    assert_eq!(el_tools.len(), 13);
-    assert!(el_tools.iter().all(|t| t["response_timeout_secs"] == 60));
-
-    let worker = Worker {
-        id: "w-1".into(),
-        cli: WorkerCli::Omp,
-        name: "Auth".into(),
-        adopted: false,
-        pid: 1234,
-        proc_start_time: Some(99),
-        kitty_socket: None,
-        kitty_window_id: None,
-        session_id: None,
-        transcript_path: None,
-        repo_path: "/tmp/repo".into(),
-        worktree_path: None,
-        branch_name: Some("feat/auth".into()),
-        model: None,
-        status: WorkerStatus::NeedsInput,
-        last_summary: Some("Awaiting OAuth decision".into()),
-        needs_from_user: Some("PKCE or implicit?".into()),
-        pending_question: None,
-        last_turn_source: None,
-        last_cursor: None,
-        created_at: "2026-12-24T00:00:00Z".into(),
-        updated_at: "2026-12-24T00:00:00Z".into(),
-    };
-
-    let messages = vec![
-        OrchestratorMessage {
-            id: "m-1".into(),
-            role: OrchestratorRole::User,
-            text: "Lance Auth".into(),
-            tool_name: None,
-            tool_ok: None,
-            provider: Some(VoiceProvider::Openai),
-            created_at: "2026-12-24T00:00:01Z".into(),
-            updated_at: "2026-12-24T00:00:01Z".into(),
-        },
-        OrchestratorMessage {
-            id: "m-2".into(),
-            role: OrchestratorRole::Assistant,
-            text: "Envoyé à Auth.".into(),
-            tool_name: None,
-            tool_ok: None,
-            provider: Some(VoiceProvider::Openai),
-            created_at: "2026-12-24T00:00:02Z".into(),
-            updated_at: "2026-12-24T00:00:02Z".into(),
-        },
-    ];
-    let history = format_conversation_history(&messages, 4000).unwrap();
-    assert!(history.contains("[User] Lance Auth"));
-    assert!(history.contains("[Orchestrator] Envoyé à Auth."));
-
-    let instructions = build_orchestrator_instructions(
-        &[worker],
-        Some("w-1"),
-        &OrchestratorPromptContext {
-            attention_queue: vec![],
-            history_text: Some(history),
-            resumed_from_sleep: true,
-        },
-    );
-    assert!(instructions.contains("Voice & Brevity (STRICT):"));
-    assert!(instructions.contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
-    assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
-    assert!(instructions.contains("Current Focus: Auth (w-1)"));
-    assert!(instructions.contains("Auth [FOCUS]"));
-    assert!(instructions.contains("Session resumed from idle standby"));
-
-    let item = AttentionItem {
-        id: "a-1".into(),
-        worker_id: "w-1".into(),
-        worker_name: "Auth".into(),
-        reason: AttentionReason::NeedsInput,
-        summary: "Besoin choix OAuth".into(),
-        needs_from_user: Some("PKCE?".into()),
-        created_at: "2026-12-24T00:00:03Z".into(),
-        updated_at: "2026-12-24T00:00:03Z".into(),
-    };
-    assert_eq!(build_turn_boundary_prompt(&TurnBoundaryDecision::None), None);
-    let auto = build_turn_boundary_prompt(&TurnBoundaryDecision::AutoFocus { item: item.clone() }).unwrap();
-    assert!(auto.starts_with("[TURN_BOUNDARY:AUTO_FOCUS]"));
-    assert!(auto.contains("PKCE?"));
-    let brief = build_turn_boundary_prompt(&TurnBoundaryDecision::Briefing { items: vec![item] }).unwrap();
-    assert!(brief.starts_with("[TURN_BOUNDARY:BRIEFING]"));
-}
