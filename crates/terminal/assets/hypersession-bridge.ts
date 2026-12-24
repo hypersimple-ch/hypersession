@@ -459,7 +459,6 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
   };
 
   startIpcServer();
-  publishDescriptor();
 
   pi.on("session_start", (_event, ctx) => {
     lastCtx = ctx;

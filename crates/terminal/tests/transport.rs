@@ -375,6 +375,7 @@ let idle = true;
 const delivered = [];
 const warnings = [];
 let rejectLateTurn;
+let runtimeInitialized = false;
 
 const ctx = {
   cwd: dir,
@@ -389,6 +390,12 @@ const pi = {
     const arr = handlers.get(event) ?? [];
     arr.push(fn);
     handlers.set(event, arr);
+  },
+  getSessionName() {
+    if (!runtimeInitialized) {
+      throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
+    }
+    return undefined;
   },
   sendUserMessage(text, opts) {
     delivered.push({ text, opts: opts ?? null, wasIdle: idle });
@@ -418,6 +425,7 @@ const pi = {
 };
 
 register(pi);
+runtimeInitialized = true;
 for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
 writeFileSync(readyPath, String(process.pid));
 
