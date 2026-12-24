@@ -12,11 +12,13 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use hypersession_cli::tui::{
-    KeyAction, TuiState, handle_key_event, render_snapshot_with_state,
+    KeyAction, SpawnForm, TuiState, handle_key_event, handle_spawn_key_event,
+    render_snapshot_with_state,
 };
-use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider};
+use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider, WorkerCli};
 use hypersession_daemon::{
-    DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
+    CreateWorkerParams, DaemonRuntime, RECONCILE_INTERVAL, VoiceBridge, VoiceBridgeConfig,
+    send_ctl_request, start_ctl_server,
 };
 use hypersession_terminal::{HookEnv, InstallOptions, handle_agy_hook, install};
 use ratatui::Terminal;
@@ -59,7 +61,7 @@ enum Commands {
         /// Hook source CLI (e.g. agy).
         source: String,
     },
-    /// Install Hypersession hooks and extensions (wired in issue #5/#6).
+    /// Install Hypersession hooks and extensions, and print hotkey snippets.
     Install,
 }
 
@@ -181,6 +183,8 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
             .with_context(|| format!("failed to open SQLite DB at {}", config.db_path.display()))?,
     );
     let runtime = Arc::new(DaemonRuntime::new(&config, store));
+    let voice_bridge = VoiceBridge::new(runtime.clone(), VoiceBridgeConfig::from_app_config(&config))
+        .spawn();
     let reconcile = runtime.spawn_reconcile_loop(RECONCILE_INTERVAL);
     let server = start_ctl_server(config.socket_path.clone(), runtime.clone())
         .await
@@ -201,6 +205,7 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     };
 
     server.shutdown().await;
+    voice_bridge.shutdown().await;
     reconcile.shutdown().await;
     if let Err(err) = &res {
         error!(%err, "hypersession exited with error");
@@ -249,26 +254,106 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                 _ = rev_rx.changed() => {}
                 maybe_ev = events.next() => {
                     match maybe_ev {
-                        Some(Ok(Event::Key(key))) => match handle_key_event(key) {
-                            KeyAction::Quit => break,
-                            KeyAction::SelectPrevWorker => {
-                                tui_state.move_up(snapshot.workers.len());
-                            }
-                            KeyAction::SelectNextWorker => {
-                                tui_state.move_down(snapshot.workers.len());
-                            }
-                            KeyAction::FocusSelectedWorker => {
-                                if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
-                                    && let Err(err) = runtime.switch_focus(worker_id).await
-                                {
-                                    error!(%err, worker_id, "failed to switch focus from TUI");
+                        Some(Ok(Event::Key(key))) => {
+                            if let Some(form) = tui_state.spawn_form.as_mut() {
+                                match handle_spawn_key_event(form, key) {
+                                    hypersession_cli::tui::SpawnKeyOutcome::Continue => {}
+                                    hypersession_cli::tui::SpawnKeyOutcome::Cancel => {
+                                        tui_state.spawn_form = None;
+                                        tui_state.status_notice = None;
+                                    }
+                                    hypersession_cli::tui::SpawnKeyOutcome::Submit(submitted) => {
+                                        tui_state.spawn_form = None;
+                                        let project = submitted.project.trim().to_string();
+                                        if project.is_empty() {
+                                            tui_state.status_notice =
+                                                Some("Spawn cancelled: empty project".to_string());
+                                        } else {
+                                            let cli = WorkerCli::parse(&submitted.cli)
+                                                .unwrap_or(WorkerCli::Omp);
+                                            let prompt = if submitted.prompt.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(submitted.prompt.trim().to_string())
+                                            };
+                                            let params = CreateWorkerParams {
+                                                project,
+                                                cli,
+                                                prompt,
+                                                ..Default::default()
+                                            };
+                                            match runtime.create_worker(params).await {
+                                                Ok(w) => {
+                                                    tui_state.status_notice =
+                                                        Some(format!("Spawned {}", w.name));
+                                                }
+                                                Err(err) => {
+                                                    error!(%err, "failed to spawn worker from TUI");
+                                                    tui_state.status_notice =
+                                                        Some(format!("Spawn error: {err}"));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                                continue;
                             }
-                            KeyAction::Ctl(req) => {
-                                runtime.handle_request(req);
+
+                            tui_state.status_notice = None;
+                            match handle_key_event(key) {
+                                KeyAction::Quit => break,
+                                KeyAction::SelectPrevWorker => {
+                                    tui_state.move_up(snapshot.workers.len());
+                                }
+                                KeyAction::SelectNextWorker => {
+                                    tui_state.move_down(snapshot.workers.len());
+                                }
+                                KeyAction::FocusSelectedWorker => {
+                                    if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
+                                        && let Err(err) = runtime.switch_focus(worker_id).await
+                                    {
+                                        error!(%err, worker_id, "failed to switch focus from TUI");
+                                        tui_state.status_notice =
+                                            Some(format!("Focus error: {err}"));
+                                    }
+                                }
+                                KeyAction::OpenSpawnPrompt => {
+                                    tui_state.spawn_form = Some(SpawnForm::default());
+                                }
+                                KeyAction::AcknowledgeAttention => {
+                                    let target_id = tui_state
+                                        .selected_worker_id(&snapshot)
+                                        .filter(|id| {
+                                            snapshot.attention.iter().any(|a| a.worker_id == *id)
+                                        })
+                                        .or_else(|| {
+                                            snapshot
+                                                .attention
+                                                .first()
+                                                .map(|a| a.worker_id.as_str())
+                                        });
+                                    if let Some(wid) = target_id {
+                                        if let Err(err) = runtime.acknowledge_attention(wid) {
+                                            error!(%err, worker_id = wid, "failed to acknowledge attention");
+                                            tui_state.status_notice =
+                                                Some(format!("Ack error: {err}"));
+                                        } else {
+                                            tui_state.status_notice =
+                                                Some(format!("Acknowledged {wid}"));
+                                        }
+                                    }
+                                }
+                                KeyAction::PttSpace => {
+                                    if snapshot.status.muted || snapshot.status.ptt_active {
+                                        runtime.handle_request(CtlRequest::PttToggle);
+                                    }
+                                }
+                                KeyAction::Ctl(req) => {
+                                    runtime.handle_request(req);
+                                }
+                                KeyAction::None => {}
                             }
-                            KeyAction::None => {}
-                        },
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => return Err(err.into()),
                         None => break,

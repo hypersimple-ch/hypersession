@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_cli::tui::{
-    KeyAction, TuiState, handle_key_event, render_snapshot, render_snapshot_with_state,
+    KeyAction, SpawnForm, SpawnKeyOutcome, TuiState, handle_key_event, handle_spawn_key_event,
+    render_snapshot, render_snapshot_with_state,
 };
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, OrchestratorMessage, OrchestratorRole,
@@ -163,6 +164,121 @@ fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
         handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         KeyAction::Quit
     );
+}
+
+#[test]
+fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tui2.db");
+    let sock = dir.path().join("tui2.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    store
+        .upsert_attention(&AttentionItem {
+            id: "att-1".into(),
+            worker_id: "w-1".into(),
+            worker_name: "api".into(),
+            reason: AttentionReason::NeedsInput,
+            summary: "Deploy now?".into(),
+            needs_from_user: Some("Yes/no".into()),
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .unwrap();
+    let runtime = Arc::new(DaemonRuntime::new(&cfg, store.clone()));
+    let mut rev_rx = runtime.subscribe();
+    let mut state = TuiState::default();
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // 'v' toggles voice OFF / STANDBY
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)),
+        KeyAction::Ctl(CtlRequest::ToggleVoice)
+    );
+    runtime.handle_request(CtlRequest::ToggleVoice);
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    assert!(buffer_text(&terminal).contains("OFF"));
+    runtime.handle_request(CtlRequest::ToggleVoice);
+    assert!(runtime.status().voice_enabled);
+
+    // Space PTT while muted
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        KeyAction::PttSpace
+    );
+    runtime.handle_request(CtlRequest::Mute);
+    runtime.handle_request(CtlRequest::PttToggle);
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    let txt = buffer_text(&terminal);
+    assert!(txt.contains("MIC:MUTE") && txt.contains("PTT:ON"), "{txt}");
+
+    // 'a' acknowledges Attention Queue item and notifies subscribers
+    let _ = rev_rx.borrow_and_update();
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        KeyAction::AcknowledgeAttention
+    );
+    let wid = runtime.snapshot().attention[0].worker_id.clone();
+    assert!(runtime.acknowledge_attention(&wid).unwrap());
+    assert!(store.list_attention().unwrap().is_empty());
+    assert!(rev_rx.has_changed().unwrap());
+
+    // 'n' opens quick-spawn prompt modal; typing + Tab + Space toggles CLI + Enter submits / Esc cancels
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+        KeyAction::OpenSpawnPrompt
+    );
+    let mut form = SpawnForm::default();
+    for ch in ['a', 'p', 'i'] {
+        assert_eq!(
+            handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            SpawnKeyOutcome::Continue
+        );
+    }
+    assert_eq!(
+        handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        SpawnKeyOutcome::Continue
+    );
+    assert_eq!(
+        handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        SpawnKeyOutcome::Continue
+    );
+    assert_eq!(form.cli, "agy");
+    assert_eq!(
+        handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        SpawnKeyOutcome::Continue
+    );
+    for ch in ['f', 'i', 'x'] {
+        handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    state.spawn_form = Some(form.clone());
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    let modal_text = buffer_text(&terminal);
+    assert!(modal_text.contains("Quick Spawn Worker"), "{modal_text}");
+    assert!(modal_text.contains("api"), "{modal_text}");
+    assert!(modal_text.contains("agy"), "{modal_text}");
+    assert!(modal_text.contains("fix"), "{modal_text}");
+
+    let submitted = handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(submitted, SpawnKeyOutcome::Submit(form.clone()));
+
+    let cancelled = handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(cancelled, SpawnKeyOutcome::Cancel);
 }
 
 struct RecordingTransport {

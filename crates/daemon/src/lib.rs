@@ -30,8 +30,12 @@ use uuid::Uuid;
 
 pub mod dispatch;
 pub mod questions;
+pub mod tools;
+pub mod voice_bridge;
 
 pub use dispatch::WorkerContext;
+pub use tools::OrchestratorToolExecutor;
+pub use voice_bridge::{VoiceBridge, VoiceBridgeConfig, VoiceBridgeHandle};
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -153,6 +157,51 @@ impl DaemonRuntime {
 
     pub fn transport(&self) -> &Arc<dyn TerminalTransport> {
         &self.transport
+    }
+
+    pub fn set_voice_state(&self, voice_state: VoiceState) {
+        let changed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if st.voice_state == voice_state {
+                false
+            } else {
+                st.voice_state = voice_state;
+                true
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn set_aec_enabled(&self, enabled: bool) {
+        let changed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if st.aec_enabled == enabled {
+                false
+            } else {
+                st.aec_enabled = enabled;
+                true
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    /// Removes the Attention Queue item for `worker_id` and notifies subscribers if removed.
+    pub fn acknowledge_attention(&self, worker_id: &str) -> Result<bool, DaemonError> {
+        let removed = self.store.remove_attention_for_worker(worker_id)?;
+        if removed {
+            self.notify_changed();
+        }
+        Ok(removed)
+    }
+
+    pub fn record_orchestrator_message(&self, msg: &OrchestratorMessage) -> Result<(), DaemonError> {
+        self.store.append_orchestrator_message(msg)?;
+        self.notify_changed();
+        Ok(())
     }
 
     fn notify_changed(&self) {
