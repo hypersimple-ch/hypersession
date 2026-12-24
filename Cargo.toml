@@ -20,6 +20,7 @@ hypersession-daemon = { path = "crates/daemon" }
 
 aec3 = "0.5.0"
 anyhow = "1"
+async-trait = "0.1"
 audioadapter-buffers = "5.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }

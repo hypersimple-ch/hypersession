@@ -1,13 +1,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::path::Path;
+use std::sync::Mutex;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hypersession_cli::tui::{handle_key_event, render_snapshot, KeyAction};
+use hypersession_cli::tui::{
+    KeyAction, TuiState, handle_key_event, render_snapshot, render_snapshot_with_state,
+};
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, OrchestratorMessage, OrchestratorRole,
     Store, TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
 };
 use hypersession_daemon::DaemonRuntime;
+use hypersession_terminal::{
+    DiscoveryPaths, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
+    TransportError,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -154,4 +163,218 @@ fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
         handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         KeyAction::Quit
     );
+}
+
+struct RecordingTransport {
+    focused: Mutex<Vec<(String, u64)>>,
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for RecordingTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+        Ok(Vec::new())
+    }
+    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+        Ok(Vec::new())
+    }
+    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
+        self.focused
+            .lock()
+            .unwrap()
+            .push((socket.to_string(), window_id));
+        Ok(())
+    }
+    async fn get_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _lines: usize,
+    ) -> Result<String, TransportError> {
+        Ok(String::new())
+    }
+    async fn send_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _text: &str,
+        _bracketed_paste: bool,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn send_key(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _keys: &[&str],
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn launch_tab(
+        &self,
+        _socket: &str,
+        _cwd: &Path,
+        _title: Option<&str>,
+        _cmd: &[String],
+    ) -> Result<u64, TransportError> {
+        Ok(0)
+    }
+    async fn omp_ipc_request(
+        &self,
+        _pid: u32,
+        _request: &OmpIpcRequest,
+    ) -> Result<OmpIpcResponse, TransportError> {
+        Ok(OmpIpcResponse {
+            ok: true,
+            message: None,
+            models: None,
+            error: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attention() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tui_focus.db");
+    let sock = dir.path().join("tui_focus.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+
+    for (id, cli, name, pid, wid, branch, summary, ts) in [
+        (
+            "w-1",
+            WorkerCli::Omp,
+            "api-refactor",
+            1001,
+            11,
+            "feat/api",
+            "Split router handlers",
+            "2026-12-24T00:00:01Z",
+        ),
+        (
+            "w-2",
+            WorkerCli::Agy,
+            "ui-polish",
+            1002,
+            22,
+            "fix/theme",
+            "Fix contrast tokens",
+            "2026-12-24T00:00:02Z",
+        ),
+    ] {
+        store
+            .upsert_worker(&Worker {
+                id: id.into(),
+                cli,
+                name: name.into(),
+                adopted: true,
+                pid,
+                proc_start_time: Some(123),
+                kitty_socket: Some("unix:/tmp/kitty-test".into()),
+                kitty_window_id: Some(wid),
+                session_id: None,
+                transcript_path: None,
+                repo_path: PathBuf::from("/tmp/repo"),
+                worktree_path: None,
+                branch_name: Some(branch.into()),
+                model: None,
+                status: WorkerStatus::Running,
+                last_summary: Some(summary.into()),
+                needs_from_user: None,
+                pending_question: None,
+                last_turn_source: None,
+                last_cursor: None,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+            })
+            .unwrap();
+    }
+    store.set_focus(Some("w-1")).unwrap();
+    store
+        .upsert_attention(&AttentionItem {
+            id: "a-2".into(),
+            worker_id: "w-2".into(),
+            worker_name: "ui-polish".into(),
+            reason: AttentionReason::Completed,
+            summary: "Done polishing".into(),
+            needs_from_user: None,
+            created_at: "2026-12-24T00:00:03Z".into(),
+            updated_at: "2026-12-24T00:00:03Z".into(),
+        })
+        .unwrap();
+
+    let transport = Arc::new(RecordingTransport {
+        focused: Mutex::new(Vec::new()),
+    });
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport.clone(),
+        DiscoveryPaths {
+            hypersession_workers_dir: dir.path().join("none-hs"),
+            session_bridge_dir: dir.path().join("none-sb"),
+            proc_root: dir.path().join("none-proc"),
+        },
+    ));
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut state = TuiState::default();
+
+    let snap = runtime.snapshot();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &snap, &state))
+        .unwrap();
+    let initial = buffer_text(&terminal);
+    assert!(initial.contains("[omp] api-refactor (running) [feat/api]"));
+    assert!(initial.contains("[agy] ui-polish (running) [fix/theme]"));
+    assert!(initial.contains("* [omp] api-refactor"));
+
+    // Move selection down with 'j' (and verify arrow keys map too).
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        KeyAction::SelectNextWorker
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+        KeyAction::SelectPrevWorker
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+        KeyAction::SelectPrevWorker
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+        KeyAction::SelectNextWorker
+    );
+    state.move_down(snap.workers.len());
+    assert_eq!(state.selected_worker_id(&snap), Some("w-2"));
+
+    // Press Enter -> triggers switch_focus to w-2, clears attention, calls Kitty focus-window.
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::FocusSelectedWorker
+    );
+    let target = state.selected_worker_id(&snap).unwrap();
+    runtime.switch_focus(target).await.unwrap();
+
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-2"));
+    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(
+        *transport.focused.lock().unwrap(),
+        vec![("unix:/tmp/kitty-test".to_string(), 22)]
+    );
+
+    let after = runtime.snapshot();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &after, &state))
+        .unwrap();
+    let rendered_after = buffer_text(&terminal);
+    assert!(rendered_after.contains("* [agy] ui-polish"));
+    assert!(rendered_after.contains("Queue empty"));
 }
