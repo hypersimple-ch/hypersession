@@ -1140,6 +1140,7 @@ version = "0.1.0"
 dependencies = [
  "aec3",
  "anyhow",
+ "async-trait",
  "audioadapter-buffers",
  "base64 0.22.1",
  "chrono",

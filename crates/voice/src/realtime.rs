@@ -56,6 +56,8 @@ pub enum VoiceError {
     Store(#[from] hypersession_core::StoreError),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("voice provider '{0}' does not support in-place session updates")]
+    UnsupportedSessionUpdate(&'static str),
 }
 
 #[derive(Debug, Clone)]
