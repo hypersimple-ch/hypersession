@@ -190,15 +190,7 @@ impl VoiceBridge {
         // Initial state sync
         self.sync_from_runtime().await;
         if self.auto_connect && self.last_voice_enabled {
-            self.engine.refresh_config_from_store();
-            if self.engine.has_active_api_key() {
-                if let Err(err) = self.engine.connect(false).await {
-                    warn!(%err, "failed initial Realtime WS connect; staying in standby");
-                    self.runtime.set_voice_state(VoiceState::Error);
-                } else {
-                    self.runtime.set_voice_state(self.engine.state());
-                }
-            }
+            self.refresh_and_connect().await;
         }
 
         let mut mic_frames: u64 = 0;
@@ -267,12 +259,7 @@ impl VoiceBridge {
                                 if self.engine.has_active_api_key() {
                                     info!(rms, noise_floor = self.speech_detector.noise_floor(), "local speech detected; waking voice engine");
                                     self.speech_detector.reset();
-                                    if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
-                                        warn!(%err, "failed to wake voice engine on unmuted speech");
-                                        self.runtime.set_voice_state(VoiceState::Error);
-                                    } else {
-                                        self.sync_voice_state_to_runtime();
-                                    }
+                                    self.wake_engine(WakeReason::UnmuteSpeech, "on unmuted speech").await;
                                 }
                             }
                         } else if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
@@ -335,6 +322,37 @@ impl VoiceBridge {
         self.runtime.set_voice_state(next);
     }
 
+    async fn refresh_and_connect(&mut self) {
+        self.engine.refresh_config_from_store();
+        if !self.engine.has_active_api_key() {
+            return;
+        }
+        if let Err(err) = self.engine.connect(false).await {
+            warn!(%err, "failed initial Realtime WS connect; staying in standby");
+            self.runtime.set_voice_state(VoiceState::Error);
+        } else {
+            self.runtime.set_voice_state(self.engine.state());
+        }
+    }
+
+    async fn wake_engine(&mut self, reason: WakeReason, context: &str) {
+        if let Err(err) = self.engine.wake(reason).await {
+            warn!(%err, "failed to wake voice engine {context}");
+            self.runtime.set_voice_state(VoiceState::Error);
+        } else {
+            self.sync_voice_state_to_runtime();
+        }
+    }
+
+    async fn refresh_and_wake(&mut self, reason: WakeReason, context: &str) -> bool {
+        self.engine.refresh_config_from_store();
+        if !self.engine.has_active_api_key() {
+            return false;
+        }
+        self.wake_engine(reason, context).await;
+        true
+    }
+
     async fn sync_from_runtime(&mut self) {
         let st = self.runtime.status();
         self.gates.set_muted(st.muted);
@@ -348,15 +366,10 @@ impl VoiceBridge {
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Off);
             } else if !self.engine.is_connected() {
-                self.engine.refresh_config_from_store();
-                if self.engine.has_active_api_key() {
-                    if let Err(err) = self.engine.wake(WakeReason::Manual).await {
-                        warn!(%err, "failed to wake voice engine on voice toggle");
-                        self.runtime.set_voice_state(VoiceState::Error);
-                    } else {
-                        self.sync_voice_state_to_runtime();
-                    }
-                } else {
+                if !self
+                    .refresh_and_wake(WakeReason::Manual, "on voice toggle")
+                    .await
+                {
                     self.runtime.set_voice_state(self.engine.state());
                 }
             } else {
@@ -386,15 +399,7 @@ impl VoiceBridge {
         let ptt_rising = st.ptt_active && !self.last_ptt;
         self.last_ptt = st.ptt_active;
         if ptt_rising && self.last_voice_enabled && !self.engine.is_connected() {
-            self.engine.refresh_config_from_store();
-            if self.engine.has_active_api_key() {
-                if let Err(err) = self.engine.wake(WakeReason::Ptt).await {
-                    warn!(%err, "failed to wake voice engine on PTT");
-                    self.runtime.set_voice_state(VoiceState::Error);
-                } else {
-                    self.sync_voice_state_to_runtime();
-                }
-            }
+            self.refresh_and_wake(WakeReason::Ptt, "on PTT").await;
         }
     }
 

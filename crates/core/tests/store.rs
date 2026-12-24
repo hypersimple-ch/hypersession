@@ -371,3 +371,29 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
     assert_eq!(cfg.default_worker_model, None);
 }
+
+#[test]
+fn load_default_worker_settings_parses_case_insensitive_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("case.db");
+    let store = Store::open(&db_path).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('default_worker_cli', 'AGY')",
+        [],
+    )
+    .unwrap();
+    let (cli, model) = store.load_default_worker_settings().unwrap();
+    assert_eq!(cli, Some(WorkerCli::Agy));
+    assert_eq!(model, None);
+
+    conn.execute(
+        "UPDATE settings SET value = '  OmP  ' WHERE key = 'default_worker_cli'",
+        [],
+    )
+    .unwrap();
+    let (cli, model) = store.load_default_worker_settings().unwrap();
+    assert_eq!(cli, Some(WorkerCli::Omp));
+    assert_eq!(model, None);
+}

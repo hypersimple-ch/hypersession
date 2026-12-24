@@ -302,6 +302,7 @@ pub fn reset_worktree_branch(
 /// 1. First clean, unoccupied linked worktree in the same parent directory as `repo_path`.
 /// 2. The main repository checkout if clean and unoccupied.
 /// 3. A newly created sibling worktree slot `<parent>/<base>-N`.
+///
 /// External worktrees outside the main repository's parent directory are ignored.
 pub fn acquire_worktree_from_pool(
     repo_path: &Path,
@@ -462,7 +463,7 @@ pub fn resolve_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     if toplevel.is_empty() {
         return None;
     }
-    let wt_root = std::fs::canonicalize(toplevel).unwrap_or_else(|_| PathBuf::from(toplevel));
+    let wt_root = canonical_or_raw(Path::new(toplevel));
 
     let repo_path = run_git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .ok()
@@ -471,12 +472,9 @@ pub fn resolve_git_metadata(cwd: &Path) -> Option<GitMetadata> {
             if trimmed.is_empty() {
                 return None;
             }
-            let common_dir =
-                std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            let common_dir = canonical_or_raw(Path::new(trimmed));
             if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
-                common_dir
-                    .parent()
-                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                common_dir.parent().map(canonical_or_raw)
             } else {
                 None
             }
