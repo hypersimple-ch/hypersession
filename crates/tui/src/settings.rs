@@ -7,6 +7,20 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
+/// Preset values cycled with `Left`/`Right` on `SettingsField::DefaultWorkerModel`.
+/// Includes AGY's Orchestrator models alongside common `agy` and `omp` defaults.
+pub const DEFAULT_WORKER_MODEL_PRESETS: &[&str] = &[
+    "",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-helium-medium",
+    "gemini-4-carbon-high",
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     WorkerDefaults,
@@ -273,6 +287,27 @@ impl SettingsState {
         }
     }
 
+    pub fn cycle_model_preset(&mut self, forward: bool) {
+        let current = self
+            .config
+            .default_worker_model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let len = DEFAULT_WORKER_MODEL_PRESETS.len();
+        let next_idx = match DEFAULT_WORKER_MODEL_PRESETS
+            .iter()
+            .position(|preset| *preset == current)
+        {
+            Some(idx) if forward => (idx + 1) % len,
+            Some(idx) => (idx + len - 1) % len,
+            None if forward => 1.min(len - 1),
+            None => len - 1,
+        };
+        let next = DEFAULT_WORKER_MODEL_PRESETS[next_idx];
+        self.config.default_worker_model = (!next.is_empty()).then(|| next.to_string());
+    }
+
     pub fn apply_field_value(&mut self, field: SettingsField, raw: &str) -> Result<(), String> {
         let trimmed = raw.trim();
         let opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -501,6 +536,10 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
             state.error = None;
             if field.is_enum() {
                 state.toggle_enum(field);
+            } else if field == SettingsField::DefaultWorkerModel
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                state.cycle_model_preset(key.code == KeyCode::Right);
             } else if key.code == KeyCode::Char(' ') {
                 state.editing = Some(state.field_raw_value(field));
             }
@@ -579,6 +618,11 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
         } else if is_selected && field.is_enum() {
             spans.push(Span::styled(
                 "  (Space: cycle)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else if is_selected && field == SettingsField::DefaultWorkerModel {
+            spans.push(Span::styled(
+                "  (←/→: preset, e: edit)",
                 Style::default().fg(Color::DarkGray),
             ));
         }

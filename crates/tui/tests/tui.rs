@@ -965,3 +965,47 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
     );
     assert_eq!(saved2.gemini_live_voice, "Aoede");
 }
+
+#[test]
+fn settings_model_field_cycles_orchestrator_presets_with_arrows() {
+    let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut cfg = AppConfig::defaults(
+        PathBuf::from("/tmp/hs.db"),
+        PathBuf::from("/tmp/hs.sock"),
+    );
+    cfg.default_worker_model = None;
+    let mut state = SettingsState::new(cfg);
+
+    while state.selected_field() != SettingsField::DefaultWorkerModel {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(
+        state.config.default_worker_model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(
+        state.config.default_worker_model.as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
+
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert_eq!(
+        state.config.default_worker_model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert_eq!(state.config.default_worker_model, None);
+
+    // Custom value cycles into presets with Right
+    state.config.default_worker_model = Some("custom-model".into());
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(
+        state.config.default_worker_model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+}
