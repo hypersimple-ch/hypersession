@@ -1,0 +1,76 @@
+use hypersession_core::{Worker, WorkerStatus};
+use hypersession_daemon::{DaemonError, DaemonRuntime};
+use serde_json::Value;
+
+pub fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    opt_str(args, key).ok_or_else(|| format!("missing required parameter '{key}'"))
+}
+
+pub fn resolve_optional_worker_id(
+    runtime: &DaemonRuntime,
+    query: Option<&str>,
+) -> Result<Option<String>, String> {
+    match query {
+        Some(q) => Ok(Some(resolve_worker_id(runtime, q)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn resolve_worker_id(runtime: &DaemonRuntime, query: &str) -> Result<String, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("empty worker identifier".to_string());
+    }
+
+    if let Some(exact) = runtime
+        .store()
+        .get_worker(trimmed)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(exact.id);
+    }
+
+    let lower = trimmed.to_lowercase();
+    let workers: Vec<Worker> = runtime
+        .store()
+        .list_workers(true)
+        .map_err(|e| e.to_string())?;
+
+    // Prefer live exact name match, then live substring match, then archived exact name match.
+    if let Some(w) = workers
+        .iter()
+        .find(|w| w.status != WorkerStatus::Archived && w.name.to_lowercase() == lower)
+    {
+        return Ok(w.id.clone());
+    }
+    let live_matches: Vec<&Worker> = workers
+        .iter()
+        .filter(|w| {
+            w.status != WorkerStatus::Archived
+                && (w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower))
+        })
+        .collect();
+    if live_matches.len() == 1 {
+        return Ok(live_matches[0].id.clone());
+    }
+    if live_matches.len() > 1 {
+        let names = live_matches
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("ambiguous worker '{trimmed}': matches {names}"));
+    }
+    if let Some(w) = workers.iter().find(|w| w.name.to_lowercase() == lower) {
+        return Ok(w.id.clone());
+    }
+
+    Err(DaemonError::WorkerNotFound(trimmed.to_string()).to_string())
+}

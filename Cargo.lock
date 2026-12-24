@@ -1122,6 +1122,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypersession-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hypersession-core",
+ "hypersession-daemon",
+ "hypersession-terminal",
+ "hypersession-voice",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "hypersession-tui"
 version = "0.1.0"
 dependencies = [
