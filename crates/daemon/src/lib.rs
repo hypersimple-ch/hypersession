@@ -20,6 +20,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+pub mod dispatch;
+
+pub use dispatch::WorkerContext;
+
 const LOG_HISTORY_LIMIT: usize = 50;
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 

@@ -1,9 +1,15 @@
+pub mod adapters;
 pub mod discovery;
 pub mod installer;
 pub mod kitty;
 pub mod proc;
+pub mod transcripts;
 pub mod transport;
 
+pub use adapters::{
+    CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    dispatch_omp, list_omp_models,
+};
 pub use discovery::{
     DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,
 };
@@ -18,6 +24,12 @@ pub use kitty::{
 pub use proc::{
     ProcError, ProcStat, is_pid_alive_with_start_time, parse_proc_stat, read_proc_stat,
     read_proc_stat_from,
+};
+pub use transcripts::{
+    DEFAULT_TAIL_BYTES, TranscriptEntry, TranscriptRole, default_agy_summaries_db_path,
+    default_agy_transcript_path, default_omp_sessions_dir, lookup_agy_conversation_title,
+    omp_cwd_slug, parse_agy_transcript_line, parse_omp_transcript_line, read_agy_transcript_tail,
+    read_omp_transcript_tail, read_tail_lines, read_transcript_tail, resolve_omp_transcript_path,
 };
 pub use transport::{
     KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
