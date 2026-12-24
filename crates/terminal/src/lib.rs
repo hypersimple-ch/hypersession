@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod hook;
 pub mod installer;
 pub mod kitty;
 pub mod proc;
@@ -6,6 +7,11 @@ pub mod transport;
 
 pub use discovery::{
     DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,
+};
+pub use hook::{
+    HookEnv, LockedWorkerDescriptor, agy_hook_stdout_json, find_enclosing_agy_process,
+    handle_agy_hook, parse_ask_question_payload, post_worker_event_sync,
+    query_kitty_window_focused_sync,
 };
 pub use installer::{
     InstallError, InstallOptions, InstallReport, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE,

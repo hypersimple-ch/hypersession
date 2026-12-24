@@ -1,0 +1,324 @@
+use std::time::Duration;
+
+use crate::AttentionReason;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TRANSCRIPT_MESSAGES: usize = 6;
+const MAX_TRANSCRIPT_CHARS: usize = 600;
+const MAX_SUMMARY_CHARS: usize = 320;
+const MAX_NEEDS_CHARS: usize = 220;
+const MAX_FALLBACK_CHARS: usize = 220;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptExcerpt {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryInput {
+    pub worker_name: String,
+    pub reason: AttentionReason,
+    pub pending_question_text: Option<String>,
+    pub error_message: Option<String>,
+    pub transcript: Vec<TranscriptExcerpt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryResult {
+    pub status: AttentionReason,
+    pub summary: String,
+    pub needs_from_user: Option<String>,
+    pub used_fallback: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSummaryPayload {
+    status: String,
+    summary: String,
+    needs_from_user: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TurnSummarizer {
+    client: Client,
+    api_url: String,
+    api_key: Option<String>,
+    model: String,
+}
+
+impl TurnSummarizer {
+    pub fn new(api_url: String, api_key: Option<String>, model: String) -> Self {
+        let client = Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            client,
+            api_url,
+            api_key: api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
+            model,
+        }
+    }
+
+    pub fn from_config(config: &crate::AppConfig) -> Self {
+        Self::new(
+            config.summarizer_api_url.clone(),
+            config.summarizer_api_key.clone(),
+            config.summarizer_model.clone(),
+        )
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        self
+    }
+
+    pub async fn summarize(&self, input: &SummaryInput) -> SummaryResult {
+        let Some(api_key) = self.api_key.as_deref() else {
+            return deterministic_fallback_summary(input);
+        };
+
+        match self.call_api(api_key, input).await {
+            Ok(res) => res,
+            Err(_) => deterministic_fallback_summary(input),
+        }
+    }
+
+    async fn call_api(&self, api_key: &str, input: &SummaryInput) -> Result<SummaryResult, ()> {
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.1,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SUMMARIZER_SYSTEM_PROMPT,
+                },
+                {
+                    "role": "user",
+                    "content": build_user_prompt(input),
+                }
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "worker_turn_summary",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "status": {
+                                "type": "string",
+                                "enum": ["completed", "needs_input", "failed"]
+                            },
+                            "summary": {
+                                "type": "string",
+                                "description": "1 ultra-short sentence (max 15 words) of what the Worker did or hit."
+                            },
+                            "needs_from_user": {
+                                "type": ["string", "null"],
+                                "description": "Ultra-short phrase (max 10 words) of what the user must decide/answer, or null if informational."
+                            }
+                        },
+                        "required": ["status", "summary", "needs_from_user"]
+                    }
+                }
+            }
+        });
+
+        let resp = self
+            .client
+            .post(&self.api_url)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+
+        if !resp.status().is_success() {
+            return Err(());
+        }
+
+        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?;
+
+        let raw: RawSummaryPayload = serde_json::from_str(content).map_err(|_| ())?;
+        let status = AttentionReason::parse(&raw.status).unwrap_or(input.reason);
+        let summary = compact_text(&raw.summary, MAX_SUMMARY_CHARS);
+        if summary.is_empty() {
+            return Err(());
+        }
+        let needs_from_user = raw
+            .needs_from_user
+            .as_deref()
+            .map(|s| compact_text(s, MAX_NEEDS_CHARS))
+            .filter(|s| !s.is_empty());
+
+        Ok(SummaryResult {
+            status,
+            summary,
+            needs_from_user,
+            used_fallback: false,
+        })
+    }
+}
+
+pub fn build_user_prompt(input: &SummaryInput) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("Worker: {}", input.worker_name));
+    parts.push(format!("Event reason: {}", input.reason.as_str()));
+
+    if let Some(q) = input
+        .pending_question_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("Pending structured question: {q}"));
+    }
+
+    if let Some(err) = input
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("Error: {err}"));
+    }
+
+    let start = input.transcript.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES);
+    let recent: Vec<String> = input.transcript[start..]
+        .iter()
+        .filter_map(|m| {
+            let text = compact_text(&m.text, MAX_TRANSCRIPT_CHARS);
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("{}: {}", m.role.to_ascii_uppercase(), text))
+            }
+        })
+        .collect();
+    if !recent.is_empty() {
+        parts.push(format!("Recent exchange:\n{}", recent.join("\n")));
+    }
+
+    parts.join("\n\n")
+}
+
+pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
+    let last_assistant = input
+        .transcript
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role.eq_ignore_ascii_case("assistant") && !m.text.trim().is_empty()
+        })
+        .map(|m| m.text.as_str());
+    let last_any = input
+        .transcript
+        .iter()
+        .rev()
+        .find(|m| !m.text.trim().is_empty())
+        .map(|m| m.text.as_str());
+
+    match input.reason {
+        AttentionReason::Failed => {
+            let err_text = input
+                .error_message
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Turn failed with an error.");
+            let summary = compact_text(
+                &format!(
+                    "{} failed: {}",
+                    input.worker_name,
+                    compact_text(err_text, MAX_FALLBACK_CHARS)
+                ),
+                MAX_SUMMARY_CHARS,
+            );
+            SummaryResult {
+                status: AttentionReason::Failed,
+                summary,
+                needs_from_user: Some(
+                    "Check the error and decide whether to retry, adjust instructions, or cancel."
+                        .to_string(),
+                ),
+                used_fallback: true,
+            }
+        }
+        AttentionReason::NeedsInput => {
+            let q = input
+                .pending_question_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(last_assistant)
+                .or(last_any)
+                .unwrap_or("Worker needs clarification to proceed.");
+            let text = compact_text(q, MAX_FALLBACK_CHARS);
+            SummaryResult {
+                status: AttentionReason::NeedsInput,
+                summary: text.clone(),
+                needs_from_user: Some(text),
+                used_fallback: true,
+            }
+        }
+        AttentionReason::Completed => {
+            let fallback_default = format!("{} completed its turn.", input.worker_name);
+            let raw = last_assistant.or(last_any).unwrap_or(&fallback_default);
+            let text = compact_text(raw, MAX_FALLBACK_CHARS);
+            let needs_from_user = if text.ends_with('?') {
+                text.clone()
+            } else {
+                "Review result or give next instruction.".to_string()
+            };
+            SummaryResult {
+                status: AttentionReason::Completed,
+                summary: text,
+                needs_from_user: Some(needs_from_user),
+                used_fallback: true,
+            }
+        }
+    }
+}
+
+pub fn compact_text(input: &str, max_chars: usize) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = collapsed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
