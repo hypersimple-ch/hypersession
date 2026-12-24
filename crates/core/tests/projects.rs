@@ -1,0 +1,98 @@
+use hypersession_core::projects::{ProjectResolveError, discover_projects, resolve_project};
+
+fn make_git_repo(path: &std::path::Path) {
+    std::fs::create_dir_all(path.join(".git")).unwrap();
+}
+
+#[test]
+fn discover_projects_skips_hidden_and_cache_dirs_and_sorts_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+
+    make_git_repo(&base.join("zeta-app"));
+    make_git_repo(&base.join("group").join("alpha-api"));
+    // Hidden dirs and dependency caches must be skipped.
+    make_git_repo(&base.join(".hidden-repo"));
+    make_git_repo(&base.join("node_modules").join("dep-repo"));
+    make_git_repo(&base.join("target").join("build-repo"));
+    make_git_repo(&base.join("dist").join("dist-repo"));
+    make_git_repo(&base.join("build").join("out-repo"));
+    make_git_repo(&base.join("vendor").join("vendored-repo"));
+    // Non-repo directory should not appear.
+    std::fs::create_dir_all(base.join("plain-dir")).unwrap();
+
+    // Nested repo inside a git repo should not be descended into.
+    make_git_repo(&base.join("zeta-app").join("nested-submodule"));
+
+    let found = discover_projects(&[base.to_path_buf()], 3);
+    let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha-api", "zeta-app"]);
+    assert!(found.iter().all(|p| p.is_git_repo));
+}
+
+#[test]
+fn discover_projects_deduplicates_across_overlapping_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let group = root.path().join("group");
+    let repo = group.join("shared-repo");
+    make_git_repo(&repo);
+
+    let found = discover_projects(&[root.path().to_path_buf(), group], 3);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "shared-repo");
+    assert_eq!(found[0].path, std::fs::canonicalize(&repo).unwrap());
+}
+
+#[test]
+fn resolve_project_supports_absolute_path_exact_prefix_substring_and_ambiguity() {
+    let root = tempfile::tempdir().unwrap();
+    let api_core = root.path().join("api-core");
+    let api_web = root.path().join("api-web");
+    let billing = root.path().join("billing-service");
+    let outside = root.path().join("outside-repo");
+    for p in [&api_core, &api_web, &billing, &outside] {
+        make_git_repo(p);
+    }
+
+    let projects = discover_projects(&[api_core.clone(), api_web.clone(), billing.clone()], 2);
+
+    // Exact name (case-insensitive)
+    let hit = resolve_project("API-CORE", &projects).unwrap();
+    assert_eq!(hit.name, "api-core");
+
+    // Prefix match (unambiguous)
+    let hit = resolve_project("bill", &projects).unwrap();
+    assert_eq!(hit.name, "billing-service");
+
+    // Substring match (unambiguous)
+    let hit = resolve_project("serv", &projects).unwrap();
+    assert_eq!(hit.name, "billing-service");
+
+    // Absolute path inside discovered list
+    let hit = resolve_project(api_web.to_str().unwrap(), &projects).unwrap();
+    assert_eq!(hit.name, "api-web");
+
+    // Absolute path outside discovered list that exists on disk
+    let hit = resolve_project(outside.to_str().unwrap(), &projects).unwrap();
+    assert_eq!(hit.name, "outside-repo");
+    assert!(hit.is_git_repo);
+
+    // Ambiguous prefix returns candidates
+    let err = resolve_project("api", &projects).unwrap_err();
+    match err {
+        ProjectResolveError::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates, vec!["api-core", "api-web"]);
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+
+    // Empty / missing queries return errors
+    assert!(matches!(
+        resolve_project("   ", &projects),
+        Err(ProjectResolveError::EmptyQuery)
+    ));
+    assert!(matches!(
+        resolve_project("nonexistent-xyz", &projects),
+        Err(ProjectResolveError::NotFound { .. })
+    ));
+}

@@ -1,3 +1,7 @@
+pub mod lifecycle;
+
+pub use lifecycle::CreateWorkerParams;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -5,12 +9,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hypersession_core::{
-    AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage, Store,
-    VoiceProvider, VoiceState, Worker, WorkerStatus,
+    AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
+    ProjectResolveError, Store, VoiceProvider, VoiceState, Worker, WorkerStatus,
 };
 use hypersession_terminal::{
-    DiscoveredWorker, DiscoveryPaths, KittyOmpTransport, KittyWindowInfo, TerminalTransport,
-    TransportError, discover_workers, is_pid_alive_with_start_time,
+    DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWindowInfo,
+    TerminalTransport, TransportError, discover_workers, is_pid_alive_with_start_time,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -51,6 +55,10 @@ pub enum DaemonError {
     Store(#[from] hypersession_core::StoreError),
     #[error("terminal transport error: {0}")]
     Transport(#[from] TransportError),
+    #[error("project resolution error: {0}")]
+    Project(#[from] ProjectResolveError),
+    #[error("git error: {0}")]
+    Git(#[from] GitError),
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +87,7 @@ struct RuntimeState {
 
 pub struct DaemonRuntime {
     socket_path: PathBuf,
+    project_roots: Vec<PathBuf>,
     store: Arc<Store>,
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
@@ -105,6 +114,7 @@ impl DaemonRuntime {
         let (revision_tx, _) = watch::channel(0u64);
         Self {
             socket_path: config.socket_path.clone(),
+            project_roots: config.project_roots.clone(),
             store,
             transport,
             discovery_paths,
