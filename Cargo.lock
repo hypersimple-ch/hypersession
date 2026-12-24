@@ -1104,6 +1104,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypersession-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hypersession-core",
+ "hypersession-daemon",
+ "hypersession-terminal",
+ "hypersession-tools",
+ "hypersession-voice",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hypersession-terminal"
 version = "0.1.0"
 dependencies = [

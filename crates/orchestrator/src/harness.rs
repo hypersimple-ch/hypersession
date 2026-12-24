@@ -1,0 +1,951 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use hypersession_core::{
+    OrchestratorMessage, OrchestratorRole, TurnBoundaryDecision, VoiceProvider, VoiceState,
+};
+use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
+use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
+use hypersession_voice::{
+    AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, IdleActivityTracker,
+    LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, RealtimeModel, RealtimeSession,
+    StandbyQueues, WakeReason, compute_rms, open_default_audio_or_null, pcm16_le_to_f32,
+};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::{PromptProfile, build_session_config};
+
+const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
+const TOOL_PROGRESS_CAPACITY: usize = 128;
+const HARNESS_EVENT_CAPACITY: usize = 128;
+
+#[derive(Debug, Clone)]
+pub struct HarnessConfig {
+    pub initial_provider: VoiceProvider,
+    pub idle_sleep_ms: u64,
+    pub idle_check_interval: Duration,
+    /// When true, connect immediately on start (when API key is present).
+    pub auto_connect: bool,
+    /// When true, run the 10ms `AudioPipeline` loop using `open_default_audio_or_null()`.
+    pub enable_audio_io: bool,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: hypersession_voice::DEFAULT_IDLE_SLEEP_MS,
+            idle_check_interval: Duration::from_millis(500),
+            auto_connect: false,
+            enable_audio_io: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEvent {
+    Connected {
+        provider: VoiceProvider,
+        resumed: bool,
+    },
+    Slept {
+        provider: VoiceProvider,
+    },
+    ToolProgress(ToolProgressEvent),
+    ToolCompleted {
+        call_id: String,
+        name: String,
+        ok: bool,
+    },
+    ToolCancelled {
+        call_id: String,
+        name: String,
+    },
+    SessionUpdated {
+        provider: VoiceProvider,
+        reconnected: bool,
+        active_tools: usize,
+    },
+}
+
+pub struct OrchestratorHarnessHandle {
+    shutdown_tx: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl OrchestratorHarnessHandle {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for OrchestratorHarnessHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+struct InFlightTool {
+    cancel_tx: watch::Sender<bool>,
+    cancelled: bool,
+    _task: JoinHandle<()>,
+}
+
+struct ToolCompletion {
+    call_id: String,
+    name: String,
+    output: Value,
+    cancelled: bool,
+}
+
+/// Consolidated Orchestrator agent loop composing `DaemonRuntime`, `ToolRegistry`,
+/// `RealtimeModel` adapters, `PromptProfile`, and `AudioIo`.
+pub struct OrchestratorHarness {
+    runtime: Arc<DaemonRuntime>,
+    registry: Arc<ToolRegistry>,
+    models: HashMap<VoiceProvider, Arc<dyn RealtimeModel>>,
+    profile: Arc<dyn PromptProfile>,
+    config: HarnessConfig,
+    gates: Arc<AudioGates>,
+    playback_ring: Arc<PlaybackRingBuffer>,
+    speech_detector: LocalSpeechDetector,
+    event_tx: broadcast::Sender<HarnessEvent>,
+    provider: VoiceProvider,
+    session: Option<Box<dyn RealtimeSession>>,
+    activity: IdleActivityTracker,
+    standby: StandbyQueues,
+    started_at: Instant,
+    last_activity_ms: u64,
+    has_ever_connected: bool,
+    last_voice_enabled: bool,
+    last_runtime_provider: VoiceProvider,
+    last_ptt: bool,
+    in_flight_tools: HashMap<String, InFlightTool>,
+}
+
+impl OrchestratorHarness {
+    pub fn new(
+        runtime: Arc<DaemonRuntime>,
+        registry: Arc<ToolRegistry>,
+        models: HashMap<VoiceProvider, Arc<dyn RealtimeModel>>,
+        profile: Arc<dyn PromptProfile>,
+        config: HarnessConfig,
+    ) -> Self {
+        let initial_status = runtime.status();
+        let gates = Arc::new(AudioGates::new(initial_status.muted));
+        gates.set_ptt_active(initial_status.ptt_active);
+        let playback_ring = Arc::new(PlaybackRingBuffer::new(AUDIO_RING_CAPACITY));
+        let (event_tx, _) = broadcast::channel(HARNESS_EVENT_CAPACITY);
+        let provider = config.initial_provider;
+
+        Self {
+            runtime,
+            registry,
+            models,
+            profile,
+            config,
+            gates,
+            playback_ring,
+            speech_detector: LocalSpeechDetector::default(),
+            event_tx,
+            provider,
+            session: None,
+            activity: IdleActivityTracker::default(),
+            standby: StandbyQueues::default(),
+            started_at: Instant::now(),
+            last_activity_ms: 0,
+            has_ever_connected: false,
+            last_voice_enabled: initial_status.voice_enabled,
+            last_runtime_provider: initial_status.provider,
+            last_ptt: initial_status.ptt_active,
+            in_flight_tools: HashMap::new(),
+        }
+    }
+
+    pub fn with_speech_detector(mut self, detector: LocalSpeechDetector) -> Self {
+        self.speech_detector = detector;
+        self
+    }
+
+    pub fn gates(&self) -> &Arc<AudioGates> {
+        &self.gates
+    }
+
+    pub fn playback_ring(&self) -> &Arc<PlaybackRingBuffer> {
+        &self.playback_ring
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn spawn(self) -> OrchestratorHarnessHandle {
+        let (audio_io, aec_enabled) = if self.config.enable_audio_io {
+            let (io, hw_ok) = open_default_audio_or_null();
+            if !hw_ok {
+                info!("audio hardware unavailable; continuing with NullAudioIo fallback");
+            }
+            (Some(io), hw_ok)
+        } else {
+            (None, false)
+        };
+        self.spawn_with_audio(audio_io, aec_enabled)
+    }
+
+    pub fn spawn_with_audio(
+        mut self,
+        audio_io: Option<Box<dyn AudioIo>>,
+        aec_enabled: bool,
+    ) -> OrchestratorHarnessHandle {
+        self.runtime.set_aec_enabled(aec_enabled);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            self.run_loop(audio_io, shutdown_rx).await;
+        });
+        OrchestratorHarnessHandle {
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn mark_active(&mut self) {
+        self.last_activity_ms = self.now_ms();
+    }
+
+    fn active_model(&self) -> Option<Arc<dyn RealtimeModel>> {
+        self.models.get(&self.provider).cloned()
+    }
+
+    fn has_active_api_key(&self) -> bool {
+        self.models
+            .get(&self.provider)
+            .is_some_and(|m| m.has_api_key())
+    }
+
+    fn is_voice_idle(&self) -> bool {
+        !self.activity.user_speaking
+            && !self.activity.assistant_responding
+            && !self.activity.output_audio_playing
+            && self.in_flight_tools.is_empty()
+    }
+
+    fn can_announce_by_voice(&self) -> bool {
+        self.session.is_some() || self.has_active_api_key()
+    }
+
+    fn sync_voice_state_to_runtime(&self) {
+        let next = if !self.last_voice_enabled {
+            VoiceState::Off
+        } else if self.session.is_none() {
+            VoiceState::Standby
+        } else if self.activity.assistant_responding || self.activity.output_audio_playing {
+            VoiceState::Speaking
+        } else {
+            VoiceState::Listening
+        };
+        self.runtime.set_voice_state(next);
+    }
+
+    fn emit_event(&self, event: HarnessEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    async fn connect_session(&mut self, resumed: bool) -> Result<(), String> {
+        let model = self
+            .active_model()
+            .ok_or_else(|| format!("no RealtimeModel configured for {}", self.provider.as_str()))?;
+        let cfg = build_session_config(
+            &*self.profile,
+            self.runtime.store(),
+            self.registry.active_specs(),
+            resumed,
+        );
+        let session = model
+            .connect(&cfg, resumed)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.session = Some(session);
+        self.has_ever_connected = true;
+        self.mark_active();
+        self.sync_voice_state_to_runtime();
+        self.emit_event(HarnessEvent::Connected {
+            provider: self.provider,
+            resumed,
+        });
+        Ok(())
+    }
+
+    async fn wake(&mut self, _reason: WakeReason) {
+        if self.session.is_some() {
+            return;
+        }
+        let resumed = self.has_ever_connected
+            || !self
+                .runtime
+                .store()
+                .list_orchestrator_messages(1)
+                .unwrap_or_default()
+                .is_empty();
+        if let Err(err) = self.connect_session(resumed).await {
+            warn!(%err, provider = self.provider.as_str(), "failed to wake RealtimeSession");
+            self.runtime.set_voice_state(VoiceState::Error);
+            return;
+        }
+        self.flush_standby_queues().await;
+    }
+
+    async fn flush_standby_queues(&mut self) {
+        self.standby.seed_wake_audio_from_pre_roll();
+        let wake_audio = self.standby.wake_audio.drain_all();
+        let silent_syncs: Vec<String> = self.standby.pending_silent_syncs.drain(..).collect();
+        let text_msgs: Vec<String> = self.standby.pending_text_messages.drain(..).collect();
+        let tb_prompt = self.standby.pending_turn_boundary_prompt.take();
+
+        if let Some(session) = self.session.as_mut() {
+            for chunk in wake_audio {
+                if let Err(err) = session.send_audio_pcm16(&chunk).await {
+                    debug!(%err, "failed to flush pre-roll wake audio");
+                    break;
+                }
+            }
+            for text in silent_syncs {
+                if let Err(err) = session.send_silent_context(&text).await {
+                    debug!(%err, "failed to flush pending silent context sync");
+                }
+            }
+            for text in text_msgs {
+                if let Err(err) = session.send_user_text_and_respond(&text).await {
+                    debug!(%err, "failed to flush pending user text");
+                }
+            }
+            if let Some(prompt) = tb_prompt
+                && let Err(err) = session.send_user_text_and_respond(&prompt).await
+            {
+                debug!(%err, "failed to flush pending turn boundary prompt");
+            }
+        }
+    }
+
+    async fn sleep(&mut self) {
+        self.cancel_all_in_flight_tools();
+        if let Some(mut session) = self.session.take() {
+            let _ = session.close().await;
+        }
+        self.activity.reset();
+        self.standby.clear_audio();
+        self.runtime.clear_all_streaming_messages();
+        self.emit_event(HarnessEvent::Slept {
+            provider: self.provider,
+        });
+        self.sync_voice_state_to_runtime();
+    }
+
+    fn cancel_all_in_flight_tools(&mut self) {
+        for (_, mut entry) in self.in_flight_tools.drain() {
+            entry.cancelled = true;
+            let _ = entry.cancel_tx.send(true);
+        }
+        self.activity.in_flight_tool_calls = 0;
+    }
+
+    async fn maybe_sleep_if_idle(&mut self) -> bool {
+        if self.session.is_none() || self.config.idle_sleep_ms == 0 {
+            return false;
+        }
+        let now = self.now_ms();
+        self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+        if self.activity.is_busy(now) {
+            self.mark_active();
+            return false;
+        }
+        if now.saturating_sub(self.last_activity_ms) >= self.config.idle_sleep_ms {
+            self.sleep().await;
+            return true;
+        }
+        false
+    }
+
+    async fn sync_registry_to_session(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let cfg = build_session_config(
+            &*self.profile,
+            self.runtime.store(),
+            self.registry.active_specs(),
+            true,
+        );
+        let active_tools = cfg.tools.len();
+        let supports_in_place = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.update_support().supports_in_place());
+
+        if supports_in_place {
+            if let Some(session) = self.session.as_mut() {
+                if let Err(err) = session.update_session(&cfg).await {
+                    warn!(%err, "failed to apply in-place session update");
+                    return;
+                }
+            }
+            self.emit_event(HarnessEvent::SessionUpdated {
+                provider: self.provider,
+                reconnected: false,
+                active_tools,
+            });
+        } else {
+            if let Some(mut old) = self.session.take() {
+                let _ = old.close().await;
+            }
+            if let Some(model) = self.active_model() {
+                match model.connect(&cfg, true).await {
+                    Ok(new_session) => {
+                        self.session = Some(new_session);
+                        self.mark_active();
+                        self.emit_event(HarnessEvent::SessionUpdated {
+                            provider: self.provider,
+                            reconnected: true,
+                            active_tools,
+                        });
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to reconnect session after tool registry change");
+                        self.runtime.set_voice_state(VoiceState::Error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_message(
+        &self,
+        role: OrchestratorRole,
+        text: &str,
+        tool_name: Option<String>,
+        tool_ok: Option<bool>,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let msg = OrchestratorMessage {
+            id: Uuid::new_v4().to_string(),
+            role,
+            text: text.to_string(),
+            tool_name,
+            tool_ok,
+            provider: Some(self.provider),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        if let Err(err) = self.runtime.record_orchestrator_message(&msg) {
+            warn!(%err, "failed to persist orchestrator message");
+        }
+    }
+
+    async fn sync_from_runtime(&mut self) {
+        let st = self.runtime.status();
+        self.gates.set_muted(st.muted);
+        self.gates.set_ptt_active(st.ptt_active);
+
+        if st.voice_enabled != self.last_voice_enabled {
+            self.last_voice_enabled = st.voice_enabled;
+            if !st.voice_enabled {
+                self.speech_detector.reset();
+                self.sleep().await;
+            } else if self.has_active_api_key() && self.session.is_none() {
+                self.wake(WakeReason::Manual).await;
+            } else {
+                self.sync_voice_state_to_runtime();
+            }
+        }
+
+        if st.provider != self.last_runtime_provider {
+            self.last_runtime_provider = st.provider;
+            let next = st.provider;
+            self.provider = next;
+            self.runtime.clear_all_streaming_messages();
+            let was_connected = self.session.is_some();
+            if was_connected {
+                if let Some(mut old) = self.session.take() {
+                    let _ = old.close().await;
+                }
+                if self.has_active_api_key() {
+                    let _ = self.connect_session(true).await;
+                } else {
+                    self.sync_voice_state_to_runtime();
+                }
+            }
+        }
+
+        let ptt_rising = st.ptt_active && !self.last_ptt;
+        self.last_ptt = st.ptt_active;
+        if ptt_rising
+            && self.last_voice_enabled
+            && self.session.is_none()
+            && self.has_active_api_key()
+        {
+            self.wake(WakeReason::Ptt).await;
+        }
+    }
+
+    async fn drain_and_announce(&mut self) {
+        if !self.can_announce_by_voice() {
+            return;
+        }
+        match self.runtime.drain_attention_queue().await {
+            Ok((TurnBoundaryDecision::None, _)) => {}
+            Ok((_decision, Some(prompt))) => {
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(err) = session.send_user_text_and_respond(&prompt).await {
+                        warn!(%err, "failed to send Turn Boundary prompt to session");
+                        self.runtime.set_voice_state(VoiceState::Error);
+                    } else {
+                        self.mark_active();
+                        self.sync_voice_state_to_runtime();
+                    }
+                } else {
+                    self.standby.pending_turn_boundary_prompt = Some(prompt);
+                    self.wake(WakeReason::PendingAttention).await;
+                }
+            }
+            Ok((_, None)) => {}
+            Err(err) => {
+                warn!(%err, "failed to drain attention queue at Turn Boundary");
+            }
+        }
+    }
+
+    async fn run_loop(
+        &mut self,
+        audio_io: Option<Box<dyn AudioIo>>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut rev_rx = self.runtime.subscribe();
+        let mut reg_rx = self.registry.subscribe();
+        let mut event_rx = self.runtime.subscribe_events();
+        let mut idle_tick = tokio::time::interval(self.config.idle_check_interval);
+
+        let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (spk_tx, spk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
+        let (progress_tx, mut progress_rx) = mpsc::channel::<ToolProgressEvent>(TOOL_PROGRESS_CAPACITY);
+
+        let audio_shutdown = shutdown_rx.clone();
+        let audio_task = if let Some(io) = audio_io {
+            let gates = self.gates.clone();
+            let ring = self.playback_ring.clone();
+            Some(tokio::task::spawn_blocking(move || {
+                run_audio_thread(io, gates, ring, mic_tx, spk_rx, audio_shutdown);
+            }))
+        } else {
+            drop(mic_tx);
+            drop(spk_rx);
+            None
+        };
+
+        self.sync_from_runtime().await;
+        if self.config.auto_connect && self.last_voice_enabled && self.has_active_api_key()
+            && let Err(err) = self.connect_session(false).await
+        {
+            warn!(%err, "failed initial RealtimeSession connect; staying in standby");
+            self.runtime.set_voice_state(VoiceState::Error);
+        }
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = rev_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let _ = rev_rx.borrow_and_update();
+                    self.sync_from_runtime().await;
+                }
+                res = reg_rx.changed() => {
+                    if res.is_ok() {
+                        let _ = reg_rx.borrow_and_update();
+                        self.sync_registry_to_session().await;
+                    }
+                }
+                ev = event_rx.recv() => {
+                    match ev {
+                        Ok(RuntimeEvent::SilentContextSync { text, .. }) => {
+                            self.persist_message(OrchestratorRole::System, &text, None, None);
+                            if let Some(session) = self.session.as_mut() {
+                                if let Err(err) = session.send_silent_context(&text).await {
+                                    debug!(%err, "failed to inject silent context sync");
+                                }
+                            } else {
+                                self.standby.pending_silent_syncs.push_back(text);
+                            }
+                        }
+                        Ok(RuntimeEvent::AttentionEnqueued { .. }) => {
+                            if self.is_voice_idle()
+                                && self.last_voice_enabled
+                                && self.can_announce_by_voice()
+                            {
+                                self.drain_and_announce().await;
+                            }
+                        }
+                        Ok(RuntimeEvent::TurnBoundary { .. }) => {}
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(skipped = n, "harness runtime event channel lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                Some(progress) = progress_rx.recv() => {
+                    self.emit_event(HarnessEvent::ToolProgress(progress));
+                }
+                Some(done) = tool_done_rx.recv() => {
+                    self.handle_tool_completion(done).await;
+                }
+                Some(pcm16) = mic_rx.recv() => {
+                    self.handle_mic_frame(pcm16).await;
+                }
+                _ = idle_tick.tick() => {
+                    let _ = self.maybe_sleep_if_idle().await;
+                }
+                ev_res = next_session_event(&mut self.session), if self.session.is_some() => {
+                    match ev_res {
+                        Ok(Some(ev)) => {
+                            self.handle_model_event(ev, &spk_tx, &tool_done_tx, &progress_tx).await;
+                        }
+                        Ok(None) => {
+                            self.session = None;
+                            self.runtime.clear_all_streaming_messages();
+                            self.sync_voice_state_to_runtime();
+                        }
+                        Err(err) => {
+                            warn!(%err, "RealtimeSession error");
+                            self.sleep().await;
+                            self.runtime.set_voice_state(VoiceState::Error);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.sleep().await;
+        self.runtime.set_voice_state(VoiceState::Off);
+        if let Some(handle) = audio_task {
+            let _ = handle.await;
+        }
+    }
+
+    async fn handle_mic_frame(&mut self, pcm16: Vec<u8>) {
+        if !self.last_voice_enabled || !self.gates.should_transmit_mic() {
+            self.speech_detector.reset();
+            return;
+        }
+
+        let samples = pcm16_le_to_f32(&pcm16);
+        let rms = compute_rms(&samples);
+
+        if self.session.is_some() {
+            if rms >= self.speech_detector.min_rms_threshold {
+                self.mark_active();
+            }
+            if let Some(session) = self.session.as_mut()
+                && let Err(err) = session.send_audio_pcm16(&pcm16).await
+            {
+                debug!(%err, "failed to send mic audio chunk");
+            }
+        } else {
+            self.standby.pre_roll.push(pcm16);
+            if !self.gates.is_muted()
+                && self.has_active_api_key()
+                && self.speech_detector.push_frame(&samples)
+            {
+                info!(
+                    rms,
+                    noise_floor = self.speech_detector.noise_floor(),
+                    "local speech detected; waking orchestrator harness"
+                );
+                self.speech_detector.reset();
+                self.wake(WakeReason::UnmuteSpeech).await;
+            }
+        }
+    }
+
+    async fn handle_tool_completion(&mut self, done: ToolCompletion) {
+        let was_cancelled = self
+            .in_flight_tools
+            .remove(&done.call_id)
+            .is_some_and(|e| e.cancelled)
+            || done.cancelled;
+        self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+        self.mark_active();
+
+        if was_cancelled {
+            self.emit_event(HarnessEvent::ToolCancelled {
+                call_id: done.call_id,
+                name: done.name,
+            });
+            return;
+        }
+
+        let ok = done
+            .output
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let log_text = if ok {
+            format!("{} ok", done.name)
+        } else {
+            let err = done
+                .output
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            format!("{} error: {err}", done.name)
+        };
+        // Single-source OrchestratorRole::Tool SQLite persistence.
+        self.persist_message(
+            OrchestratorRole::Tool,
+            &log_text,
+            Some(done.name.clone()),
+            Some(ok),
+        );
+        self.emit_event(HarnessEvent::ToolCompleted {
+            call_id: done.call_id.clone(),
+            name: done.name.clone(),
+            ok,
+        });
+
+        if let Some(session) = self.session.as_mut()
+            && let Err(err) = session
+                .send_tool_output(&done.call_id, &done.name, &done.output)
+                .await
+        {
+            warn!(%err, tool = %done.name, "failed to send tool output to session");
+        }
+    }
+
+    async fn handle_model_event(
+        &mut self,
+        ev: ModelEvent,
+        spk_tx: &mpsc::UnboundedSender<Vec<u8>>,
+        tool_done_tx: &mpsc::UnboundedSender<ToolCompletion>,
+        progress_tx: &mpsc::Sender<ToolProgressEvent>,
+    ) {
+        match ev {
+            ModelEvent::Connected { provider, resumed } => {
+                self.mark_active();
+                self.sync_voice_state_to_runtime();
+                self.emit_event(HarnessEvent::Connected { provider, resumed });
+            }
+            ModelEvent::Disconnected { .. } => {
+                self.session = None;
+                self.cancel_all_in_flight_tools();
+                self.runtime.clear_all_streaming_messages();
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::SpeechStarted => {
+                // Barge-in playback flush.
+                self.playback_ring.flush();
+                self.activity.user_speaking = true;
+                self.activity.output_audio_playing = false;
+                self.mark_active();
+                self.runtime
+                    .begin_streaming_message(OrchestratorRole::User, None);
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::SpeechStopped => {
+                self.activity.user_speaking = false;
+                self.mark_active();
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::UserTranscriptDelta { item_id, delta } => {
+                self.mark_active();
+                self.runtime.append_streaming_delta(
+                    OrchestratorRole::User,
+                    item_id.as_deref(),
+                    &delta,
+                );
+            }
+            ModelEvent::UserTranscriptCompleted {
+                item_id,
+                transcript,
+            } => {
+                self.mark_active();
+                self.runtime
+                    .finish_streaming_message(OrchestratorRole::User, item_id.as_deref());
+                if !transcript.trim().is_empty() {
+                    self.persist_message(OrchestratorRole::User, &transcript, None, None);
+                }
+            }
+            ModelEvent::AssistantResponseStarted => {
+                self.activity.assistant_responding = true;
+                self.mark_active();
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::AssistantAudioDelta { pcm16_24k } => {
+                self.activity.assistant_responding = true;
+                self.activity.output_audio_playing = true;
+                self.mark_active();
+                let _ = spk_tx.send(pcm16_24k);
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::AssistantAudioBufferStarted => {
+                self.activity.output_audio_playing = true;
+                self.mark_active();
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::AssistantAudioBufferStopped => {
+                self.activity.output_audio_playing = false;
+                self.mark_active();
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::AssistantTranscriptDelta { delta } => {
+                self.mark_active();
+                self.runtime
+                    .append_streaming_delta(OrchestratorRole::Assistant, None, &delta);
+            }
+            ModelEvent::AssistantTranscriptCompleted { transcript } => {
+                self.mark_active();
+                self.runtime
+                    .finish_streaming_message(OrchestratorRole::Assistant, None);
+                if !transcript.trim().is_empty() {
+                    self.persist_message(OrchestratorRole::Assistant, &transcript, None, None);
+                }
+            }
+            ModelEvent::ToolCallRequested {
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.mark_active();
+                self.runtime
+                    .clear_streaming_message(OrchestratorRole::Assistant);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let ctx =
+                    ToolContext::new(name.clone(), Some(cancel_rx), Some(progress_tx.clone()));
+                let registry = self.registry.clone();
+                let tx = tool_done_tx.clone();
+                let call_id_task = call_id.clone();
+                let name_task = name.clone();
+                let cancel_rx_check = cancel_tx.subscribe();
+                let task = tokio::spawn(async move {
+                    let output = registry.execute(&name_task, arguments, ctx).await;
+                    let cancelled = *cancel_rx_check.borrow();
+                    let _ = tx.send(ToolCompletion {
+                        call_id: call_id_task,
+                        name: name_task,
+                        output,
+                        cancelled,
+                    });
+                });
+                self.in_flight_tools.insert(
+                    call_id,
+                    InFlightTool {
+                        cancel_tx,
+                        cancelled: false,
+                        _task: task,
+                    },
+                );
+                self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+            }
+            ModelEvent::ToolCallCancelled { ids } => {
+                for id in ids {
+                    if let Some(entry) = self.in_flight_tools.get_mut(&id) {
+                        entry.cancelled = true;
+                        let _ = entry.cancel_tx.send(true);
+                    }
+                }
+            }
+            ModelEvent::TurnBoundary { .. } => {
+                self.activity.assistant_responding = false;
+                self.activity.output_audio_playing = false;
+                self.mark_active();
+                self.runtime
+                    .clear_streaming_message(OrchestratorRole::Assistant);
+                self.runtime
+                    .clear_empty_streaming_message(OrchestratorRole::User);
+                if self.last_voice_enabled {
+                    self.drain_and_announce().await;
+                }
+                self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::Error { message } => {
+                warn!(%message, "RealtimeSession reported error");
+                self.runtime.clear_all_streaming_messages();
+                self.runtime.set_voice_state(VoiceState::Error);
+            }
+        }
+    }
+}
+
+async fn next_session_event(
+    session: &mut Option<Box<dyn RealtimeSession>>,
+) -> Result<Option<ModelEvent>, hypersession_voice::VoiceError> {
+    match session.as_mut() {
+        Some(s) => s.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn run_audio_thread(
+    mut io: Box<dyn AudioIo>,
+    gates: Arc<AudioGates>,
+    playback_ring: Arc<PlaybackRingBuffer>,
+    mic_tx: mpsc::Sender<Vec<u8>>,
+    mut spk_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut pipeline = match AudioPipeline::new(gates, playback_ring, Some(40)) {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(%err, "failed to initialize AudioPipeline");
+            return;
+        }
+    };
+
+    let tick = Duration::from_millis(FRAME_DURATION_MS as u64);
+    let max_drift = Duration::from_millis(50);
+    let mut next_tick = Instant::now();
+    while !*shutdown_rx.borrow() {
+        while let Ok(chunk) = spk_rx.try_recv() {
+            if let Err(err) = pipeline.enqueue_playback_pcm16_24k(&chunk) {
+                debug!(%err, "failed to enqueue playback PCM16");
+            }
+        }
+
+        match pipeline.process_tick(io.as_mut()) {
+            Ok(Some(pcm16)) => {
+                let _ = mic_tx.try_send(pcm16);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                debug!(%err, "audio tick failed");
+            }
+        }
+
+        next_tick += tick;
+        let now = Instant::now();
+        if let Some(remaining) = next_tick.checked_duration_since(now) {
+            std::thread::sleep(remaining);
+        } else if now.duration_since(next_tick) > max_drift {
+            next_tick = now;
+        }
+    }
+}

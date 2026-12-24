@@ -1,0 +1,22 @@
+[package]
+name = "hypersession-orchestrator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypersession-core.workspace = true
+hypersession-daemon.workspace = true
+hypersession-tools.workspace = true
+hypersession-voice.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+hypersession-terminal.workspace = true
+tempfile.workspace = true

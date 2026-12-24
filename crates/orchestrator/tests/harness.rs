@@ -1,0 +1,850 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use hypersession_core::{
+    AppConfig, AttentionItem, AttentionReason, CtlRequest, OrchestratorMessage, OrchestratorRole,
+    Store, ToolSpec, TurnBoundaryDecision, VoiceProvider, VoiceState, Worker, WorkerCli,
+    WorkerEvent, WorkerStatus,
+};
+use hypersession_daemon::DaemonRuntime;
+use hypersession_orchestrator::{
+    HarnessConfig, HarnessEvent, OrchestratorHarness, PromptProfile, UltraBriefBilingualProfile,
+};
+use hypersession_terminal::DiscoveryPaths;
+use hypersession_tools::{Tool, ToolContext, builtin_tool_registry};
+use hypersession_voice::{
+    AudioError, AudioIo, ModelEvent, RealtimeModel, RealtimeSession, SessionConfig,
+    SessionUpdateSupport, VoiceError,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+mod support;
+
+// --- Fake RealtimeModel / RealtimeSession ---
+
+#[derive(Debug, Default)]
+struct FakeModelState {
+    connect_calls: Vec<(SessionConfig, bool)>,
+    update_calls: Vec<SessionConfig>,
+    sent_audio: Vec<Vec<u8>>,
+    sent_silent: Vec<String>,
+    sent_user_text: Vec<String>,
+    sent_tool_outputs: Vec<(String, String, Value)>,
+    close_count: usize,
+}
+
+struct FakeRealtimeModel {
+    provider: VoiceProvider,
+    update_support: SessionUpdateSupport,
+    has_key: bool,
+    state: Arc<Mutex<FakeModelState>>,
+    inbound_rx: Mutex<Option<mpsc::UnboundedReceiver<ModelEvent>>>,
+    session_event_txs: Mutex<Vec<mpsc::UnboundedSender<ModelEvent>>>,
+}
+
+impl FakeRealtimeModel {
+    fn new(
+        provider: VoiceProvider,
+        update_support: SessionUpdateSupport,
+    ) -> (Arc<Self>, Arc<Mutex<FakeModelState>>) {
+        let state = Arc::new(Mutex::new(FakeModelState::default()));
+        let model = Arc::new(Self {
+            provider,
+            update_support,
+            has_key: true,
+            state: state.clone(),
+            inbound_rx: Mutex::new(None),
+            session_event_txs: Mutex::new(Vec::new()),
+        });
+        (model, state)
+    }
+
+    fn emit(&self, event: ModelEvent) {
+        let txs = self.session_event_txs.lock().unwrap();
+        for tx in txs.iter() {
+            let _ = tx.send(event.clone());
+        }
+    }
+}
+
+struct FakeRealtimeSession {
+    provider: VoiceProvider,
+    update_support: SessionUpdateSupport,
+    state: Arc<Mutex<FakeModelState>>,
+    rx: mpsc::UnboundedReceiver<ModelEvent>,
+}
+
+#[async_trait]
+impl RealtimeModel for FakeRealtimeModel {
+    fn provider(&self) -> VoiceProvider {
+        self.provider
+    }
+
+    fn has_api_key(&self) -> bool {
+        self.has_key
+    }
+
+    fn update_support(&self) -> SessionUpdateSupport {
+        self.update_support
+    }
+
+    async fn connect(
+        &self,
+        config: &SessionConfig,
+        resumed: bool,
+    ) -> Result<Box<dyn RealtimeSession>, VoiceError> {
+        self.state
+            .lock()
+            .unwrap()
+            .connect_calls
+            .push((config.clone(), resumed));
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.session_event_txs.lock().unwrap().push(tx);
+        let _ = self.inbound_rx.lock().unwrap().take();
+        Ok(Box::new(FakeRealtimeSession {
+            provider: self.provider,
+            update_support: self.update_support,
+            state: self.state.clone(),
+            rx,
+        }))
+    }
+}
+
+#[async_trait]
+impl RealtimeSession for FakeRealtimeSession {
+    fn provider(&self) -> VoiceProvider {
+        self.provider
+    }
+
+    fn update_support(&self) -> SessionUpdateSupport {
+        self.update_support
+    }
+
+    async fn send_audio_pcm16(&mut self, pcm16_le: &[u8]) -> Result<(), VoiceError> {
+        self.state
+            .lock()
+            .unwrap()
+            .sent_audio
+            .push(pcm16_le.to_vec());
+        Ok(())
+    }
+
+    async fn send_silent_context(&mut self, text: &str) -> Result<(), VoiceError> {
+        self.state
+            .lock()
+            .unwrap()
+            .sent_silent
+            .push(text.to_string());
+        Ok(())
+    }
+
+    async fn send_user_text_and_respond(&mut self, text: &str) -> Result<(), VoiceError> {
+        self.state
+            .lock()
+            .unwrap()
+            .sent_user_text
+            .push(text.to_string());
+        Ok(())
+    }
+
+    async fn send_tool_output(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        output: &Value,
+    ) -> Result<(), VoiceError> {
+        self.state.lock().unwrap().sent_tool_outputs.push((
+            call_id.to_string(),
+            tool_name.to_string(),
+            output.clone(),
+        ));
+        Ok(())
+    }
+
+    async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
+        if !self.update_support.supports_in_place() {
+            return Err(VoiceError::Protocol(
+                "in-place update not supported".to_string(),
+            ));
+        }
+        self.state.lock().unwrap().update_calls.push(config.clone());
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError> {
+        Ok(self.rx.recv().await)
+    }
+
+    async fn close(&mut self) -> Result<(), VoiceError> {
+        self.state.lock().unwrap().close_count += 1;
+        Ok(())
+    }
+}
+
+// --- Fake AudioIo ---
+
+struct FakeAudioIo {
+    emit_speech: Arc<AtomicBool>,
+    sample_idx: u64,
+}
+
+impl FakeAudioIo {
+    fn new(emit_speech: Arc<AtomicBool>) -> Self {
+        Self {
+            emit_speech,
+            sample_idx: 0,
+        }
+    }
+}
+
+impl AudioIo for FakeAudioIo {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn read_capture(&mut self, out: &mut [f32]) -> Result<usize, AudioError> {
+        if self.emit_speech.load(Ordering::Relaxed) {
+            for s in out.iter_mut() {
+                let t = self.sample_idx as f32 / 48_000.0;
+                *s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                self.sample_idx += 1;
+            }
+        } else {
+            out.fill(0.0);
+        }
+        Ok(out.len())
+    }
+
+    fn write_playback(&mut self, samples: &[f32]) -> Result<usize, AudioError> {
+        Ok(samples.len())
+    }
+
+    fn flush_playback(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+}
+
+// --- Helpers ---
+
+fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
+    let config = AppConfig::from_map(&HashMap::new()).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let transport = Arc::new(support::NoopTransport);
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-h"),
+        session_bridge_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-h-omp"),
+        proc_root: PathBuf::from("/proc"),
+    };
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &config,
+        store.clone(),
+        transport,
+        paths,
+    ));
+    (runtime, store)
+}
+
+fn sample_worker(id: &str, name: &str, status: WorkerStatus) -> Worker {
+    Worker {
+        id: id.to_string(),
+        cli: WorkerCli::Omp,
+        name: name.to_string(),
+        adopted: false,
+        pid: 1001,
+        proc_start_time: Some(50),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: None,
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/repo"),
+        worktree_path: None,
+        branch_name: None,
+        model: None,
+        status,
+        last_summary: None,
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    }
+}
+
+fn sample_attention(id: &str, worker_id: &str, worker_name: &str, summary: &str) -> AttentionItem {
+    AttentionItem {
+        id: id.to_string(),
+        worker_id: worker_id.to_string(),
+        worker_name: worker_name.to_string(),
+        reason: AttentionReason::NeedsInput,
+        summary: summary.to_string(),
+        needs_from_user: Some("Confirm?".to_string()),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    }
+}
+
+async fn wait_for<F>(desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for: {desc}");
+}
+
+fn make_models(model: Arc<dyn RealtimeModel>) -> HashMap<VoiceProvider, Arc<dyn RealtimeModel>> {
+    let mut map = HashMap::new();
+    map.insert(model.provider(), model);
+    map
+}
+
+// --- Custom test tools for concurrency, progress, cancellation ---
+
+struct ProgressCancelTool {
+    name: &'static str,
+    started: Arc<Notify>,
+    was_cancelled: Arc<AtomicBool>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for ProgressCancelTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_string(),
+            description: "Slow tool with progress and cancellation".to_string(),
+            parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+            group: "test".to_string(),
+        }
+    }
+
+    async fn execute(&self, _args: Value, mut ctx: ToolContext) -> Result<Value, String> {
+        ctx.report_progress("step 1");
+        self.started.notify_one();
+        tokio::select! {
+            _ = ctx.cancelled() => {
+                self.was_cancelled.store(true, Ordering::SeqCst);
+                Err("cancelled".to_string())
+            }
+            _ = self.release.notified() => {
+                ctx.report_progress("step 2");
+                Ok(json!({ "done": true }))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn harness_executes_tools_non_blockingly_with_progress_cancellation_and_single_log() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    let started = Arc::new(Notify::new());
+    let was_cancelled = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    registry.register(Arc::new(ProgressCancelTool {
+        name: "slow_tool",
+        started: started.clone(),
+        was_cancelled: was_cancelled.clone(),
+        release: release.clone(),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let profile: Arc<dyn PromptProfile> = Arc::new(UltraBriefBilingualProfile);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        profile,
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let mut events = harness.subscribe_events();
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // Launch a slow tool call, then a fast tool call while slow is still running.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-slow".to_string(),
+        name: "slow_tool".to_string(),
+        arguments: json!({}),
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("slow_tool should start");
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-fast".to_string(),
+        name: "list_workers".to_string(),
+        arguments: json!({}),
+    });
+
+    // Fast tool must complete even though slow_tool is still blocked.
+    wait_for("list_workers output delivered while slow_tool runs", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, name, _)| id == "c-fast" && name == "list_workers")
+    })
+    .await;
+
+    // Cancel the slow tool via ModelEvent::ToolCallCancelled.
+    model.emit(ModelEvent::ToolCallCancelled {
+        ids: vec!["c-slow".to_string()],
+    });
+    wait_for("slow_tool cancelled cooperatively", || {
+        was_cancelled.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // Progress event was forwarded.
+    let mut saw_progress = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, HarnessEvent::ToolProgress(p) if p.tool_name == "slow_tool" && p.message == "step 1")
+        {
+            saw_progress = true;
+        }
+    }
+    assert!(saw_progress, "expected ToolProgress event for slow_tool");
+
+    // Single-source SQLite Tool log: exactly one row for list_workers.
+    let msgs = store.list_orchestrator_messages(20).unwrap();
+    let tool_rows: Vec<&OrchestratorMessage> = msgs
+        .iter()
+        .filter(|m| m.role == OrchestratorRole::Tool)
+        .collect();
+    assert_eq!(
+        tool_rows.len(),
+        1,
+        "expected exactly one Tool row, got {tool_rows:?}"
+    );
+    assert_eq!(tool_rows[0].tool_name.as_deref(), Some("list_workers"));
+    assert_eq!(tool_rows[0].tool_ok, Some(true));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_propagates_live_tool_registry_changes_in_place() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 13);
+
+    registry.set_tool_enabled("list_projects", false).unwrap();
+
+    wait_for("in-place update_session", || {
+        state.lock().unwrap().update_calls.len() == 1
+    })
+    .await;
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
+    assert_eq!(st.update_calls[0].tools.len(), 12);
+    assert!(
+        !st.update_calls[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "list_projects")
+    );
+    drop(st);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_reconnects_with_preserved_history_for_reconnect_required_provider() {
+    let (runtime, store) = test_runtime();
+    store
+        .append_orchestrator_message(&OrchestratorMessage {
+            id: "h1".to_string(),
+            role: OrchestratorRole::User,
+            text: "Remember the billing bug".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Gemini),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) = FakeRealtimeModel::new(
+        VoiceProvider::Gemini,
+        SessionUpdateSupport::ReconnectRequired,
+    );
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    registry.set_tool_enabled("archive_worker", false).unwrap();
+
+    wait_for("reconnect after tool change", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
+    let (cfg, resumed) = &st.connect_calls[1];
+    assert!(*resumed, "reconnect must mark resumed=true");
+    assert_eq!(cfg.tools.len(), 12);
+    assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
+    assert!(
+        cfg.instructions.contains("Remember the billing bug"),
+        "reconnect must preserve SQLite conversation context"
+    );
+    drop(st);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_handles_barge_in_flush_streaming_transcripts_and_silent_sync() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let ring = harness.playback_ring().clone();
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // Seed playback buffer then trigger SpeechStarted (barge-in flush).
+    ring.push(&vec![0.5_f32; 1024]);
+    assert!(!ring.is_empty());
+
+    model.emit(ModelEvent::SpeechStarted);
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("u1".to_string()),
+        delta: "Check ".to_string(),
+    });
+    wait_for("barge-in flush and user delta", || {
+        ring.is_empty() && !runtime.snapshot().streaming_messages.is_empty()
+    })
+    .await;
+    assert_eq!(runtime.snapshot().streaming_messages[0].text, "Check ");
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".to_string()),
+        transcript: "Check auth".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "On ".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "On it.".to_string(),
+    });
+
+    wait_for("transcripts persisted to SQLite", || {
+        store.list_orchestrator_messages(10).unwrap().len() >= 2
+    })
+    .await;
+
+    // Trigger SilentContextSync via a WorkerEvent on a focused worker.
+    let w = sample_worker("w1", "Auth", WorkerStatus::Running);
+    store.upsert_worker(&w).unwrap();
+    store.set_focus(Some("w1")).unwrap();
+    runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            session_id: None,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+        })
+        .await
+        .unwrap();
+
+    // Wait briefly — either silent sync or attention depending on turn source.
+    let _ = runtime.drain_attention_queue().await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // 0 waiting -> TurnBoundary is a no-op.
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r0".to_string()),
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
+
+    // 1 waiting -> AutoFocus + prompt.
+    let w1 = sample_worker("w1", "Auth", WorkerStatus::NeedsInput);
+    store.upsert_worker(&w1).unwrap();
+    store
+        .upsert_attention(&sample_attention("a1", "w1", "Auth", "Need token format"))
+        .unwrap();
+
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r1".to_string()),
+    });
+    wait_for("auto-focus prompt sent", || {
+        state.lock().unwrap().sent_user_text.len() == 1
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
+    assert!(state.lock().unwrap().sent_user_text[0].contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
+
+    // >1 waiting -> Briefing, Focus unchanged.
+    let mut w2 = sample_worker("w2", "Billing", WorkerStatus::NeedsInput);
+    w2.pid = 1002;
+    let mut w3 = sample_worker("w3", "Search", WorkerStatus::NeedsInput);
+    w3.pid = 1003;
+    store.upsert_worker(&w2).unwrap();
+    store.upsert_worker(&w3).unwrap();
+    store
+        .upsert_attention(&sample_attention("a2", "w2", "Billing", "Tax question"))
+        .unwrap();
+    store
+        .upsert_attention(&sample_attention("a3", "w3", "Search", "Index question"))
+        .unwrap();
+
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r2".to_string()),
+    });
+    wait_for("briefing prompt sent", || {
+        state.lock().unwrap().sent_user_text.len() == 2
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
+    assert!(state.lock().unwrap().sent_user_text[1].contains("[TURN_BOUNDARY:BRIEFING]"));
+
+    // Sanity check direct drain returns None once queue cleared.
+    store.remove_attention_for_worker("w2").unwrap();
+    store.remove_attention_for_worker("w3").unwrap();
+    let (decision, _) = runtime.drain_attention_queue().await.unwrap();
+    assert_eq!(decision, TurnBoundaryDecision::None);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_wakes_on_local_speech_flushes_preroll_and_sleeps_when_idle() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let emit_speech = Arc::new(AtomicBool::new(false));
+    let audio_io = Box::new(FakeAudioIo::new(emit_speech.clone()));
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 150,
+            idle_check_interval: Duration::from_millis(40),
+            auto_connect: false,
+            enable_audio_io: true,
+        },
+    );
+    let handle = harness.spawn_with_audio(Some(audio_io), true);
+
+    assert_eq!(runtime.status().voice_state, VoiceState::Standby);
+    assert!(state.lock().unwrap().connect_calls.is_empty());
+
+    // Emit speech so LocalSpeechDetector wakes the harness and flushes pre-roll frames.
+    emit_speech.store(true, Ordering::Relaxed);
+    wait_for("wake on local speech", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+    wait_for("pre-roll audio flushed", || {
+        !state.lock().unwrap().sent_audio.is_empty()
+    })
+    .await;
+
+    // Stop speech and verify idle sleep closes the session.
+    emit_speech.store(false, Ordering::Relaxed);
+    wait_for("idle sleep closes session", || {
+        state.lock().unwrap().close_count >= 1
+    })
+    .await;
+    assert_eq!(runtime.status().voice_state, VoiceState::Standby);
+
+    // Wake via PTT.
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("wake on PTT", || {
+        state.lock().unwrap().connect_calls.len() >= 2
+    })
+    .await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_forwards_silent_context_sync_directly_to_session() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    let mut w = sample_worker("w1", "Docs", WorkerStatus::Running);
+    w.last_turn_source = Some(hypersession_core::TurnSource::Keyboard);
+    store.upsert_worker(&w).unwrap();
+    store.set_focus(Some("w1")).unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let _ = counter;
+
+    // Inject silent sync directly through the daemon event channel by calling
+    // process_worker_event for a keyboard turn when focused.
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            source: Some(hypersession_core::TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+    runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            session_id: None,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+        })
+        .await
+        .unwrap();
+
+    wait_for("silent context sync forwarded", || {
+        !state.lock().unwrap().sent_silent.is_empty()
+    })
+    .await;
+
+    handle.shutdown().await;
+}
