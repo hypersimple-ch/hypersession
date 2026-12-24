@@ -222,17 +222,19 @@ impl WorkerBackend for KittyWorkerBackend {
             }
         }
 
+        let is_window_closed = |socket: &Option<String>, window_id: Option<u64>| match (
+            socket,
+            window_id,
+        ) {
+            (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => !kitty_windows
+                .iter()
+                .any(|w| w.socket == *sock && w.window_id == wid),
+            _ => false,
+        };
+
         let discovered = discover_workers(&self.discovery_paths, &kitty_windows)
             .into_iter()
-            .filter(|item| {
-                let window_closed = match (&item.kitty_socket, item.kitty_window_id) {
-                    (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => !kitty_windows
-                        .iter()
-                        .any(|w| w.socket == *sock && w.window_id == wid),
-                    _ => false,
-                };
-                !window_closed
-            })
+            .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
             .collect();
 
         let mut dead_worker_ids = Vec::new();
@@ -242,12 +244,7 @@ impl WorkerBackend for KittyWorkerBackend {
                 current.pid,
                 current.proc_start_time,
             );
-            let window_closed = match (&current.kitty_socket, current.kitty_window_id) {
-                (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => !kitty_windows
-                    .iter()
-                    .any(|w| w.socket == *sock && w.window_id == wid),
-                _ => false,
-            };
+            let window_closed = is_window_closed(&current.kitty_socket, current.kitty_window_id);
             if !pid_alive || window_closed {
                 dead_worker_ids.push(current.id.clone());
             }

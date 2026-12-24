@@ -81,6 +81,7 @@ fn hook_agy_binary_delivers_event_to_live_daemon_socket() {
     let state_home = dir.path().join("state");
 
     let mut daemon = Command::new(bin_path())
+        .current_dir(dir.path())
         .arg("--headless")
         .arg("--socket")
         .arg(&sock)

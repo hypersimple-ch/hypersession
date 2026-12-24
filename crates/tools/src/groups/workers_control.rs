@@ -126,7 +126,7 @@ impl Tool for SwitchFocusTool {
         ToolSpec {
             name: "switch_focus".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Switch Focus (unidirectional voice to Kitty) and acknowledge the Worker from the Attention Queue.".to_string(),
+            description: "Switch logical Focus (with optional visual presentation of the Worker's surface) and acknowledge the Worker from the Attention Queue.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

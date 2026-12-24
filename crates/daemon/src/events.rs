@@ -293,7 +293,7 @@ impl DaemonRuntime {
 
                 let resolved_kitty_focused = match kitty_focused {
                     Some(focused) => Some(focused),
-                    None => self.query_worker_kitty_focused(&worker).await,
+                    None => self.backend.is_worker_focused(&worker).await,
                 };
 
                 // ADR-0003 routing:
@@ -440,10 +440,6 @@ impl DaemonRuntime {
         }
 
         Vec::new()
-    }
-
-    async fn query_worker_kitty_focused(&self, worker: &Worker) -> Option<bool> {
-        self.backend.is_worker_focused(worker).await
     }
 
     fn emit_runtime_event(&self, event: RuntimeEvent) {

@@ -25,6 +25,26 @@ impl RegistryInner {
         let group_enabled = self.groups.get(&entry.spec.group).copied().unwrap_or(true);
         group_enabled && entry.enabled
     }
+
+    fn upsert(&mut self, tool: Arc<dyn Tool>) {
+        let spec = tool.spec();
+        self.groups.entry(spec.group.clone()).or_insert(true);
+        let name = spec.name.clone();
+        if let Some(existing) = self.tools.get_mut(&name) {
+            existing.spec = spec;
+            existing.tool = tool;
+        } else {
+            self.order.push(name.clone());
+            self.tools.insert(
+                name,
+                RegisteredTool {
+                    spec,
+                    tool,
+                    enabled: true,
+                },
+            );
+        }
+    }
 }
 
 /// Dynamic thread-safe registry of Orchestrator tools supporting individual and
@@ -57,25 +77,9 @@ impl ToolRegistry {
     }
 
     pub fn register(&self, tool: Arc<dyn Tool>) {
-        let spec = tool.spec();
         {
             let mut inner = self.inner.write().expect("tool registry lock poisoned");
-            inner.groups.entry(spec.group.clone()).or_insert(true);
-            let name = spec.name.clone();
-            if let Some(existing) = inner.tools.get_mut(&name) {
-                existing.spec = spec;
-                existing.tool = tool;
-            } else {
-                inner.order.push(name.clone());
-                inner.tools.insert(
-                    name,
-                    RegisteredTool {
-                        spec,
-                        tool,
-                        enabled: true,
-                    },
-                );
-            }
+            inner.upsert(tool);
         }
         self.bump_revision();
     }
@@ -85,23 +89,7 @@ impl ToolRegistry {
             let mut inner = self.inner.write().expect("tool registry lock poisoned");
             inner.groups.entry(group.to_string()).or_insert(true);
             for tool in tools {
-                let spec = tool.spec();
-                inner.groups.entry(spec.group.clone()).or_insert(true);
-                let name = spec.name.clone();
-                if let Some(existing) = inner.tools.get_mut(&name) {
-                    existing.spec = spec;
-                    existing.tool = tool;
-                } else {
-                    inner.order.push(name.clone());
-                    inner.tools.insert(
-                        name,
-                        RegisteredTool {
-                            spec,
-                            tool,
-                            enabled: true,
-                        },
-                    );
-                }
+                inner.upsert(tool);
             }
         }
         self.bump_revision();

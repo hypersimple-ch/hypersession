@@ -411,6 +411,7 @@ impl OrchestratorHarness {
                 active_tools,
             });
         } else {
+            self.cancel_all_in_flight_tools();
             if let Some(mut old) = self.session.take() {
                 let _ = old.close().await;
             }
