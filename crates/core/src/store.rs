@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -5,8 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::{
-    AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
-    TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    AppConfig, AttentionItem, AttentionReason, ConfigError, OrchestratorMessage, OrchestratorRole,
+    PendingQuestion, TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    config::parse_project_roots,
 };
 
 const FOCUS_KEY: &str = "focused_worker_id";
@@ -23,6 +25,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("failed to create database directory: {0}")]
     Io(#[from] std::io::Error),
+    #[error("config error: {0}")]
+    Config(#[from] ConfigError),
 }
 
 pub struct Store {
@@ -106,6 +110,11 @@ impl Store {
                 provider TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
             );
             "#,
         )?;
@@ -461,6 +470,69 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    pub fn has_settings(&self) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))?;
+        Ok(count > 0)
+    }
+
+    pub fn save_settings(&self, config: &AppConfig) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO settings (key, value) VALUES (?1, ?2)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                "#,
+            )?;
+            for (key, value) in config.settings_entries() {
+                stmt.execute(params![key, value])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_settings(
+        &self,
+        db_path: &Path,
+        socket_path: &Path,
+    ) -> Result<Option<AppConfig>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut entries = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            entries.insert(k, v);
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AppConfig::from_settings_entries(
+            db_path.to_path_buf(),
+            socket_path.to_path_buf(),
+            &entries,
+        )?))
+    }
+
+    /// Reads `project_roots` live from the SQLite `settings` table.
+    /// Returns `Ok(None)` if the `project_roots` row is absent.
+    pub fn load_project_roots(&self) -> Result<Option<Vec<PathBuf>>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'project_roots'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|opt| opt.as_deref().map(parse_project_roots).unwrap_or_default()))
     }
 }
 

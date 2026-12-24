@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use hypersession_core::{
-    AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
-    QuestionOption, Store, StoreError, TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    AppConfig, AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole,
+    PendingQuestion, QuestionOption, Store, StoreError, TurnSource, VoiceProvider, Worker,
+    WorkerCli, WorkerStatus,
 };
 
 fn sample_worker(id: &str, cli: WorkerCli, pid: u32, start_time: Option<u64>) -> Worker {
@@ -188,4 +189,185 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
 
     let recent = store.list_orchestrator_messages(2).unwrap();
     assert_eq!(recent, vec![m2, m3]);
+}
+
+#[test]
+fn store_persists_all_settings_including_gemini_and_worker_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("settings.db");
+    let sock_path = dir.path().join("hs.sock");
+    let store = Store::open(&db_path).unwrap();
+
+    assert!(!store.has_settings().unwrap());
+    assert_eq!(store.load_settings(&db_path, &sock_path).unwrap(), None);
+
+    let cfg = AppConfig {
+        db_path: db_path.clone(),
+        socket_path: sock_path.clone(),
+        voice_provider: VoiceProvider::Gemini,
+        voice_speed: 1.35,
+        voice_idle_sleep_ms: 45_000,
+        elevenlabs_api_key: Some("el-key".into()),
+        elevenlabs_realtime_model: "el-model-custom".into(),
+        elevenlabs_realtime_voice: "rachel".into(),
+        elevenlabs_language: Some("fr".into()),
+        elevenlabs_api_base_url: "https://api.eu.elevenlabs.io".into(),
+        openai_api_key: Some("oa-key".into()),
+        openai_realtime_model: "gpt-realtime-custom".into(),
+        openai_realtime_voice: "alloy".into(),
+        gemini_api_key: Some("gm-key".into()),
+        gemini_live_model: "gemini-live-2".into(),
+        gemini_live_voice: "Puck".into(),
+        gemini_language: Some("fr-FR".into()),
+        gemini_thinking_level: Some("medium".into()),
+        gemini_api_base_url: "https://custom.googleapis.com".into(),
+        summarizer_api_url: "https://sum.example/v1/chat/completions".into(),
+        summarizer_api_key: Some("sum-key".into()),
+        summarizer_model: "sum-model-1".into(),
+        project_roots: vec![PathBuf::from("/tmp/root-a"), PathBuf::from("/tmp/root-b")],
+        default_worker_cli: WorkerCli::Agy,
+        default_worker_model: Some("gemini-4-neon-high".into()),
+    };
+
+    store.save_settings(&cfg).unwrap();
+    assert!(store.has_settings().unwrap());
+
+    drop(store);
+    let reopened = Store::open(&db_path).unwrap();
+    assert!(reopened.has_settings().unwrap());
+    let loaded = reopened
+        .load_settings(&db_path, &sock_path)
+        .unwrap()
+        .expect("settings should be present");
+    assert_eq!(loaded, cfg);
+
+    // Clearing optional fields and project_roots must persist as None / empty Vec.
+    let mut cleared = cfg.clone();
+    cleared.elevenlabs_api_key = None;
+    cleared.elevenlabs_language = None;
+    cleared.openai_api_key = None;
+    cleared.gemini_api_key = None;
+    cleared.gemini_language = None;
+    cleared.gemini_thinking_level = None;
+    cleared.summarizer_api_key = None;
+    cleared.default_worker_model = None;
+    cleared.project_roots = Vec::new();
+    reopened.save_settings(&cleared).unwrap();
+
+    let reloaded = reopened
+        .load_settings(&db_path, &sock_path)
+        .unwrap()
+        .expect("settings should still be present");
+    assert_eq!(reloaded, cleared);
+    assert_eq!(reopened.load_project_roots().unwrap(), Some(Vec::new()));
+}
+
+#[test]
+fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite() {
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("app.db");
+    let sock_path = dir.path().join("app.sock");
+    let cwd_dotenv = dir.path().join("cwd.env");
+    let xdg_dotenv = dir.path().join("xdg.env");
+
+    // Precedence: process_env > cwd_dotenv > xdg_dotenv.
+    // DB_PATH / HYPERSESSION_SOCKET in legacy files must NOT override runtime bootstrap paths.
+    std::fs::write(
+        &xdg_dotenv,
+        "VOICE_PROVIDER=openai\nOPENAI_API_KEY=xdg-oa-key\nGEMINI_API_KEY=xdg-gm-key\nGEMINI_LIVE_VOICE=Charon\nDEFAULT_WORKER_CLI=agy\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cwd_dotenv,
+        "DB_PATH=/ignored/from-cwd.db\nHYPERSESSION_SOCKET=/ignored/from-cwd.sock\nOPENAI_API_KEY=cwd-oa-key\nPROJECT_ROOTS=/tmp/cwd-root\n",
+    )
+    .unwrap();
+
+    let mut proc_env = HashMap::new();
+    proc_env.insert("VOICE_PROVIDER".into(), "gemini".into());
+    proc_env.insert("VOICE_SPEED".into(), "1.3".into());
+    proc_env.insert("DEFAULT_WORKER_MODEL".into(), "gemini-4-neon-medium".into());
+
+    let store = Store::open(&db_path).unwrap();
+    let cfg = AppConfig::bootstrap_from_store(
+        &store,
+        db_path.clone(),
+        sock_path.clone(),
+        &[cwd_dotenv.clone(), xdg_dotenv.clone()],
+        &proc_env,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.db_path, db_path);
+    assert_eq!(cfg.socket_path, sock_path);
+    assert_eq!(cfg.voice_provider, VoiceProvider::Gemini);
+    assert!((cfg.voice_speed - 1.3).abs() < f32::EPSILON);
+    assert_eq!(cfg.openai_api_key.as_deref(), Some("cwd-oa-key"));
+    assert_eq!(cfg.gemini_api_key.as_deref(), Some("xdg-gm-key"));
+    assert_eq!(cfg.gemini_live_voice, "Charon");
+    assert_eq!(cfg.project_roots, vec![PathBuf::from("/tmp/cwd-root")]);
+    assert_eq!(cfg.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(
+        cfg.default_worker_model.as_deref(),
+        Some("gemini-4-neon-medium")
+    );
+
+    // Clear an optional key in SQLite, mutate both .env files, and pass different env vars.
+    let mut updated = cfg.clone();
+    updated.gemini_api_key = None;
+    updated.voice_provider = VoiceProvider::Openai;
+    store.save_settings(&updated).unwrap();
+
+    std::fs::write(
+        &cwd_dotenv,
+        "VOICE_PROVIDER=elevenlabs\nELEVENLABS_API_KEY=should-not-import\nGEMINI_API_KEY=should-not-reimport\nPROJECT_ROOTS=/tmp/never\n",
+    )
+    .unwrap();
+    let mut new_env = HashMap::new();
+    new_env.insert("VOICE_PROVIDER".into(), "elevenlabs".into());
+    new_env.insert("GEMINI_API_KEY".into(), "env-should-not-reimport".into());
+    new_env.insert("DEFAULT_WORKER_CLI".into(), "omp".into());
+
+    let second = AppConfig::bootstrap_from_store(
+        &store,
+        db_path.clone(),
+        sock_path.clone(),
+        &[cwd_dotenv, xdg_dotenv],
+        &new_env,
+    )
+    .unwrap();
+
+    assert_eq!(second.voice_provider, VoiceProvider::Openai);
+    assert_eq!(second.gemini_api_key, None);
+    assert_eq!(second.elevenlabs_api_key, None);
+    assert_eq!(second.project_roots, vec![PathBuf::from("/tmp/cwd-root")]);
+    assert_eq!(second.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(
+        second.default_worker_model.as_deref(),
+        Some("gemini-4-neon-medium")
+    );
+}
+
+#[test]
+fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("partial.db");
+    let sock_path = dir.path().join("partial.sock");
+
+    let mut entries = HashMap::new();
+    entries.insert("voice_provider".into(), Some("openai".into()));
+    let cfg = AppConfig::from_settings_entries(db_path, sock_path, &entries).unwrap();
+    assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+    assert_eq!(cfg.gemini_live_model, "gemini-live-1");
+    assert_eq!(cfg.gemini_live_voice, "Kore");
+    assert_eq!(
+        cfg.gemini_api_base_url,
+        "https://generativelanguage.googleapis.com"
+    );
+    assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
+    assert_eq!(cfg.default_worker_model, None);
 }

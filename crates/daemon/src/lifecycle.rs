@@ -108,7 +108,8 @@ impl DaemonRuntime {
         &self,
         query: Option<&str>,
     ) -> Result<Vec<DiscoveredProject>, DaemonError> {
-        let projects = discover_projects(&self.project_roots, DEFAULT_PROJECT_SCAN_DEPTH);
+        let roots = self.project_roots();
+        let projects = discover_projects(&roots, DEFAULT_PROJECT_SCAN_DEPTH);
         let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(projects);
         };
@@ -169,7 +170,8 @@ impl DaemonRuntime {
     /// unless `use_worktree == Some(false)`, launches a Kitty tab running `agy` or `omp`,
     /// inserts the Worker in SQLite, and shifts Focus when `params.focus` is true.
     pub async fn create_worker(&self, params: CreateWorkerParams) -> Result<Worker, DaemonError> {
-        let projects = discover_projects(&self.project_roots, DEFAULT_PROJECT_SCAN_DEPTH);
+        let roots = self.project_roots();
+        let projects = discover_projects(&roots, DEFAULT_PROJECT_SCAN_DEPTH);
         let project = resolve_project(&params.project, &projects)?;
         let repo_path = canonical_or_raw(&project.path);
 

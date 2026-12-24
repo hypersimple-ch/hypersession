@@ -5,7 +5,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
-use hypersession_core::{OrchestratorMessage, OrchestratorRole, Store, VoiceProvider, VoiceState};
+use hypersession_core::{
+    AppConfig, OrchestratorMessage, OrchestratorRole, Store, VoiceProvider, VoiceState,
+};
 use hypersession_voice::{
     PlaybackRingBuffer, ProviderEndpointConfig, RealtimeEvent, RealtimeVoiceEngine, WakeReason,
 };
@@ -776,4 +778,74 @@ async fn gemini_live_setup_audio_silent_context_barge_in_tool_call_and_turn_boun
     let history = store.list_orchestrator_messages(20).unwrap();
     assert!(history.iter().any(|m| m.role == OrchestratorRole::User && m.text == "What is running?"));
     assert!(history.iter().any(|m| m.role == OrchestratorRole::Assistant && m.text == "No active workers."));
+}
+
+#[tokio::test]
+async fn realtime_engine_refreshes_provider_configs_from_sqlite_on_connect() {
+    let server = TestRealtimeServer::start().await;
+    let store = Arc::new(Store::open_in_memory().unwrap());
+
+    let mut cfg = AppConfig::defaults(
+        std::path::PathBuf::from("mem.db"),
+        std::path::PathBuf::from("mem.sock"),
+    );
+    cfg.elevenlabs_api_key = None;
+    cfg.openai_api_key = None;
+    cfg.gemini_api_key = None;
+    store.save_settings(&cfg).unwrap();
+
+    let el_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Elevenlabs);
+    let oai_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Openai);
+    let gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
+
+    let mut engine =
+        RealtimeVoiceEngine::new(VoiceProvider::Elevenlabs, el_cfg, oai_cfg, gemini_cfg, 50)
+            .with_store(Arc::clone(&store));
+
+    assert!(!engine.has_api_key(VoiceProvider::Elevenlabs));
+    assert!(!engine.has_api_key(VoiceProvider::Gemini));
+
+    // Update SQLite with live keys and custom model/voice pointing at mock server.
+    cfg.elevenlabs_api_key = Some("el-sqlite-key".into());
+    cfg.elevenlabs_api_base_url = server.http_base_url();
+    cfg.elevenlabs_realtime_model = "el-sqlite-model".into();
+    cfg.elevenlabs_realtime_voice = "aria".into();
+    cfg.gemini_api_key = Some("gm-sqlite-key".into());
+    cfg.gemini_live_voice = "Charon".into();
+    store.save_settings(&cfg).unwrap();
+
+    engine.refresh_config_from_store();
+    assert!(engine.has_api_key(VoiceProvider::Elevenlabs));
+    assert!(engine.has_api_key(VoiceProvider::Gemini));
+
+    // Connect should pick up the updated SQLite config.
+    engine.connect(false).await.unwrap();
+    assert!(engine.is_connected());
+
+    let msgs = wait_for_client_messages(&server.state, 1).await;
+    assert_eq!(msgs[0]["type"], "session.update");
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.secret_requests.len(), 1);
+        assert_eq!(
+            st.secret_requests[0].body["session"]["model"],
+            "el-sqlite-model"
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["output"]["voice"],
+            "aria"
+        );
+        assert!(
+            st.secret_requests[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("xi-api-key") && v == "el-sqlite-key")
+        );
+    }
+
+    // Mutating SQLite while connected must NOT disrupt the active session.
+    cfg.elevenlabs_api_key = Some("el-next-key".into());
+    store.save_settings(&cfg).unwrap();
+    engine.refresh_config_from_store();
+    assert!(engine.is_connected());
 }

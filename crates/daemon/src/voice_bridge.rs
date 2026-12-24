@@ -189,12 +189,15 @@ impl VoiceBridge {
 
         // Initial state sync
         self.sync_from_runtime().await;
-        if self.auto_connect && self.last_voice_enabled && self.engine.has_active_api_key() {
-            if let Err(err) = self.engine.connect(false).await {
-                warn!(%err, "failed initial Realtime WS connect; staying in standby");
-                self.runtime.set_voice_state(VoiceState::Error);
-            } else {
-                self.runtime.set_voice_state(self.engine.state());
+        if self.auto_connect && self.last_voice_enabled {
+            self.engine.refresh_config_from_store();
+            if self.engine.has_active_api_key() {
+                if let Err(err) = self.engine.connect(false).await {
+                    warn!(%err, "failed initial Realtime WS connect; staying in standby");
+                    self.runtime.set_voice_state(VoiceState::Error);
+                } else {
+                    self.runtime.set_voice_state(self.engine.state());
+                }
             }
         }
 
@@ -259,17 +262,17 @@ impl VoiceBridge {
                             if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
                                 debug!(%err, "failed to buffer pre-roll mic audio chunk");
                             }
-                            if !self.gates.is_muted()
-                                && self.engine.has_active_api_key()
-                                && self.speech_detector.push_frame(&samples)
-                            {
-                                info!(rms, noise_floor = self.speech_detector.noise_floor(), "local speech detected; waking voice engine");
-                                self.speech_detector.reset();
-                                if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
-                                    warn!(%err, "failed to wake voice engine on unmuted speech");
-                                    self.runtime.set_voice_state(VoiceState::Error);
-                                } else {
-                                    self.sync_voice_state_to_runtime();
+                            if !self.gates.is_muted() && self.speech_detector.push_frame(&samples) {
+                                self.engine.refresh_config_from_store();
+                                if self.engine.has_active_api_key() {
+                                    info!(rms, noise_floor = self.speech_detector.noise_floor(), "local speech detected; waking voice engine");
+                                    self.speech_detector.reset();
+                                    if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
+                                        warn!(%err, "failed to wake voice engine on unmuted speech");
+                                        self.runtime.set_voice_state(VoiceState::Error);
+                                    } else {
+                                        self.sync_voice_state_to_runtime();
+                                    }
                                 }
                             }
                         } else if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
@@ -344,12 +347,17 @@ impl VoiceBridge {
                 self.engine.sleep().await;
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Off);
-            } else if self.engine.has_active_api_key() && !self.engine.is_connected() {
-                if let Err(err) = self.engine.wake(WakeReason::Manual).await {
-                    warn!(%err, "failed to wake voice engine on voice toggle");
-                    self.runtime.set_voice_state(VoiceState::Error);
+            } else if !self.engine.is_connected() {
+                self.engine.refresh_config_from_store();
+                if self.engine.has_active_api_key() {
+                    if let Err(err) = self.engine.wake(WakeReason::Manual).await {
+                        warn!(%err, "failed to wake voice engine on voice toggle");
+                        self.runtime.set_voice_state(VoiceState::Error);
+                    } else {
+                        self.sync_voice_state_to_runtime();
+                    }
                 } else {
-                    self.sync_voice_state_to_runtime();
+                    self.runtime.set_voice_state(self.engine.state());
                 }
             } else {
                 self.runtime.set_voice_state(self.engine.state());
@@ -360,6 +368,7 @@ impl VoiceBridge {
             let next = st.provider;
             self.last_provider = next;
             self.runtime.clear_all_streaming_messages();
+            self.engine.refresh_config_from_store();
             if self.engine.has_api_key(next) || !self.engine.is_connected() {
                 if let Err(err) = self.engine.switch_provider(next).await {
                     warn!(%err, provider = next.as_str(), "failed to switch voice provider");
@@ -376,16 +385,15 @@ impl VoiceBridge {
 
         let ptt_rising = st.ptt_active && !self.last_ptt;
         self.last_ptt = st.ptt_active;
-        if ptt_rising
-            && self.last_voice_enabled
-            && !self.engine.is_connected()
-            && self.engine.has_active_api_key()
-        {
-            if let Err(err) = self.engine.wake(WakeReason::Ptt).await {
-                warn!(%err, "failed to wake voice engine on PTT");
-                self.runtime.set_voice_state(VoiceState::Error);
-            } else {
-                self.sync_voice_state_to_runtime();
+        if ptt_rising && self.last_voice_enabled && !self.engine.is_connected() {
+            self.engine.refresh_config_from_store();
+            if self.engine.has_active_api_key() {
+                if let Err(err) = self.engine.wake(WakeReason::Ptt).await {
+                    warn!(%err, "failed to wake voice engine on PTT");
+                    self.runtime.set_voice_state(VoiceState::Error);
+                } else {
+                    self.sync_voice_state_to_runtime();
+                }
             }
         }
     }

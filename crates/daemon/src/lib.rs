@@ -168,6 +168,19 @@ impl DaemonRuntime {
         &self.store
     }
 
+    /// Reads `project_roots` live from SQLite, falling back to the startup config
+    /// when the `project_roots` row is not yet present in the `settings` table.
+    pub fn project_roots(&self) -> Vec<PathBuf> {
+        match self.store.load_project_roots() {
+            Ok(Some(roots)) => roots,
+            Ok(None) => self.project_roots.clone(),
+            Err(err) => {
+                warn!(%err, "failed to load project_roots from SQLite; using startup fallback");
+                self.project_roots.clone()
+            }
+        }
+    }
+
     pub fn transport(&self) -> &Arc<dyn TerminalTransport> {
         &self.transport
     }
