@@ -1,0 +1,7 @@
+[package]
+name = "hypersession-voice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypersession-core.workspace = true

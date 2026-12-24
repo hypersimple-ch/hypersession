@@ -1,0 +1,168 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use hypersession_core::{
+    AppConfig, CtlRequest, CtlResponse, DaemonStatus, DispatchMode, PendingQuestion,
+    QuestionOption, TurnSource, VoiceProvider, VoiceState, WorkerCli, WorkerEvent,
+};
+
+#[test]
+fn ctl_request_and_response_round_trip_as_snake_case_json() {
+    let req = CtlRequest::SwitchProvider {
+        provider: Some(VoiceProvider::Openai),
+    };
+    let json = serde_json::to_string(&req).unwrap();
+    assert_eq!(json, r#"{"type":"switch_provider","provider":"openai"}"#);
+    assert_eq!(serde_json::from_str::<CtlRequest>(&json).unwrap(), req);
+
+    let event_req = CtlRequest::WorkerEvent {
+        event: WorkerEvent::NeedsInput {
+            cli: WorkerCli::Agy,
+            pid: 4242,
+            question: PendingQuestion {
+                request_id: "req-1".into(),
+                question: "Pick a target?".into(),
+                options: vec![QuestionOption {
+                    id: "opt-1".into(),
+                    label: "Staging".into(),
+                    description: Some("Safe env".into()),
+                    selected: false,
+                }],
+                multi_select: false,
+                raw_html: None,
+                created_at: "2026-12-24T00:00:00Z".into(),
+            },
+        },
+    };
+    let event_json = serde_json::to_string(&event_req).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CtlRequest>(&event_json).unwrap(),
+        event_req
+    );
+
+    let resp = CtlResponse::Ok {
+        message: Some("switched".into()),
+        status: Some(DaemonStatus {
+            pid: 123,
+            socket_path: PathBuf::from("/tmp/hs.sock"),
+            voice_state: VoiceState::Standby,
+            voice_enabled: true,
+            provider: VoiceProvider::Openai,
+            muted: true,
+            ptt_active: false,
+            aec_enabled: true,
+            focused_worker_id: Some("w-1".into()),
+            worker_count: 2,
+            attention_count: 1,
+        }),
+    };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CtlResponse>(&resp_json).unwrap(),
+        resp
+    );
+
+    // Ensure enums serialize in expected snake_case form.
+    assert_eq!(
+        serde_json::to_string(&DispatchMode::Queue).unwrap(),
+        "\"queue\""
+    );
+    assert_eq!(
+        serde_json::to_string(&TurnSource::Keyboard).unwrap(),
+        "\"keyboard\""
+    );
+}
+
+#[test]
+fn config_uses_defaults_and_socket_xdg_fallback() {
+    let env: HashMap<String, String> = HashMap::new();
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    assert_eq!(cfg.db_path, PathBuf::from("./data/hypersession.db"));
+    assert_eq!(cfg.voice_provider, VoiceProvider::Elevenlabs);
+    assert!((cfg.voice_speed - 1.15).abs() < f32::EPSILON);
+    assert_eq!(cfg.voice_idle_sleep_ms, 30_000);
+    assert_eq!(cfg.elevenlabs_realtime_model, "eleven_realtime_v1_max");
+    assert_eq!(cfg.elevenlabs_realtime_voice, "brian");
+    assert_eq!(cfg.elevenlabs_api_base_url, "https://api.elevenlabs.io");
+    assert_eq!(cfg.openai_realtime_model, "gpt-realtime");
+    assert_eq!(cfg.openai_realtime_voice, "marin");
+    assert_eq!(
+        cfg.summarizer_api_url,
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(cfg.summarizer_model, "gpt-4.1-mini");
+
+    let expected_fallback = PathBuf::from(format!(
+        "/tmp/hypersession-{}.sock",
+        unsafe { libc::geteuid() }
+    ));
+    assert_eq!(cfg.socket_path, expected_fallback);
+}
+
+#[test]
+fn config_prefers_xdg_runtime_dir_and_explicit_overrides_and_clamps_speed() {
+    let mut env = HashMap::new();
+    env.insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
+    env.insert("VOICE_PROVIDER".into(), "openai".into());
+    env.insert("VOICE_SPEED".into(), "9.5".into());
+    env.insert("VOICE_IDLE_SLEEP_MS".into(), "0".into());
+    env.insert("OPENAI_API_KEY".into(), "sk-test".into());
+    env.insert("PROJECT_ROOTS".into(), "/tmp/a, /tmp/b".into());
+    env.insert("OPENAI_SUMMARIZER_MODEL".into(), "gpt-4o-mini".into());
+
+    let cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(
+        cfg.socket_path,
+        PathBuf::from("/run/user/1000/hypersession.sock")
+    );
+    assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+    assert!((cfg.voice_speed - 1.5).abs() < f32::EPSILON);
+    assert_eq!(cfg.voice_idle_sleep_ms, 0);
+    assert_eq!(cfg.summarizer_api_key.as_deref(), Some("sk-test"));
+    assert_eq!(cfg.summarizer_model, "gpt-4o-mini");
+    assert_eq!(
+        cfg.project_roots,
+        vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+    );
+
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        "/tmp/custom-hypersession.sock".into(),
+    );
+    env.insert("VOICE_SPEED".into(), "0.1".into());
+    let cfg2 = AppConfig::from_map(&env).unwrap();
+    assert_eq!(
+        cfg2.socket_path,
+        PathBuf::from("/tmp/custom-hypersession.sock")
+    );
+    assert!((cfg2.voice_speed - 0.25).abs() < f32::EPSILON);
+}
+
+#[test]
+fn config_loads_dotenv_file_without_overriding_existing_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let dotenv = dir.path().join(".env");
+    std::fs::write(
+        &dotenv,
+        "DB_PATH=/tmp/from-dotenv.db\nVOICE_PROVIDER=openai\nVOICE_SPEED=1.25\nELEVENLABS_LANGUAGE=fr\n",
+    )
+    .unwrap();
+
+    let mut existing = HashMap::new();
+    existing.insert("VOICE_PROVIDER".into(), "elevenlabs".into());
+
+    let cfg = AppConfig::load_from_dotenv_with_overrides(&dotenv, &existing).unwrap();
+    assert_eq!(cfg.db_path, PathBuf::from("/tmp/from-dotenv.db"));
+    assert_eq!(cfg.voice_provider, VoiceProvider::Elevenlabs);
+    assert!((cfg.voice_speed - 1.25).abs() < f32::EPSILON);
+    assert_eq!(cfg.elevenlabs_language.as_deref(), Some("fr"));
+}
+
+#[test]
+fn config_falls_back_to_provider_with_api_key() {
+    let mut env = HashMap::new();
+    env.insert("OPENAI_API_KEY".into(), "sk-only".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+}
