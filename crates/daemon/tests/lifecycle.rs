@@ -651,3 +651,103 @@ async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhauste
     assert_eq!(w.name, "Milou-2");
     assert_eq!(w.branch_name.as_deref(), Some("worker/milou-2"));
 }
+
+#[tokio::test]
+async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let proj_parent = projects_root.join("alpha");
+    let main_repo = proj_parent.join("alpha-main");
+    init_real_repo(&main_repo);
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_parent = std::fs::canonicalize(&proj_parent).unwrap();
+
+    // Pre-create a clean sibling worktree while main is checked out in main_repo.
+    let wt1 = proj_parent.join("alpha-1");
+    git(
+        &main_repo,
+        &["worktree", "add", "-b", "worker/existing", &wt1.to_string_lossy()],
+    );
+    let canonical_wt1 = std::fs::canonicalize(&wt1).unwrap();
+
+    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let (runtime, _store) = make_runtime(tmp.path(), vec![projects_root], backend);
+
+    // 1. Pooled spawn with branch_name = "main" reuses main_repo even when a clean sibling exists.
+    let c1 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            branch_name: Some("main".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c1.worker.worktree_path, None);
+    assert_eq!(c1.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(c1.base_branch, "main");
+    runtime.archive_worker(&c1.worker.id, false).await.unwrap();
+
+    // 2. When main is not checked out anywhere and all existing worktrees are occupied,
+    //    spawning on main creates a new sibling slot (alpha-2) on existing main.
+    git(&canonical_main, &["checkout", "-b", "worker/other"]);
+    let w_main_occ = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            use_worktree: Some(false),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w_main_occ.worker.branch_name.as_deref(), Some("worker/other"));
+
+    let w_wt1_occ = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            branch_name: Some("worker/existing".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w_wt1_occ.worker.worktree_path, Some(canonical_wt1));
+
+    let c2 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            branch_name: Some("main".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected_slot2 = canonical_parent.join("alpha-2");
+    assert_eq!(c2.worker.worktree_path, Some(expected_slot2.clone()));
+    assert_eq!(c2.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(
+        git(&expected_slot2, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+
+    // 3. Remove slot 2 so main is free again, then test use_worktree = false + branch_name = "main".
+    runtime.archive_worker(&c2.worker.id, false).await.unwrap();
+    git(&canonical_main, &["worktree", "remove", &expected_slot2.to_string_lossy()]);
+    let c3 = runtime
+        .create_worker_detailed(CreateWorkerParams {
+            project: "alpha".into(),
+            use_worktree: Some(false),
+            branch_name: Some("main".into()),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c3.worker.worktree_path, None);
+    assert_eq!(c3.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(c3.base_branch, "main");
+    assert_eq!(
+        git(&canonical_main, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+}

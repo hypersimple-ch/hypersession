@@ -107,6 +107,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("[User] Check auth"));
     assert!(instructions.contains("never ask for a model first"));
     assert!(instructions.contains("reset_worker_branch"));
+    assert!(instructions.contains("branchName"));
     assert!(instructions.contains("baseBranch"));
 }
 

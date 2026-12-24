@@ -23,7 +23,8 @@ pub use discovery::{
 };
 pub use git::{
     AcquiredWorktree, DEFAULT_DIFF_MAX_BYTES, GitError, GitMetadata, WorktreeInfo,
-    acquire_worktree_from_pool, branch_exists, checkout_new_branch, create_worktree,
+    acquire_worktree_from_pool, branch_exists, checkout_existing_branch, checkout_new_branch,
+    create_worktree,
     create_worktree_from, get_uncommitted_diff, is_worktree_dirty, list_repo_worktrees,
     next_worktree_slot_path, remove_worktree, reset_worktree_branch, resolve_base_branch,
     resolve_git_metadata, sibling_worktree_path, slugify_branch_name, validate_branch_name,

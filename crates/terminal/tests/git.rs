@@ -411,3 +411,100 @@ fn reset_worktree_branch_verifies_base_rejects_dirty_and_supports_force() {
         "# alt base\n"
     );
 }
+
+#[test]
+fn acquire_worktree_from_pool_supports_existing_branches_including_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_parent = tmp.path().join("demo");
+    let main_repo = proj_parent.join("demo-main");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    init_real_repo(&main_repo);
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_parent = std::fs::canonicalize(&proj_parent).unwrap();
+
+    // Create a clean unoccupied sibling worktree while main stays checked out in main_repo.
+    let wt1 = proj_parent.join("demo-1");
+    create_worktree_from(&main_repo, &wt1, "worker/slot-1", Some("refs/heads/main")).unwrap();
+    let canonical_wt1 = std::fs::canonicalize(&wt1).unwrap();
+
+    // 1. main is checked out in clean unoccupied main_repo, clean sibling exists:
+    //    must reuse main_repo instead of trying to check out main in demo-1.
+    let acq_main =
+        acquire_worktree_from_pool(&main_repo, &HashSet::new(), "main", None).unwrap();
+    assert_eq!(acq_main.worktree_path, None);
+    assert!(!acq_main.created_new);
+    assert_eq!(acq_main.branch, "main");
+    assert_eq!(acq_main.base_ref, "refs/heads/main");
+    assert_eq!(
+        git(&canonical_main, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+
+    // 2. main checked out in an occupied worktree returns BranchAlreadyCheckedOut.
+    let mut occupied = HashSet::new();
+    occupied.insert(canonical_main.clone());
+    let err = acquire_worktree_from_pool(&main_repo, &occupied, "main", None).unwrap_err();
+    assert!(matches!(err, GitError::BranchAlreadyCheckedOut { .. }));
+
+    // 3. main checked out in an unoccupied dirty worktree returns DirtyWorktree.
+    std::fs::write(canonical_main.join("dirty.txt"), "wip\n").unwrap();
+    let err = acquire_worktree_from_pool(&main_repo, &HashSet::new(), "main", None).unwrap_err();
+    assert!(matches!(err, GitError::DirtyWorktree { .. }));
+    std::fs::remove_file(canonical_main.join("dirty.txt")).unwrap();
+
+    // 4. Move main_repo off main so main is NOT checked out anywhere.
+    //    With a clean unoccupied sibling (demo-1), main should be checked out in demo-1.
+    git(&canonical_main, &["checkout", "-b", "worker/away"]);
+    let acq_sibling =
+        acquire_worktree_from_pool(&main_repo, &HashSet::new(), "main", None).unwrap();
+    assert_eq!(acq_sibling.worktree_path, Some(canonical_wt1.clone()));
+    assert!(!acq_sibling.created_new);
+    assert_eq!(
+        git(&canonical_wt1, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+
+    // 5. Move demo-1 off main as well, occupy both demo-1 and main_repo:
+    //    must create a new sibling slot (demo-2) checking out existing main without -b.
+    git(&canonical_wt1, &["checkout", "worker/slot-1"]);
+    let mut all_occupied = HashSet::new();
+    all_occupied.insert(canonical_main.clone());
+    all_occupied.insert(canonical_wt1.clone());
+    let acq_new_slot =
+        acquire_worktree_from_pool(&main_repo, &all_occupied, "main", None).unwrap();
+    let expected_slot2 = canonical_parent.join("demo-2");
+    assert_eq!(acq_new_slot.worktree_path, Some(expected_slot2.clone()));
+    assert!(acq_new_slot.created_new);
+    assert_eq!(acq_new_slot.branch, "main");
+    assert_eq!(
+        git(&expected_slot2, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+
+    // Also verify with explicit_base_branch = Some("main").
+    remove_worktree(&canonical_main, &expected_slot2, false).unwrap();
+    let acq_new_slot_explicit =
+        acquire_worktree_from_pool(&main_repo, &all_occupied, "main", Some("main")).unwrap();
+    assert_eq!(acq_new_slot_explicit.worktree_path, Some(expected_slot2.clone()));
+    assert!(acq_new_slot_explicit.created_new);
+    assert_eq!(acq_new_slot_explicit.branch, "main");
+    assert_eq!(
+        git(&expected_slot2, &["branch", "--show-current"]).trim(),
+        "main"
+    );
+
+    // 6. Existing non-main branch ahead of main with explicit_base_branch = None
+    //    preserves its commits instead of resetting to main.
+    git(&canonical_wt1, &["checkout", "-b", "feat/existing", "main"]);
+    std::fs::write(canonical_wt1.join("existing.txt"), "keep\n").unwrap();
+    git(&canonical_wt1, &["add", "existing.txt"]);
+    git(&canonical_wt1, &["commit", "-m", "existing commit"]);
+    git(&canonical_wt1, &["checkout", "worker/slot-1"]);
+
+    let acq_existing =
+        acquire_worktree_from_pool(&main_repo, &HashSet::new(), "feat/existing", None).unwrap();
+    assert_eq!(acq_existing.worktree_path, Some(canonical_wt1.clone()));
+    assert!(!acq_existing.created_new);
+    assert_eq!(acq_existing.base_ref, "refs/heads/feat/existing");
+    assert!(canonical_wt1.join("existing.txt").exists());
+}

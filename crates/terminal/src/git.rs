@@ -41,6 +41,8 @@ pub enum GitError {
     InvalidBranchName { branch: String, reason: String },
     #[error("worktree has uncommitted changes: {path}")]
     DirtyWorktree { path: PathBuf },
+    #[error("branch '{branch}' is already checked out at {path}")]
+    BranchAlreadyCheckedOut { branch: String, path: PathBuf },
     #[error("git command failed ({args}): {stderr}")]
     CommandFailed { args: String, stderr: String },
     #[error("failed to execute git: {0}")]
@@ -176,20 +178,55 @@ pub fn worktree_base_name(repo_path: &Path) -> String {
     }
 }
 
-/// Lists all git worktrees registered for `repo_path` (including main and external worktrees)
-/// using `git worktree list --porcelain`.
-pub fn list_repo_worktrees(repo_path: &Path) -> Result<Vec<PathBuf>, GitError> {
+/// Lists all git worktrees registered for `repo_path` along with their currently checked-out
+/// local branch name (when not detached), using `git worktree list --porcelain`.
+pub fn list_repo_worktrees_with_branches(
+    repo_path: &Path,
+) -> Result<Vec<(PathBuf, Option<String>)>, GitError> {
     let output = run_git(repo_path, &["worktree", "list", "--porcelain"])?;
-    let mut paths = Vec::new();
+    let mut entries = Vec::new();
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+
     for line in output.lines() {
-        if let Some(raw_path) = line.strip_prefix("worktree ") {
-            let trimmed = raw_path.trim();
-            if !trimmed.is_empty() {
-                paths.push(canonical_or_raw(Path::new(trimmed)));
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(path) = current_path.take() {
+                entries.push((path, current_branch.take()));
+            } else {
+                current_branch = None;
+            }
+        } else if let Some(raw_path) = line.strip_prefix("worktree ") {
+            if let Some(path) = current_path.take() {
+                entries.push((path, current_branch.take()));
+            }
+            let p = raw_path.trim();
+            if !p.is_empty() {
+                current_path = Some(canonical_or_raw(Path::new(p)));
+            }
+            current_branch = None;
+        } else if let Some(raw_ref) = line.strip_prefix("branch ") {
+            let r = raw_ref.trim();
+            if let Some(branch) = r.strip_prefix("refs/heads/") {
+                current_branch = Some(branch.to_string());
+            } else if !r.is_empty() {
+                current_branch = Some(r.to_string());
             }
         }
     }
-    Ok(paths)
+    if let Some(path) = current_path.take() {
+        entries.push((path, current_branch.take()));
+    }
+    Ok(entries)
+}
+
+/// Lists all git worktrees registered for `repo_path` (including main and external worktrees)
+/// using `git worktree list --porcelain`.
+pub fn list_repo_worktrees(repo_path: &Path) -> Result<Vec<PathBuf>, GitError> {
+    Ok(list_repo_worktrees_with_branches(repo_path)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
 }
 
 /// Computes the next available sibling worktree slot `<parent>/<base>-N`, choosing the
@@ -263,6 +300,47 @@ pub fn checkout_new_branch(
     Ok(())
 }
 
+/// Verifies `worktree_path` is clean, then switches to an existing local `branch`
+/// via `git checkout <branch>`.
+pub fn checkout_existing_branch(worktree_path: &Path, branch: &str) -> Result<(), GitError> {
+    validate_branch_name(branch)?;
+    if is_worktree_dirty(worktree_path)? {
+        return Err(GitError::DirtyWorktree {
+            path: worktree_path.to_path_buf(),
+        });
+    }
+    run_git(worktree_path, &["checkout", branch])?;
+    Ok(())
+}
+
+fn create_worktree_existing_branch(
+    repo_path: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    reset_to_base: Option<&str>,
+) -> Result<WorktreeInfo, GitError> {
+    validate_branch_name(branch)?;
+    if let Some(parent) = worktree_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let wt_str = worktree_path.to_string_lossy();
+    match reset_to_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => {
+            run_git(repo_path, &["worktree", "add", "-B", branch, &wt_str, base])?;
+        }
+        None => {
+            run_git(repo_path, &["worktree", "add", &wt_str, branch])?;
+        }
+    }
+    let resolved = canonical_or_raw(worktree_path);
+    Ok(WorktreeInfo {
+        path: resolved,
+        branch: branch.to_string(),
+    })
+}
+
 /// Recreates `branch` on `worktree_path` starting from local `base_branch` via
 /// `git checkout [-f] -B <branch> <base_branch>` without running `git fetch`.
 /// Refuses dirty worktrees (staged, unstaged, or untracked) unless `force` is true.
@@ -313,12 +391,63 @@ pub fn acquire_worktree_from_pool(
     validate_branch_name(branch)?;
     let canonical_repo = canonical_or_raw(repo_path);
     let parent = canonical_repo.parent();
-    let base_ref = resolve_base_branch(&canonical_repo, explicit_base_branch)?;
+    let explicit_base = explicit_base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let branch_ref = format!("refs/heads/{branch}");
+    let same_as_branch = match explicit_base {
+        None => true,
+        Some(base) => base == branch || base == branch_ref,
+    };
+    let exists_locally = branch_exists(&canonical_repo, branch)?;
     let occupied: HashSet<PathBuf> = occupied_paths.iter().map(|p| canonical_or_raw(p)).collect();
 
-    let worktrees = list_repo_worktrees(&canonical_repo)?;
+    let worktrees = list_repo_worktrees_with_branches(&canonical_repo)?;
+    let checked_out_at = worktrees
+        .iter()
+        .find(|(_, br)| br.as_deref() == Some(branch))
+        .map(|(path, _)| path.clone());
+
+    if let Some(holder) = checked_out_at {
+        let in_pool = holder == canonical_repo || (holder.parent() == parent && holder.is_dir());
+        if !in_pool || occupied.contains(&holder) {
+            return Err(GitError::BranchAlreadyCheckedOut {
+                branch: branch.to_string(),
+                path: holder,
+            });
+        }
+        if is_worktree_dirty(&holder).unwrap_or(true) {
+            return Err(GitError::DirtyWorktree { path: holder });
+        }
+        let base_ref = if !same_as_branch {
+            let resolved = resolve_base_branch(&canonical_repo, explicit_base)?;
+            checkout_new_branch(&holder, branch, &resolved)?;
+            resolved
+        } else {
+            branch_ref
+        };
+        return Ok(AcquiredWorktree {
+            worktree_path: if holder == canonical_repo {
+                None
+            } else {
+                Some(holder)
+            },
+            branch: branch.to_string(),
+            base_ref,
+            created_new: false,
+        });
+    }
+
+    let checkout_existing = exists_locally && same_as_branch;
+    let base_ref = if checkout_existing {
+        branch_ref
+    } else {
+        resolve_base_branch(&canonical_repo, explicit_base)?
+    };
+
     let sibling_linked: Vec<PathBuf> = worktrees
         .into_iter()
+        .map(|(wt, _)| wt)
         .filter(|wt| wt != &canonical_repo && wt.parent() == parent && wt.is_dir())
         .collect();
 
@@ -329,7 +458,11 @@ pub fn acquire_worktree_from_pool(
         if is_worktree_dirty(&wt).unwrap_or(true) {
             continue;
         }
-        checkout_new_branch(&wt, branch, &base_ref)?;
+        if checkout_existing {
+            checkout_existing_branch(&wt, branch)?;
+        } else {
+            checkout_new_branch(&wt, branch, &base_ref)?;
+        }
         return Ok(AcquiredWorktree {
             worktree_path: Some(wt),
             branch: branch.to_string(),
@@ -339,7 +472,11 @@ pub fn acquire_worktree_from_pool(
     }
 
     if !occupied.contains(&canonical_repo) && !is_worktree_dirty(&canonical_repo).unwrap_or(true) {
-        checkout_new_branch(&canonical_repo, branch, &base_ref)?;
+        if checkout_existing {
+            checkout_existing_branch(&canonical_repo, branch)?;
+        } else {
+            checkout_new_branch(&canonical_repo, branch, &base_ref)?;
+        }
         return Ok(AcquiredWorktree {
             worktree_path: None,
             branch: branch.to_string(),
@@ -349,7 +486,13 @@ pub fn acquire_worktree_from_pool(
     }
 
     let slot_path = next_worktree_slot_path(&canonical_repo)?;
-    let info = create_worktree_from(&canonical_repo, &slot_path, branch, Some(&base_ref))?;
+    let info = if checkout_existing {
+        create_worktree_existing_branch(&canonical_repo, &slot_path, branch, None)?
+    } else if exists_locally {
+        create_worktree_existing_branch(&canonical_repo, &slot_path, branch, Some(&base_ref))?
+    } else {
+        create_worktree_from(&canonical_repo, &slot_path, branch, Some(&base_ref))?
+    };
     Ok(AcquiredWorktree {
         worktree_path: Some(info.path),
         branch: info.branch,

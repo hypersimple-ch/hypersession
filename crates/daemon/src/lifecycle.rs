@@ -8,8 +8,9 @@ use hypersession_core::{
 };
 use hypersession_terminal::{
     CliControlAction, DEFAULT_DIFF_MAX_BYTES, SpawnWorkerRequest, acquire_worktree_from_pool,
-    branch_exists, get_uncommitted_diff, remove_worktree, reset_worktree_branch,
-    resolve_base_branch, slugify_branch_name, validate_branch_name,
+    branch_exists, checkout_existing_branch, checkout_new_branch, get_uncommitted_diff,
+    remove_worktree, reset_worktree_branch, resolve_base_branch, resolve_git_metadata,
+    slugify_branch_name, validate_branch_name,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -283,8 +284,49 @@ impl DaemonRuntime {
                 acquired.created_new,
             )
         } else {
-            let base_ref = resolve_base_branch(&repo_path, params.base_branch.as_deref())?;
-            (None, None, base_ref, false)
+            let explicit_branch = params
+                .branch_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_base = params
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match explicit_branch {
+                Some(explicit) => {
+                    validate_branch_name(explicit)?;
+                    let current_branch =
+                        resolve_git_metadata(&repo_path).and_then(|m| m.branch_name);
+                    let branch_ref = format!("refs/heads/{explicit}");
+                    let same_as_branch = match explicit_base {
+                        None => true,
+                        Some(base) => base == explicit || base == branch_ref,
+                    };
+                    let base_ref = if current_branch.as_deref() == Some(explicit) {
+                        if let Some(base) = explicit_base {
+                            resolve_base_branch(&repo_path, Some(base))?
+                        } else {
+                            branch_ref
+                        }
+                    } else if branch_exists(&repo_path, explicit)? && same_as_branch {
+                        checkout_existing_branch(&repo_path, explicit)?;
+                        branch_ref
+                    } else {
+                        let resolved = resolve_base_branch(&repo_path, explicit_base)?;
+                        checkout_new_branch(&repo_path, explicit, &resolved)?;
+                        resolved
+                    };
+                    (None, Some(explicit.to_string()), base_ref, false)
+                }
+                None => {
+                    let base_ref = resolve_base_branch(&repo_path, explicit_base)?;
+                    let current_branch =
+                        resolve_git_metadata(&repo_path).and_then(|m| m.branch_name);
+                    (None, current_branch, base_ref, false)
+                }
+            }
         };
         let base_branch = format_base_branch(&base_ref);
 

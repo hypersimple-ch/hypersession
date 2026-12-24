@@ -45,8 +45,8 @@ impl Tool for CreateWorkerTool {
                     "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
                     "prompt": { "type": "string", "description": "Initial task prompt." },
                     "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
-                    "branchName": { "type": "string", "description": "Optional branch name for worktree (defaults to worker/<name>)." },
-                    "baseBranch": { "type": "string", "description": "Optional local base branch or ref (defaults to local main, master, then HEAD)." },
+                    "branchName": { "type": "string", "description": "Optional branch name to check out (defaults to a new worker/<name> branch). Pass an existing branch like 'main' to work directly on that branch." },
+                    "baseBranch": { "type": "string", "description": "Optional local base branch or ref to branch from when creating a new branch (defaults to local main, master, then HEAD)." },
                     "focus": { "type": "boolean", "description": "Switch Focus to the new Worker (default true)." }
                 },
                 "required": ["project"]
