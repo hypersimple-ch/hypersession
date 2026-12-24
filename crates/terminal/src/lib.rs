@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod backend;
 pub mod discovery;
 pub mod git;
 pub mod hook;
@@ -12,6 +13,10 @@ pub mod transport;
 pub use adapters::{
     CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
     dispatch_omp, list_omp_models,
+};
+pub use backend::{
+    KittyWorkerBackend, SpawnWorkerRequest, SpawnedWorkerHandle, WorkerBackend, WorkerContext,
+    WorkerLivenessReport, resolve_transcript_path,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,

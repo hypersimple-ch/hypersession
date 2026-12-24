@@ -1,111 +1,16 @@
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+#[path = "support/mod.rs"]
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, PendingQuestion, QuestionOption, Store, TurnSource,
     Worker, WorkerCli, WorkerStatus,
 };
 use hypersession_daemon::DaemonRuntime;
-use hypersession_terminal::{
-    AnswerDeliveryMethod, DiscoveryPaths, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
-    TerminalTransport, TransportError,
-};
-
-#[derive(Default)]
-struct MockTransport {
-    ipc_calls: Mutex<Vec<(u32, OmpIpcRequest)>>,
-    sent_texts: Mutex<Vec<(String, u64, String, bool)>>,
-    sent_keys: Mutex<Vec<(String, u64, Vec<String>)>>,
-    screens: Mutex<VecDeque<String>>,
-}
-
-impl MockTransport {
-    fn with_screens(screens: &[&str]) -> Self {
-        Self {
-            screens: Mutex::new(screens.iter().map(|s| (*s).to_string()).collect()),
-            ..Default::default()
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl TerminalTransport for MockTransport {
-    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-        Ok(Vec::new())
-    }
-
-    async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn get_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _lines: usize,
-    ) -> Result<String, TransportError> {
-        Ok(self.screens.lock().unwrap().pop_front().unwrap_or_default())
-    }
-
-    async fn send_text(
-        &self,
-        socket: &str,
-        window_id: u64,
-        text: &str,
-        bracketed_paste: bool,
-    ) -> Result<(), TransportError> {
-        self.sent_texts.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            text.to_string(),
-            bracketed_paste,
-        ));
-        Ok(())
-    }
-
-    async fn send_key(
-        &self,
-        socket: &str,
-        window_id: u64,
-        keys: &[&str],
-    ) -> Result<(), TransportError> {
-        self.sent_keys.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            keys.iter().map(|k| (*k).to_string()).collect(),
-        ));
-        Ok(())
-    }
-
-    async fn launch_tab(
-        &self,
-        _socket: &str,
-        _cwd: &Path,
-        _title: Option<&str>,
-        _cmd: &[String],
-    ) -> Result<u64, TransportError> {
-        Ok(1)
-    }
-
-    async fn omp_ipc_request(
-        &self,
-        pid: u32,
-        request: &OmpIpcRequest,
-    ) -> Result<OmpIpcResponse, TransportError> {
-        self.ipc_calls.lock().unwrap().push((pid, request.clone()));
-        Ok(OmpIpcResponse {
-            ok: true,
-            message: Some("ok".to_string()),
-            models: None,
-            error: None,
-        })
-    }
-}
+use hypersession_terminal::AnswerDeliveryMethod;
+use support::FakeWorkerBackend;
 
 fn sample_question() -> PendingQuestion {
     PendingQuestion {
@@ -132,59 +37,30 @@ fn sample_question() -> PendingQuestion {
 }
 
 fn make_worker(id: &str, cli: WorkerCli, pid: u32, pending: Option<PendingQuestion>) -> Worker {
-    let status = if pending.is_some() {
-        WorkerStatus::NeedsInput
+    let mut w = support::sample_worker(id, cli, pid);
+    if let Some(q) = pending {
+        w.status = WorkerStatus::NeedsInput;
+        w.needs_from_user = Some(q.question.clone());
+        w.pending_question = Some(q);
     } else {
-        WorkerStatus::Running
-    };
-    let needs = pending.as_ref().map(|q| q.question.clone());
-    Worker {
-        id: id.to_string(),
-        cli,
-        name: id.to_string(),
-        adopted: false,
-        pid,
-        proc_start_time: None,
-        kitty_socket: Some("unix:/tmp/kitty-1".to_string()),
-        kitty_window_id: Some(12),
-        session_id: None,
-        transcript_path: None,
-        repo_path: PathBuf::from("/tmp/repo"),
-        worktree_path: None,
-        branch_name: None,
-        model: None,
-        status,
-        last_summary: None,
-        needs_from_user: needs,
-        pending_question: pending,
-        last_turn_source: Some(TurnSource::Keyboard),
-        last_cursor: None,
-        created_at: "2026-12-24T00:00:00Z".to_string(),
-        updated_at: "2026-12-24T00:00:00Z".to_string(),
+        w.status = WorkerStatus::Running;
     }
+    w.last_turn_source = Some(TurnSource::Keyboard);
+    w
 }
 
-fn make_runtime(dir: &Path, transport: Arc<MockTransport>) -> (DaemonRuntime, Arc<Store>) {
+fn make_runtime(dir: &Path, backend: Arc<FakeWorkerBackend>) -> (DaemonRuntime, Arc<Store>) {
     let config = AppConfig::from_map(&std::collections::HashMap::new()).expect("config");
     let store = Arc::new(Store::open(dir.join("daemon.db")).expect("store"));
-    let rt = DaemonRuntime::with_transport(
-        &config,
-        Arc::clone(&store),
-        transport,
-        DiscoveryPaths {
-            hypersession_workers_dir: dir.join("hs"),
-            session_bridge_dir: dir.join("sb"),
-            proc_root: dir.join("proc"),
-        },
-    );
+    let rt = DaemonRuntime::with_backend(&config, Arc::clone(&store), backend);
     (rt, store)
 }
 
 #[tokio::test]
 async fn answers_question_clears_state_acknowledges_attention_and_notifies_subscribers() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let transport = Arc::new(MockTransport::with_screens(&["Running migration..."]));
-    let (rt, store) = make_runtime(dir.path(), Arc::clone(&transport));
+    let backend = Arc::new(FakeWorkerBackend::default());
+    let (rt, store) = make_runtime(dir.path(), Arc::clone(&backend));
     let mut rev_rx = rt.subscribe();
     let rev_before = *rev_rx.borrow();
 
@@ -219,6 +95,7 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
     assert_eq!(updated.last_turn_source, Some(TurnSource::Voice));
     assert_eq!(result.delivery_method, AnswerDeliveryMethod::OptionKeypress);
     assert_eq!(result.matched_option.unwrap().index, 1);
+    assert_eq!(backend.answers.lock().unwrap().len(), 1);
 
     // Persisted in SQLite and removed from Attention Queue.
     let reloaded = store.get_worker("w-blocked").unwrap().unwrap();
@@ -235,11 +112,10 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
 
 #[tokio::test]
 async fn rejects_when_worker_not_awaiting_input_and_records_fallback() {
-    let transport = Arc::new(MockTransport::with_screens(&[
-        "Proceed with schema migration?\n> 1. Yes, run migration\n  2. No, keep current schema",
-    ]));
+    let backend = Arc::new(FakeWorkerBackend::default());
+    *backend.fallback_answer_mode.lock().unwrap() = true;
     let dir = tempfile::tempdir().expect("tempdir");
-    let (rt, store) = make_runtime(dir.path(), Arc::clone(&transport));
+    let (rt, store) = make_runtime(dir.path(), Arc::clone(&backend));
 
     let running = make_worker("w-running", WorkerCli::Omp, 100, None);
     store.upsert_worker(&running).unwrap();
@@ -266,5 +142,5 @@ async fn rejects_when_worker_not_awaiting_input_and_records_fallback() {
     assert_eq!(updated.status, WorkerStatus::Running);
     assert!(updated.pending_question.is_none());
     assert_eq!(updated.last_turn_source, Some(TurnSource::Voice));
-    assert_eq!(transport.ipc_calls.lock().unwrap().len(), 1);
+    assert_eq!(backend.answers.lock().unwrap().len(), 1);
 }

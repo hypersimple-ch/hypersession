@@ -1,0 +1,452 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, Worker, WorkerCli, WorkerStatus};
+use hypersession_terminal::{
+    AnswerDeliveryMethod, CliControlAction, DiscoveryPaths, KittyForegroundProcess,
+    KittyWindowInfo, KittyWorkerBackend, OmpIpcRequest, OmpIpcResponse, SpawnWorkerRequest,
+    TerminalTransport, TransportError, WorkerBackend, WorkerContext,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Call {
+    FocusWindow { socket: String, window_id: u64 },
+    GetText { socket: String, window_id: u64, lines: usize },
+    SendText { socket: String, window_id: u64, text: String, bracketed_paste: bool },
+    SendKey { socket: String, window_id: u64, keys: Vec<String> },
+    LaunchTab { socket: String, cwd: PathBuf, title: Option<String>, cmd: Vec<String> },
+    OmpIpc { pid: u32, request: OmpIpcRequest },
+}
+
+#[derive(Default)]
+struct RecordingTransport {
+    sockets: Mutex<Vec<String>>,
+    windows: Mutex<Vec<KittyWindowInfo>>,
+    screen_text: Mutex<String>,
+    calls: Mutex<Vec<Call>>,
+    omp_models: Mutex<Vec<String>>,
+    omp_ipc_available: Mutex<bool>,
+}
+
+impl RecordingTransport {
+    fn with_omp_ipc() -> Arc<Self> {
+        Arc::new(Self {
+            omp_ipc_available: Mutex::new(true),
+            ..Default::default()
+        })
+    }
+
+    fn take_calls(&self) -> Vec<Call> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for RecordingTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+        Ok(self.sockets.lock().unwrap().clone())
+    }
+
+    async fn list_windows(&self, socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+        Ok(self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.socket == socket)
+            .cloned()
+            .collect())
+    }
+
+    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
+        self.calls.lock().unwrap().push(Call::FocusWindow {
+            socket: socket.to_string(),
+            window_id,
+        });
+        Ok(())
+    }
+
+    async fn get_text(
+        &self,
+        socket: &str,
+        window_id: u64,
+        lines: usize,
+    ) -> Result<String, TransportError> {
+        self.calls.lock().unwrap().push(Call::GetText {
+            socket: socket.to_string(),
+            window_id,
+            lines,
+        });
+        Ok(self.screen_text.lock().unwrap().clone())
+    }
+
+    async fn send_text(
+        &self,
+        socket: &str,
+        window_id: u64,
+        text: &str,
+        bracketed_paste: bool,
+    ) -> Result<(), TransportError> {
+        self.calls.lock().unwrap().push(Call::SendText {
+            socket: socket.to_string(),
+            window_id,
+            text: text.to_string(),
+            bracketed_paste,
+        });
+        Ok(())
+    }
+
+    async fn send_key(
+        &self,
+        socket: &str,
+        window_id: u64,
+        keys: &[&str],
+    ) -> Result<(), TransportError> {
+        self.calls.lock().unwrap().push(Call::SendKey {
+            socket: socket.to_string(),
+            window_id,
+            keys: keys.iter().map(|k| (*k).to_string()).collect(),
+        });
+        Ok(())
+    }
+
+    async fn launch_tab(
+        &self,
+        socket: &str,
+        cwd: &Path,
+        title: Option<&str>,
+        cmd: &[String],
+    ) -> Result<u64, TransportError> {
+        self.calls.lock().unwrap().push(Call::LaunchTab {
+            socket: socket.to_string(),
+            cwd: cwd.to_path_buf(),
+            title: title.map(str::to_string),
+            cmd: cmd.to_vec(),
+        });
+        Ok(42)
+    }
+
+    async fn omp_ipc_request(
+        &self,
+        pid: u32,
+        request: &OmpIpcRequest,
+    ) -> Result<OmpIpcResponse, TransportError> {
+        self.calls.lock().unwrap().push(Call::OmpIpc {
+            pid,
+            request: request.clone(),
+        });
+        if !*self.omp_ipc_available.lock().unwrap() {
+            return Err(TransportError::OmpIpcUnavailable(pid));
+        }
+        let models = matches!(request, OmpIpcRequest::ListModels)
+            .then(|| self.omp_models.lock().unwrap().clone());
+        Ok(OmpIpcResponse {
+            ok: true,
+            message: Some("ok".to_string()),
+            models,
+            error: None,
+        })
+    }
+}
+
+fn sample_worker(id: &str, cli: WorkerCli, pid: u32, socket: Option<&str>, wid: Option<u64>) -> Worker {
+    Worker {
+        id: id.to_string(),
+        cli,
+        name: id.to_string(),
+        adopted: false,
+        pid,
+        proc_start_time: None,
+        kitty_socket: socket.map(str::to_string),
+        kitty_window_id: wid,
+        session_id: None,
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/repo"),
+        worktree_path: None,
+        branch_name: None,
+        model: None,
+        status: WorkerStatus::Idle,
+        last_summary: None,
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    }
+}
+
+fn sample_window(socket: &str, window_id: u64, pid: u32, focused: bool) -> KittyWindowInfo {
+    KittyWindowInfo {
+        socket: socket.to_string(),
+        os_window_id: 1,
+        tab_id: 1,
+        window_id,
+        pid,
+        cwd: Some("/tmp/repo".to_string()),
+        title: Some("test".to_string()),
+        cmdline: vec!["bash".to_string()],
+        foreground_processes: vec![],
+        is_focused: focused,
+        os_window_focused: focused,
+        tab_focused: focused,
+        window_focused: focused,
+    }
+}
+
+#[tokio::test]
+async fn dispatch_cancel_and_control_route_by_cli() {
+    let transport = RecordingTransport::with_omp_ipc();
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+
+    let omp = sample_worker("omp-1", WorkerCli::Omp, 100, Some("unix:/tmp/k"), Some(1));
+    let agy = sample_worker("agy-1", WorkerCli::Agy, 200, Some("unix:/tmp/k"), Some(2));
+
+    backend.dispatch(&omp, "hello omp", DispatchMode::Steer).await.unwrap();
+    backend.dispatch(&agy, "hello agy", DispatchMode::Interrupt).await.unwrap();
+    backend.cancel(&omp).await.unwrap();
+    backend.cancel(&agy).await.unwrap();
+    backend
+        .control(&omp, &CliControlAction::SetModel("anthropic/claude-opus-5-5".into()))
+        .await
+        .unwrap();
+    backend
+        .control(&agy, &CliControlAction::SetEffort("high".into()))
+        .await
+        .unwrap();
+
+    let calls = transport.take_calls();
+    assert!(matches!(
+        &calls[0],
+        Call::OmpIpc { pid: 100, request: OmpIpcRequest::Dispatch { text, mode: Some(DispatchMode::Steer) } } if text == "hello omp"
+    ));
+    assert_eq!(
+        calls[1],
+        Call::SendKey {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            keys: vec!["Escape".into()],
+        }
+    );
+    assert_eq!(
+        calls[2],
+        Call::SendText {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            text: "hello agy".into(),
+            bracketed_paste: true,
+        }
+    );
+    assert_eq!(
+        calls[3],
+        Call::SendKey {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            keys: vec!["Enter".into()],
+        }
+    );
+    assert!(matches!(
+        &calls[4],
+        Call::OmpIpc { pid: 100, request: OmpIpcRequest::Cancel }
+    ));
+    assert_eq!(
+        calls[5],
+        Call::SendKey {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            keys: vec!["Escape".into()],
+        }
+    );
+    assert!(matches!(
+        &calls[6],
+        Call::OmpIpc { pid: 100, request: OmpIpcRequest::SetModel { model } } if model == "anthropic/claude-opus-5-5"
+    ));
+    assert_eq!(
+        calls[7],
+        Call::SendText {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            text: "/effort high".into(),
+            bracketed_paste: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn spawn_worker_builds_cli_command_and_extracts_foreground_pid() {
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.sockets.lock().unwrap() = vec!["unix:/tmp/kitty-1".to_string()];
+    let mut win = sample_window("unix:/tmp/kitty-1", 42, 500, false);
+    win.foreground_processes.push(KittyForegroundProcess {
+        pid: 777,
+        cmdline: vec!["/usr/bin/agy".to_string()],
+        cwd: Some("/tmp/repo".to_string()),
+    });
+    *transport.windows.lock().unwrap() = vec![win];
+
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let handle = backend
+        .spawn_worker(&SpawnWorkerRequest {
+            cli: WorkerCli::Agy,
+            cwd: PathBuf::from("/tmp/repo"),
+            name: Some("worker-a".to_string()),
+            model: Some("gemini-4-neon-high".to_string()),
+            prompt: Some("fix tests".to_string()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(handle.pid, 777);
+    assert_eq!(handle.kitty_socket.as_deref(), Some("unix:/tmp/kitty-1"));
+    assert_eq!(handle.kitty_window_id, Some(42));
+
+    let calls = transport.take_calls();
+    assert_eq!(
+        calls[0],
+        Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".to_string(),
+            cwd: PathBuf::from("/tmp/repo"),
+            title: Some("worker-a".to_string()),
+            cmd: vec![
+                "agy".to_string(),
+                "--model".to_string(),
+                "gemini-4-neon-high".to_string(),
+                "--prompt-interactive".to_string(),
+                "fix tests".to_string(),
+            ],
+        }
+    );
+}
+
+#[tokio::test]
+async fn list_models_queries_only_live_omp_workers() {
+    let transport = RecordingTransport::with_omp_ipc();
+    *transport.omp_models.lock().unwrap() = vec!["custom/model-a".to_string()];
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+
+    let workers = vec![
+        sample_worker("omp-live", WorkerCli::Omp, 111, Some("unix:/tmp/k"), Some(1)),
+        sample_worker("omp-no-pid", WorkerCli::Omp, 0, Some("unix:/tmp/k"), Some(2)),
+        sample_worker("agy-live", WorkerCli::Agy, 222, Some("unix:/tmp/k"), Some(3)),
+    ];
+
+    let models = backend.list_models(&workers).await.unwrap();
+    assert_eq!(models, vec!["custom/model-a".to_string()]);
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::OmpIpc {
+            pid: 111,
+            request: OmpIpcRequest::ListModels,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn present_worker_and_focus_check_handle_non_kitty_workers() {
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.windows.lock().unwrap() = vec![sample_window("unix:/tmp/k", 7, 100, true)];
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+
+    let kitty_worker = sample_worker("k-1", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(7));
+    let non_kitty_worker = sample_worker("nk-1", WorkerCli::Omp, 200, None, None);
+
+    backend.present_worker(&non_kitty_worker).await.unwrap();
+    assert!(transport.take_calls().is_empty());
+
+    assert_eq!(backend.is_worker_focused(&non_kitty_worker).await, None);
+    assert_eq!(backend.is_worker_focused(&kitty_worker).await, Some(true));
+
+    backend.present_worker(&kitty_worker).await.unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::FocusWindow {
+            socket: "unix:/tmp/k".to_string(),
+            window_id: 7,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn read_context_falls_back_to_screen_text() {
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.screen_text.lock().unwrap() = "hello screen".to_string();
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+
+    let worker = sample_worker("agy-1", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(3));
+    let ctx = backend.read_context(&worker, 5).await.unwrap();
+    assert_eq!(
+        ctx,
+        WorkerContext::ScreenText {
+            text: "hello screen".to_string(),
+        }
+    );
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::GetText {
+            socket: "unix:/tmp/k".to_string(),
+            window_id: 3,
+            lines: 30,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn answer_question_delivers_via_kitty_adapter() {
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.screen_text.lock().unwrap() = "Working...".to_string();
+    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+
+    let worker = sample_worker("agy-q", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(9));
+    let q = PendingQuestion {
+        request_id: "r1".into(),
+        question: "Pick one".into(),
+        options: vec![
+            QuestionOption {
+                id: "1".into(),
+                label: "Alpha".into(),
+                description: None,
+                selected: true,
+            },
+            QuestionOption {
+                id: "2".into(),
+                label: "Beta".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+
+    let result = backend.answer_question(&worker, &q, "Beta").await.unwrap();
+    assert_eq!(result.delivery_method, AnswerDeliveryMethod::OptionKeypress);
+}
+
+#[tokio::test]
+async fn discover_for_reconcile_reports_closed_kitty_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proc_root = tmp.path().join("proc");
+    let pid_dir = proc_root.join("1234");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    std::fs::write(pid_dir.join("stat"), "1234 (agy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99999\n").unwrap();
+
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: tmp.path().join("hs_workers"),
+        session_bridge_dir: tmp.path().join("omp_bridge"),
+        proc_root,
+    };
+
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.sockets.lock().unwrap() = vec!["unix:/tmp/k".to_string()];
+    // Socket reachable, but window 55 is NOT in list_windows.
+    *transport.windows.lock().unwrap() = vec![];
+
+    let backend = KittyWorkerBackend::new(transport, paths);
+    let mut existing = sample_worker("w-closed", WorkerCli::Agy, 1234, Some("unix:/tmp/k"), Some(55));
+    existing.proc_start_time = Some(99999);
+
+    let report = backend.discover_for_reconcile(&[existing]).await.unwrap();
+    assert!(report.discovered.is_empty());
+    assert_eq!(report.dead_worker_ids, vec!["w-closed".to_string()]);
+}

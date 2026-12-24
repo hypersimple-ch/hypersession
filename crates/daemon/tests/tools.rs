@@ -1,145 +1,21 @@
 //! Red-green test slice for OrchestratorToolExecutor across all 13 tools.
+
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, OrchestratorRole, PendingQuestion, QuestionOption,
     Store, Worker, WorkerCli, WorkerStatus,
 };
 use hypersession_daemon::{DaemonRuntime, OrchestratorToolExecutor};
-use hypersession_terminal::{
-    DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
-    TerminalTransport, TransportError,
-};
 use hypersession_voice::orchestrator_tools;
 use serde_json::{Value, json};
-
-type LaunchCall = (String, PathBuf, Option<String>, Vec<String>);
-
-#[derive(Default)]
-struct MockTransport {
-    sockets: Vec<String>,
-    next_window_id: Mutex<u64>,
-    windows: Mutex<Vec<KittyWindowInfo>>,
-    focused: Mutex<Vec<(String, u64)>>,
-    launched: Mutex<Vec<LaunchCall>>,
-    ipc_calls: Mutex<Vec<(u32, OmpIpcRequest)>>,
-    sent_texts: Mutex<Vec<(String, u64, String, bool)>>,
-    sent_keys: Mutex<Vec<(String, u64, Vec<String>)>>,
-    screen_text: String,
-}
-
-#[async_trait::async_trait]
-impl TerminalTransport for MockTransport {
-    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-        Ok(self.sockets.clone())
-    }
-
-    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-        Ok(self.windows.lock().unwrap().clone())
-    }
-
-    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
-        self.focused
-            .lock()
-            .unwrap()
-            .push((socket.to_string(), window_id));
-        Ok(())
-    }
-
-    async fn get_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _lines: usize,
-    ) -> Result<String, TransportError> {
-        Ok(self.screen_text.clone())
-    }
-
-    async fn send_text(
-        &self,
-        socket: &str,
-        window_id: u64,
-        text: &str,
-        bracketed_paste: bool,
-    ) -> Result<(), TransportError> {
-        self.sent_texts.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            text.to_string(),
-            bracketed_paste,
-        ));
-        Ok(())
-    }
-
-    async fn send_key(
-        &self,
-        socket: &str,
-        window_id: u64,
-        keys: &[&str],
-    ) -> Result<(), TransportError> {
-        self.sent_keys.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            keys.iter().map(|k| (*k).to_string()).collect(),
-        ));
-        Ok(())
-    }
-
-    async fn launch_tab(
-        &self,
-        socket: &str,
-        cwd: &Path,
-        title: Option<&str>,
-        cmd: &[String],
-    ) -> Result<u64, TransportError> {
-        let mut guard = self.next_window_id.lock().unwrap();
-        *guard += 1;
-        let wid = *guard;
-        self.launched.lock().unwrap().push((
-            socket.to_string(),
-            cwd.to_path_buf(),
-            title.map(str::to_string),
-            cmd.to_vec(),
-        ));
-        self.windows.lock().unwrap().push(KittyWindowInfo {
-            socket: socket.to_string(),
-            os_window_id: 1,
-            window_id: wid,
-            tab_id: wid,
-            pid: 5000 + wid as u32,
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            title: Some(title.unwrap_or("worker").to_string()),
-            cmdline: cmd.to_vec(),
-            is_focused: false,
-            os_window_focused: false,
-            tab_focused: false,
-            window_focused: false,
-            foreground_processes: vec![KittyForegroundProcess {
-                pid: 5000 + wid as u32,
-                cmdline: cmd.to_vec(),
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-            }],
-        });
-        Ok(wid)
-    }
-
-    async fn omp_ipc_request(
-        &self,
-        pid: u32,
-        request: &OmpIpcRequest,
-    ) -> Result<OmpIpcResponse, TransportError> {
-        self.ipc_calls.lock().unwrap().push((pid, request.clone()));
-        Ok(OmpIpcResponse {
-            ok: true,
-            message: Some("ok".into()),
-            models: Some(vec!["anthropic/claude-sonnet-live".into()]),
-            error: None,
-        })
-    }
-}
+use support::FakeWorkerBackend;
 
 fn init_git_repo(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
@@ -182,21 +58,9 @@ async fn all_13_orchestrator_tools_execute_log_and_return_structured_json() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let transport = Arc::new(MockTransport {
-        sockets: vec!["unix:/tmp/kitty-test".into()],
-        screen_text: "recent screen text".into(),
-        ..Default::default()
-    });
-    let runtime = Arc::new(DaemonRuntime::with_transport(
-        &cfg,
-        store.clone(),
-        transport.clone(),
-        DiscoveryPaths {
-            proc_root: dir.path().join("proc"),
-            hypersession_workers_dir: dir.path().join("hs-workers"),
-            session_bridge_dir: dir.path().join("session-bridge"),
-        },
-    ));
+    let backend = Arc::new(FakeWorkerBackend::with_screen_text("recent screen text"));
+    *backend.models.lock().unwrap() = vec!["anthropic/claude-sonnet-live".into()];
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let mut rev_rx = runtime.subscribe();
     let executor = OrchestratorToolExecutor::new(runtime.clone());
 

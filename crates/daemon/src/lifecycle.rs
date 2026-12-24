@@ -7,7 +7,7 @@ use hypersession_core::{
     discover_projects, resolve_project,
 };
 use hypersession_terminal::{
-    DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, create_worktree, get_uncommitted_diff,
+    DEFAULT_DIFF_MAX_BYTES, SpawnWorkerRequest, create_worktree, get_uncommitted_diff,
     remove_worktree, sibling_worktree_path, slugify_branch_name, validate_branch_name,
 };
 use uuid::Uuid;
@@ -76,30 +76,6 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn build_worker_command(
-    cli: WorkerCli,
-    model: Option<&str>,
-    prompt: Option<&str>,
-) -> Vec<String> {
-    let mut cmd = vec![cli.as_str().to_string()];
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.push("--model".to_string());
-        cmd.push(m.to_string());
-    }
-    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        match cli {
-            WorkerCli::Agy => {
-                cmd.push("--prompt-interactive".to_string());
-                cmd.push(p.to_string());
-            }
-            WorkerCli::Omp => {
-                cmd.push(p.to_string());
-            }
-        }
-    }
-    cmd
-}
-
 impl DaemonRuntime {
     /// Lists configured local git repositories, optionally filtered by a case-insensitive substring query.
     pub fn list_projects(
@@ -120,26 +96,18 @@ impl DaemonRuntime {
             .collect())
     }
 
-    /// Combines live `omp` IPC `list_models` results from active `omp` Workers with the
-    /// known `agy`/`omp` model catalog, deduplicated and optionally filtered by `query`.
+    /// Combines live model discovery from `WorkerBackend` with the known
+    /// `agy`/`omp` model catalog, deduplicated and optionally filtered by `query`.
     pub async fn list_models(&self, query: Option<&str>) -> Vec<String> {
         let mut combined = BTreeSet::new();
 
-        if let Ok(workers) = self.store.list_workers(false) {
-            for worker in workers.into_iter().filter(|w| w.cli == WorkerCli::Omp && w.pid > 0) {
-                if let Ok(resp) = self
-                    .transport
-                    .omp_ipc_request(worker.pid, &OmpIpcRequest::ListModels)
-                    .await
-                    && resp.ok
-                    && let Some(models) = resp.models
-                {
-                    for model in models {
-                        let trimmed = model.trim();
-                        if !trimmed.is_empty() {
-                            combined.insert(trimmed.to_string());
-                        }
-                    }
+        if let Ok(workers) = self.store.list_workers(false)
+            && let Ok(live_models) = self.backend.list_models(&workers).await
+        {
+            for model in live_models {
+                let trimmed = model.trim();
+                if !trimmed.is_empty() {
+                    combined.insert(trimmed.to_string());
                 }
             }
         }
@@ -210,24 +178,15 @@ impl DaemonRuntime {
         };
 
         let launch_cwd = worktree_path.as_deref().unwrap_or(&repo_path);
-        let sockets = self.transport.discover_sockets().await?;
-        let socket = sockets.into_iter().next().ok_or_else(|| {
-            DaemonError::Transport(hypersession_terminal::TransportError::SocketUnavailable(
-                "no kitty socket found".to_string(),
-            ))
-        })?;
-
-        let cmd = build_worker_command(
-            params.cli,
-            params.model.as_deref(),
-            params.prompt.as_deref(),
-        );
-        let window_id = match self
-            .transport
-            .launch_tab(&socket, launch_cwd, explicit_name.as_deref(), &cmd)
-            .await
-        {
-            Ok(wid) => wid,
+        let spawn_req = SpawnWorkerRequest {
+            cli: params.cli,
+            cwd: launch_cwd.to_path_buf(),
+            name: explicit_name.clone(),
+            model: params.model.clone(),
+            prompt: params.prompt.clone(),
+        };
+        let handle = match self.backend.spawn_worker(&spawn_req).await {
+            Ok(h) => h,
             Err(err) => {
                 // Clean up newly created empty worktree on launch failure; branch stays intact.
                 if let Some(wt) = &worktree_path {
@@ -236,30 +195,6 @@ impl DaemonRuntime {
                 return Err(DaemonError::Transport(err));
             }
         };
-
-        // Best-effort lookup of the spawned foreground process PID from Kitty.
-        let pid = self
-            .transport
-            .list_windows(&socket)
-            .await
-            .ok()
-            .and_then(|wins| {
-                wins.into_iter()
-                    .find(|w| w.window_id == window_id)
-                    .map(|w| {
-                        w.foreground_processes
-                            .iter()
-                            .find(|fp| {
-                                fp.cmdline
-                                    .first()
-                                    .and_then(|c| Path::new(c).file_name())
-                                    .is_some_and(|n| n.to_string_lossy() == params.cli.as_str())
-                            })
-                            .map(|fp| fp.pid)
-                            .unwrap_or(w.pid)
-                    })
-            })
-            .unwrap_or(0);
 
         let now = Utc::now().to_rfc3339();
         let id = format!("{}-{}", params.cli.as_str(), Uuid::new_v4().simple());
@@ -278,12 +213,12 @@ impl DaemonRuntime {
             cli: params.cli,
             name: worker_name,
             adopted: false,
-            pid,
-            proc_start_time: None,
-            kitty_socket: Some(socket.clone()),
-            kitty_window_id: Some(window_id),
-            session_id: None,
-            transcript_path: None,
+            pid: handle.pid,
+            proc_start_time: handle.proc_start_time,
+            kitty_socket: handle.kitty_socket,
+            kitty_window_id: handle.kitty_window_id,
+            session_id: handle.session_id,
+            transcript_path: handle.transcript_path,
             repo_path,
             worktree_path,
             branch_name,
@@ -308,7 +243,7 @@ impl DaemonRuntime {
         if params.focus {
             self.store.set_focus(Some(&worker.id))?;
             let _ = self.store.remove_attention_for_worker(&worker.id)?;
-            self.transport.focus_window(&socket, window_id).await?;
+            self.backend.present_worker(&worker).await?;
         }
 
         self.notify_changed();

@@ -1,8 +1,6 @@
 use chrono::Utc;
-use hypersession_core::{TurnSource, Worker, WorkerCli, WorkerStatus};
-use hypersession_terminal::{
-    AnswerQuestionResult, WorkerTarget, answer_agy_question, answer_omp_question,
-};
+use hypersession_core::{TurnSource, Worker, WorkerStatus};
+use hypersession_terminal::AnswerQuestionResult;
 
 use crate::{DaemonError, DaemonRuntime};
 
@@ -70,20 +68,10 @@ impl DaemonRuntime {
             .clone()
             .ok_or_else(|| DaemonError::WorkerNotAwaitingInput(worker.id.clone()))?;
 
-        let target = WorkerTarget {
-            pid: worker.pid,
-            kitty_socket: worker.kitty_socket.as_deref(),
-            kitty_window_id: worker.kitty_window_id,
-        };
-
-        let result = match worker.cli {
-            WorkerCli::Agy => {
-                answer_agy_question(self.transport().as_ref(), target, &question, answer).await?
-            }
-            WorkerCli::Omp => {
-                answer_omp_question(self.transport().as_ref(), target, &question, answer).await?
-            }
-        };
+        let result = self
+            .backend()
+            .answer_question(&worker, &question, answer)
+            .await?;
 
         worker.pending_question = None;
         worker.needs_from_user = None;

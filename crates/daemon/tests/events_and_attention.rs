@@ -1,111 +1,29 @@
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+#[path = "support/mod.rs"]
+mod support;
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionReason, PendingQuestion, Store, TurnBoundaryDecision, TurnSource,
     WorkerCli, WorkerEvent, WorkerStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
-use hypersession_terminal::{
-    DiscoveryPaths, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
-    TransportError,
-};
+use support::FakeWorkerBackend;
 
-struct MockTransport {
-    focused_calls: Mutex<Vec<(String, u64)>>,
-}
-
-#[async_trait::async_trait]
-impl TerminalTransport for MockTransport {
-    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-        Ok(Vec::new())
-    }
-
-    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
-        self.focused_calls
-            .lock()
-            .unwrap()
-            .push((socket.to_string(), window_id));
-        Ok(())
-    }
-
-    async fn get_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _lines: usize,
-    ) -> Result<String, TransportError> {
-        Ok(String::new())
-    }
-
-    async fn send_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _text: &str,
-        _bracketed_paste: bool,
-    ) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn send_key(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _keys: &[&str],
-    ) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn launch_tab(
-        &self,
-        _socket: &str,
-        _cwd: &Path,
-        _title: Option<&str>,
-        _cmd: &[String],
-    ) -> Result<u64, TransportError> {
-        Ok(1)
-    }
-
-    async fn omp_ipc_request(
-        &self,
-        _pid: u32,
-        _request: &OmpIpcRequest,
-    ) -> Result<OmpIpcResponse, TransportError> {
-        Ok(OmpIpcResponse {
-            ok: true,
-            message: None,
-            models: None,
-            error: None,
-        })
-    }
-}
-
-fn make_runtime() -> (Arc<DaemonRuntime>, Arc<MockTransport>, Arc<Store>) {
+fn make_runtime() -> (Arc<DaemonRuntime>, Arc<FakeWorkerBackend>, Arc<Store>) {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::from_map(&Default::default()).unwrap();
     cfg.socket_path = tmp.path().join("hs.sock");
     cfg.summarizer_api_key = None; // Use deterministic fallback in tests.
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let transport = Arc::new(MockTransport {
-        focused_calls: Mutex::new(Vec::new()),
-    });
-    let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("workers"),
-        session_bridge_dir: tmp.path().join("bridge"),
-        proc_root: tmp.path().join("proc"),
-    };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let backend = Arc::new(FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
-        transport.clone(),
-        paths,
+        backend.clone(),
     ));
-    (runtime, transport, store)
+    (runtime, backend, store)
 }
 
 #[tokio::test]
@@ -308,7 +226,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     let (d0, p0) = runtime.drain_attention_queue().await.unwrap();
     assert_eq!(d0, TurnBoundaryDecision::None);
     assert!(p0.is_none());
-    assert!(transport.focused_calls.lock().unwrap().is_empty());
+    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
 
     // 1 waiting -> AutoFocus (DB + Kitty focus_window + dequeue)
     runtime
@@ -332,12 +250,12 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(
-        *transport.focused_calls.lock().unwrap(),
-        vec![("unix:/tmp/kitty-1".to_string(), 21)]
+        *transport.presented_worker_ids.lock().unwrap(),
+        vec![w1_id.clone()]
     );
 
     // >1 waiting -> Briefing (Focus unchanged, queue retained, no Kitty focus_window)
-    transport.focused_calls.lock().unwrap().clear();
+    transport.presented_worker_ids.lock().unwrap().clear();
     runtime
         .process_worker_event(WorkerEvent::TurnCompleted {
             cli: WorkerCli::Agy,
@@ -368,7 +286,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     assert!(p2.unwrap().starts_with("[TURN_BOUNDARY:BRIEFING]"));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 2);
-    assert!(transport.focused_calls.lock().unwrap().is_empty());
+    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -442,101 +360,16 @@ async fn turn_completed_feeds_real_transcript_tail_to_summarizer() {
 
 #[tokio::test]
 async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
-    struct FocusMockTransport {
-        windows: Mutex<Vec<KittyWindowInfo>>,
-    }
-
-    #[async_trait::async_trait]
-    impl TerminalTransport for FocusMockTransport {
-        async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-            Ok(vec!["unix:/tmp/kitty-omp".into()])
-        }
-        async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-            Ok(self.windows.lock().unwrap().clone())
-        }
-        async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
-            Ok(())
-        }
-        async fn get_text(
-            &self,
-            _socket: &str,
-            _window_id: u64,
-            _lines: usize,
-        ) -> Result<String, TransportError> {
-            Ok(String::new())
-        }
-        async fn send_text(
-            &self,
-            _socket: &str,
-            _window_id: u64,
-            _text: &str,
-            _bracketed_paste: bool,
-        ) -> Result<(), TransportError> {
-            Ok(())
-        }
-        async fn send_key(
-            &self,
-            _socket: &str,
-            _window_id: u64,
-            _keys: &[&str],
-        ) -> Result<(), TransportError> {
-            Ok(())
-        }
-        async fn launch_tab(
-            &self,
-            _socket: &str,
-            _cwd: &Path,
-            _title: Option<&str>,
-            _cmd: &[String],
-        ) -> Result<u64, TransportError> {
-            Ok(1)
-        }
-        async fn omp_ipc_request(
-            &self,
-            _pid: u32,
-            _request: &OmpIpcRequest,
-        ) -> Result<OmpIpcResponse, TransportError> {
-            Ok(OmpIpcResponse {
-                ok: true,
-                message: None,
-                models: None,
-                error: None,
-            })
-        }
-    }
-
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::from_map(&Default::default()).unwrap();
     cfg.socket_path = tmp.path().join("hs.sock");
     cfg.summarizer_api_key = None;
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let transport = Arc::new(FocusMockTransport {
-        windows: Mutex::new(vec![KittyWindowInfo {
-            socket: "unix:/tmp/kitty-omp".into(),
-            os_window_id: 1,
-            tab_id: 1,
-            window_id: 42,
-            pid: 4001,
-            cwd: Some("/tmp/repo-omp".into()),
-            title: Some("OmpWorker".into()),
-            cmdline: vec!["omp".into()],
-            is_focused: true,
-            os_window_focused: true,
-            tab_focused: true,
-            window_focused: true,
-            foreground_processes: Vec::new(),
-        }]),
-    });
-    let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("workers"),
-        session_bridge_dir: tmp.path().join("bridge"),
-        proc_root: tmp.path().join("proc"),
-    };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let backend = Arc::new(FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
-        transport.clone(),
-        paths,
+        backend.clone(),
     ));
 
     runtime
@@ -553,6 +386,8 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
         })
         .await
         .unwrap();
+    let worker_id = store.list_workers(false).unwrap()[0].id.clone();
+    backend.set_worker_focused(&worker_id, true);
 
     // Focused window with kitty_focused: None -> SilentContextSync, NO Attention Queue
     runtime
@@ -581,7 +416,7 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
     assert!(store.list_attention().unwrap().is_empty());
 
     // Unfocused window with kitty_focused: None -> AttentionEnqueued
-    transport.windows.lock().unwrap()[0].is_focused = false;
+    backend.set_worker_focused(&worker_id, false);
     runtime
         .process_worker_event(WorkerEvent::TurnStarted {
             cli: WorkerCli::Omp,

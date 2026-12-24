@@ -1,164 +1,14 @@
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hypersession_core::{AppConfig, Store, WorkerCli, WorkerStatus};
-use hypersession_daemon::{
-    CreateWorkerParams, DaemonError, DaemonRuntime,
-};
-use hypersession_terminal::{
-    DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
-    TerminalTransport, TransportError,
-};
-
-struct LaunchedTab {
-    socket: String,
-    cwd: PathBuf,
-    title: Option<String>,
-    cmd: Vec<String>,
-    window_id: u64,
-}
-
-struct MockTransport {
-    sockets: Vec<String>,
-    next_window_id: Mutex<u64>,
-    launched: Mutex<Vec<LaunchedTab>>,
-    focused_calls: Mutex<Vec<(String, u64)>>,
-    omp_models: HashMap<u32, Vec<String>>,
-    windows: Mutex<Vec<KittyWindowInfo>>,
-}
-
-impl MockTransport {
-    fn new(socket: &str) -> Self {
-        Self {
-            sockets: vec![socket.to_string()],
-            next_window_id: Mutex::new(100),
-            launched: Mutex::new(Vec::new()),
-            focused_calls: Mutex::new(Vec::new()),
-            omp_models: HashMap::new(),
-            windows: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl TerminalTransport for MockTransport {
-    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-        Ok(self.sockets.clone())
-    }
-
-    async fn list_windows(&self, socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-        Ok(self
-            .windows
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|w| w.socket == socket)
-            .cloned()
-            .collect())
-    }
-
-    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
-        self.focused_calls
-            .lock()
-            .unwrap()
-            .push((socket.to_string(), window_id));
-        Ok(())
-    }
-
-    async fn get_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _lines: usize,
-    ) -> Result<String, TransportError> {
-        Ok(String::new())
-    }
-
-    async fn send_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _text: &str,
-        _bracketed_paste: bool,
-    ) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn send_key(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _keys: &[&str],
-    ) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn launch_tab(
-        &self,
-        socket: &str,
-        cwd: &Path,
-        title: Option<&str>,
-        cmd: &[String],
-    ) -> Result<u64, TransportError> {
-        let mut next = self.next_window_id.lock().unwrap();
-        let wid = *next;
-        *next += 1;
-        let cli_bin = cmd.first().cloned().unwrap_or_else(|| "omp".into());
-        self.launched.lock().unwrap().push(LaunchedTab {
-            socket: socket.to_string(),
-            cwd: cwd.to_path_buf(),
-            title: title.map(str::to_string),
-            cmd: cmd.to_vec(),
-            window_id: wid,
-        });
-        self.windows.lock().unwrap().push(KittyWindowInfo {
-            socket: socket.to_string(),
-            os_window_id: 1,
-            tab_id: wid,
-            window_id: wid,
-            pid: 9000 + wid as u32,
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            title: title.map(str::to_string),
-            cmdline: vec!["zsh".into()],
-            foreground_processes: vec![KittyForegroundProcess {
-                pid: 5000 + wid as u32,
-                cmdline: vec![cli_bin],
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-            }],
-            is_focused: false,
-            os_window_focused: false,
-            tab_focused: false,
-            window_focused: false,
-        });
-        Ok(wid)
-    }
-
-    async fn omp_ipc_request(
-        &self,
-        pid: u32,
-        request: &OmpIpcRequest,
-    ) -> Result<OmpIpcResponse, TransportError> {
-        match request {
-            OmpIpcRequest::ListModels => match self.omp_models.get(&pid) {
-                Some(models) => Ok(OmpIpcResponse {
-                    ok: true,
-                    message: None,
-                    models: Some(models.clone()),
-                    error: None,
-                }),
-                None => Err(TransportError::OmpIpcUnavailable(pid)),
-            },
-            _ => Ok(OmpIpcResponse {
-                ok: true,
-                message: None,
-                models: None,
-                error: None,
-            }),
-        }
-    }
-}
+use hypersession_daemon::{CreateWorkerParams, DaemonError, DaemonRuntime};
+use support::FakeWorkerBackend;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -188,7 +38,7 @@ fn init_real_repo(dir: &Path) {
 fn make_runtime(
     root: &Path,
     project_roots: Vec<PathBuf>,
-    transport: Arc<MockTransport>,
+    backend: Arc<FakeWorkerBackend>,
 ) -> (Arc<DaemonRuntime>, Arc<Store>) {
     let db = root.join("daemon.db");
     let sock = root.join("daemon.sock");
@@ -208,39 +58,25 @@ fn make_runtime(
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = Arc::new(DaemonRuntime::with_transport(
-        &cfg,
-        store.clone(),
-        transport,
-        DiscoveryPaths {
-            hypersession_workers_dir: root.join("hs"),
-            session_bridge_dir: root.join("sb"),
-            proc_root: root.join("proc"),
-        },
-    ));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     (runtime, store)
 }
 
 #[tokio::test]
-async fn list_projects_and_models_combine_live_omp_and_catalog() {
+async fn list_projects_and_models_combine_live_backend_and_catalog() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     init_real_repo(&projects_root.join("alpha-api"));
     init_real_repo(&projects_root.join("beta-web"));
     init_real_repo(&projects_root.join("node_modules").join("ignored-pkg"));
 
-    let mut transport = MockTransport::new("unix:/tmp/kitty-test");
-    transport.omp_models.insert(
-        5100,
-        vec![
-            "live-provider/custom-live-model".to_string(),
-            "anthropic/claude-sonnet-5-5".to_string(),
-        ],
-    );
-    let transport = Arc::new(transport);
-    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport);
+    let backend = Arc::new(FakeWorkerBackend::default());
+    *backend.models.lock().unwrap() = vec![
+        "live-provider/custom-live-model".to_string(),
+        "anthropic/claude-sonnet-5-5".to_string(),
+    ];
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend);
 
-    // Seed an active omp worker whose IPC provides live models.
     let now = "2026-12-24T00:00:00Z".to_string();
     store
         .upsert_worker(&hypersession_core::Worker {
@@ -250,8 +86,8 @@ async fn list_projects_and_models_combine_live_omp_and_catalog() {
             adopted: true,
             pid: 5100,
             proc_start_time: None,
-            kitty_socket: Some("unix:/tmp/kitty-test".into()),
-            kitty_window_id: Some(1),
+            kitty_socket: None,
+            kitty_window_id: None,
             session_id: None,
             transcript_path: None,
             repo_path: tmp.path().join("projects/alpha-api"),
@@ -293,8 +129,8 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     init_real_repo(&repo);
     let canonical_repo = std::fs::canonicalize(&repo).unwrap();
 
-    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
-    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], transport.clone());
+    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend.clone());
 
     // First worker spawns directly in the repo (no worktree needed).
     let w1 = runtime
@@ -315,23 +151,19 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert_eq!(w1.kitty_window_id, Some(100));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
     assert_eq!(
-        *transport.focused_calls.lock().unwrap(),
-        vec![("unix:/tmp/kitty-test".to_string(), 100)]
+        *backend.presented_worker_ids.lock().unwrap(),
+        vec![w1.id.clone()]
     );
 
-    // Check launch command passed model & prompt for agy.
+    // Check spawn request passed model & prompt for agy.
     {
-        let launched = transport.launched.lock().unwrap();
-        assert_eq!(launched.len(), 1);
-        assert_eq!(launched[0].cwd, canonical_repo);
-        assert!(launched[0].cmd.contains(&"agy".to_string()));
-        assert!(launched[0].cmd.contains(&"--model".to_string()));
-        assert!(launched[0].cmd.contains(&"gemini-4-neon-high".to_string()));
-        assert!(launched[0].cmd.contains(&"--prompt-interactive".to_string()));
-        assert!(launched[0].cmd.contains(&"inspect repo".to_string()));
-        assert_eq!(launched[0].title.as_deref(), Some("Primary"));
-        assert_eq!(launched[0].window_id, 100);
-        assert_eq!(launched[0].socket, "unix:/tmp/kitty-test");
+        let spawned = backend.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].cwd, canonical_repo);
+        assert_eq!(spawned[0].cli, WorkerCli::Agy);
+        assert_eq!(spawned[0].model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(spawned[0].prompt.as_deref(), Some("inspect repo"));
+        assert_eq!(spawned[0].name.as_deref(), Some("Primary"));
     }
 
     // Second worker on same repo MUST automatically create an isolated sibling worktree.
@@ -353,18 +185,15 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert!(wt2.exists());
     assert_ne!(wt2, canonical_repo);
     assert!(br2.contains("auth-fix"));
-    // focus: false leaves Focus on w1.
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
 
-    // Verify omp launch command targeted the worktree directory.
     {
-        let launched = transport.launched.lock().unwrap();
-        assert_eq!(launched.len(), 2);
-        assert_eq!(launched[1].cwd, wt2);
-        assert_eq!(launched[1].cmd[0], "omp");
-        assert!(launched[1].cmd.contains(&"--model".to_string()));
-        assert!(launched[1].cmd.contains(&"claude-sonnet-5-5".to_string()));
-        assert!(launched[1].cmd.contains(&"fix login".to_string()));
+        let spawned = backend.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 2);
+        assert_eq!(spawned[1].cwd, wt2);
+        assert_eq!(spawned[1].cli, WorkerCli::Omp);
+        assert_eq!(spawned[1].model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(spawned[1].prompt.as_deref(), Some("fix login"));
     }
 
     // Make uncommitted changes in w2 worktree and check truncated diff.
@@ -407,14 +236,11 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         WorkerStatus::Archived
     );
     assert!(store.list_attention().unwrap().is_empty());
-    // Focus cleared because archived worker was focused.
     assert_eq!(store.get_focus().unwrap(), None);
-    // Branch preserved and not auto-merged into main repo.
     assert!(git(&canonical_repo, &["branch", "--list", &br2]).contains(&br2));
     assert!(!canonical_repo.join("new_file.txt").exists());
 
-    // Third worker with explicit branch on a clean worktree archives without force
-    // and preserves committed branch work without auto-merging.
+    // Third worker with explicit branch on a clean worktree archives without force.
     let w3 = runtime
         .create_worker(CreateWorkerParams {
             project: "my-app".into(),

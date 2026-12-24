@@ -18,15 +18,15 @@ use hypersession_core::{
     Worker, WorkerStatus,
 };
 use hypersession_terminal::{
-    DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWindowInfo,
-    TerminalTransport, TransportError, discover_workers, is_pid_alive_with_start_time,
+    DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWorkerBackend,
+    TerminalTransport, TransportError, WorkerBackend,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 pub mod dispatch;
@@ -34,7 +34,7 @@ pub mod questions;
 pub mod tools;
 pub mod voice_bridge;
 
-pub use dispatch::WorkerContext;
+pub use hypersession_terminal::WorkerContext;
 pub use tools::OrchestratorToolExecutor;
 pub use voice_bridge::{VoiceBridge, VoiceBridgeConfig, VoiceBridgeHandle};
 
@@ -112,8 +112,7 @@ pub struct DaemonRuntime {
     socket_path: PathBuf,
     project_roots: Vec<PathBuf>,
     store: Arc<Store>,
-    transport: Arc<dyn TerminalTransport>,
-    discovery_paths: DiscoveryPaths,
+    backend: Arc<dyn WorkerBackend>,
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
@@ -122,19 +121,20 @@ pub struct DaemonRuntime {
 
 impl DaemonRuntime {
     pub fn new(config: &AppConfig, store: Arc<Store>) -> Self {
-        Self::with_transport(
+        Self::with_backend(
             config,
             store,
-            Arc::new(KittyOmpTransport::new()),
-            DiscoveryPaths::default_paths(),
+            Arc::new(KittyWorkerBackend::new(
+                Arc::new(KittyOmpTransport::new()),
+                DiscoveryPaths::default_paths(),
+            )),
         )
     }
 
-    pub fn with_transport(
+    pub fn with_backend(
         config: &AppConfig,
         store: Arc<Store>,
-        transport: Arc<dyn TerminalTransport>,
-        discovery_paths: DiscoveryPaths,
+        backend: Arc<dyn WorkerBackend>,
     ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -142,8 +142,7 @@ impl DaemonRuntime {
             socket_path: config.socket_path.clone(),
             project_roots: config.project_roots.clone(),
             store,
-            transport,
-            discovery_paths,
+            backend,
             events: EventProcessor::new(TurnSummarizer::from_config(config)),
             event_tx,
             state: Mutex::new(RuntimeState {
@@ -159,6 +158,19 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn with_transport(
+        config: &AppConfig,
+        store: Arc<Store>,
+        transport: Arc<dyn TerminalTransport>,
+        discovery_paths: DiscoveryPaths,
+    ) -> Self {
+        Self::with_backend(
+            config,
+            store,
+            Arc::new(KittyWorkerBackend::new(transport, discovery_paths)),
+        )
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.revision_tx.subscribe()
     }
@@ -167,8 +179,8 @@ impl DaemonRuntime {
         &self.store
     }
 
-    pub fn transport(&self) -> &Arc<dyn TerminalTransport> {
-        &self.transport
+    pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
+        &self.backend
     }
 
     pub fn set_voice_state(&self, voice_state: VoiceState) {
@@ -433,50 +445,19 @@ impl DaemonRuntime {
         }
     }
 
-    /// Reconciles live Kitty windows and worker descriptors against SQLite:
-    /// - adopts newly discovered live `agy`/`omp` Workers
-    /// - updates Kitty socket/window target and metadata for existing live Workers
-    /// - marks Workers whose process exited (or PID was reused) or whose Kitty window closed as `Archived`
-    /// - NEVER alters Orchestrator Focus when Kitty focus changes manually
+    /// Reconciles discovered live Workers and backend liveness against SQLite:
+    /// - adopts newly discovered live Workers
+    /// - updates handle metadata for existing live Workers
+    /// - marks Workers reported dead by the backend as `Archived`
+    /// - NEVER alters Orchestrator Focus when external window focus changes manually
     pub async fn reconcile_workers(&self) -> Result<ReconcileReport, DaemonError> {
-        let sockets = match self.transport.discover_sockets().await {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(%err, "kitty socket discovery failed during reconciliation");
-                Vec::new()
-            }
-        };
-
-        let mut kitty_windows: Vec<KittyWindowInfo> = Vec::new();
-        let mut reachable_sockets = std::collections::HashSet::new();
-        for sock in &sockets {
-            match self.transport.list_windows(sock).await {
-                Ok(wins) => {
-                    reachable_sockets.insert(sock.clone());
-                    kitty_windows.extend(wins);
-                }
-                Err(err) => {
-                    debug!(socket = %sock, %err, "skipping unreachable kitty socket during reconciliation");
-                }
-            }
-        }
-
-        let discovered = discover_workers(&self.discovery_paths, &kitty_windows);
         let existing = self.store.list_workers(false)?;
+        let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
         let mut report = ReconcileReport::default();
 
         // Adopt or update discovered workers.
-        for item in &discovered {
-            let item_window_closed = match (&item.kitty_socket, item.kitty_window_id) {
-                (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => !kitty_windows
-                    .iter()
-                    .any(|w| w.socket == *sock && w.window_id == wid),
-                _ => false,
-            };
-            if item_window_closed {
-                continue;
-            }
+        for item in &liveness.discovered {
             if let Some(current) = find_matching_live_worker(&existing, item) {
                 let mut next = current.clone();
                 let mut dirty = false;
@@ -542,23 +523,14 @@ impl DaemonRuntime {
             }
         }
 
-        // Archive live workers whose process exited (or PID reused) or whose Kitty window closed.
+        // Archive live workers reported dead by the backend.
+        let dead_set: std::collections::HashSet<&str> = liveness
+            .dead_worker_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         for current in &existing {
-            let pid_alive = is_pid_alive_with_start_time(
-                &self.discovery_paths.proc_root,
-                current.pid,
-                current.proc_start_time,
-            );
-            let window_closed = match (&current.kitty_socket, current.kitty_window_id) {
-                (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => {
-                    !kitty_windows
-                        .iter()
-                        .any(|w| w.socket == *sock && w.window_id == wid)
-                }
-                _ => false,
-            };
-
-            if !pid_alive || window_closed {
+            if dead_set.contains(current.id.as_str()) {
                 let mut archived = current.clone();
                 archived.status = WorkerStatus::Archived;
                 archived.updated_at = now.clone();
@@ -575,9 +547,9 @@ impl DaemonRuntime {
         Ok(report)
     }
 
-    /// Unidirectional Focus shift (`voice / TUI → Kitty`):
+    /// Logical Focus shift:
     /// updates Focus in SQLite, acknowledges the Worker from the Attention Queue,
-    /// and invokes Kitty `focus-window` when a Kitty target is known.
+    /// notifies subscribers, and delegates optional visual presentation to the backend.
     pub async fn switch_focus(&self, worker_id: &str) -> Result<Worker, DaemonError> {
         let worker = self
             .store
@@ -588,9 +560,7 @@ impl DaemonRuntime {
         let _ = self.store.remove_attention_for_worker(&worker.id)?;
         self.notify_changed();
 
-        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
-            self.transport.focus_window(sock, wid).await?;
-        }
+        self.backend.present_worker(&worker).await?;
 
         Ok(worker)
     }

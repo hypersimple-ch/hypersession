@@ -10,11 +10,10 @@ use hypersession_core::{
     WorkerCli, WorkerEvent, WorkerStatus, evaluate_turn_boundary, format_silent_context_sync,
     format_turn_boundary_prompt,
 };
-use hypersession_terminal::{TranscriptRole, read_transcript_tail};
+use hypersession_terminal::{TranscriptRole, WorkerContext};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::dispatch::resolve_transcript_path;
 use crate::{DaemonError, DaemonRuntime};
 
 const SUMMARY_TRANSCRIPT_TAIL_LIMIT: usize = 8;
@@ -372,9 +371,8 @@ impl DaemonRuntime {
 
         if let TurnBoundaryDecision::AutoFocus { ref item } = decision
             && let Some(worker) = self.store.get_worker(&item.worker_id)?
-            && let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id)
         {
-            let _ = self.transport.focus_window(sock, wid).await;
+            let _ = self.backend.present_worker(&worker).await;
         }
 
         if !matches!(decision, TurnBoundaryDecision::None) {
@@ -399,59 +397,53 @@ impl DaemonRuntime {
     }
 
     async fn read_summary_transcript(&self, worker: &Worker) -> Vec<TranscriptExcerpt> {
-        if let Some(path) = resolve_transcript_path(worker)
-            && let Ok(entries) =
-                read_transcript_tail(worker.cli, &path, SUMMARY_TRANSCRIPT_TAIL_LIMIT)
+        match self
+            .backend
+            .read_context(worker, SUMMARY_TRANSCRIPT_TAIL_LIMIT)
+            .await
         {
-            let excerpts: Vec<TranscriptExcerpt> = entries
-                .into_iter()
-                .filter_map(|entry| {
-                    let role = match entry.role {
-                        TranscriptRole::User => "user",
-                        TranscriptRole::Assistant => "assistant",
-                        TranscriptRole::ToolCall => "tool_call",
-                        TranscriptRole::ToolResult => "tool_result",
-                    };
-                    let text = entry.text.trim();
-                    if text.is_empty() {
-                        None
-                    } else {
-                        Some(TranscriptExcerpt {
-                            role: role.to_string(),
-                            text: text.to_string(),
-                        })
-                    }
-                })
-                .collect();
-            if !excerpts.is_empty() {
-                return excerpts;
+            Ok(WorkerContext::Transcript { entries, .. }) => {
+                let excerpts: Vec<TranscriptExcerpt> = entries
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let role = match entry.role {
+                            TranscriptRole::User => "user",
+                            TranscriptRole::Assistant => "assistant",
+                            TranscriptRole::ToolCall => "tool_call",
+                            TranscriptRole::ToolResult => "tool_result",
+                        };
+                        let text = entry.text.trim();
+                        if text.is_empty() {
+                            None
+                        } else {
+                            Some(TranscriptExcerpt {
+                                role: role.to_string(),
+                                text: text.to_string(),
+                            })
+                        }
+                    })
+                    .collect();
+                if !excerpts.is_empty() {
+                    return excerpts;
+                }
             }
-        }
-
-        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id)
-            && let Ok(screen) = self.transport.get_text(sock, wid, 40).await
-        {
-            let trimmed = screen.trim();
-            if !trimmed.is_empty() {
-                return vec![TranscriptExcerpt {
-                    role: "assistant".to_string(),
-                    text: trimmed.to_string(),
-                }];
+            Ok(WorkerContext::ScreenText { text }) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return vec![TranscriptExcerpt {
+                        role: "assistant".to_string(),
+                        text: trimmed.to_string(),
+                    }];
+                }
             }
+            Err(_) => {}
         }
 
         Vec::new()
     }
 
     async fn query_worker_kitty_focused(&self, worker: &Worker) -> Option<bool> {
-        let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) else {
-            return None;
-        };
-        let windows = self.transport.list_windows(sock).await.ok()?;
-        windows
-            .into_iter()
-            .find(|w| w.window_id == wid)
-            .map(|w| w.is_focused)
+        self.backend.is_worker_focused(worker).await
     }
 
     fn emit_runtime_event(&self, event: RuntimeEvent) {

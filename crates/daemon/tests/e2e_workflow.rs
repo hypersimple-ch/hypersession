@@ -3,12 +3,15 @@
 //! - Real temp git repository
 //! - Real Unix `ctl` socket
 //! - Ephemeral localhost (`127.0.0.1:0`) Realtime WebSocket + client_secrets + Summarizer HTTP server
-//! - `TerminalTransport` seam
+//! - `WorkerBackend` seam
 //! - `AudioIo` seam (10ms AEC3 + resampler loop)
 //! - All 13 Orchestrator tools invoked via Realtime WS tool calls
-//! - Turn Boundary auto-drain (1 waiting -> AUTO_FOCUS + Kitty focus_window; >1 -> BRIEFING)
+//! - Turn Boundary auto-drain (1 waiting -> AUTO_FOCUS + present_worker; >1 -> BRIEFING)
 //! - Focused keyboard-initiated completion -> silent context injection (NO response.create)
 //! - `ctl` socket commands syncing live mute/PTT/voice/provider state into VoiceBridge & DaemonStatus
+
+#[path = "support/mod.rs"]
+mod support;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,12 +28,9 @@ use hypersession_core::{
 use hypersession_daemon::{
     DaemonRuntime, VoiceBridge, VoiceBridgeConfig, send_ctl_request, start_ctl_server,
 };
-use hypersession_terminal::{
-    DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
-    TerminalTransport, TransportError,
-};
 use hypersession_voice::{AudioError, AudioIo, INTERNAL_SAMPLE_RATE, ProviderEndpointConfig};
 use serde_json::{Value, json};
+use support::FakeWorkerBackend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -60,115 +60,6 @@ impl AudioIo for TestAudioIo {
     fn flush_playback(&mut self) -> Result<(), AudioError> {
         self.flushes += 1;
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct MockTransport {
-    sockets: Vec<String>,
-    next_window_id: Mutex<u64>,
-    windows: Mutex<Vec<KittyWindowInfo>>,
-    focused: Mutex<Vec<(String, u64)>>,
-    ipc_calls: Mutex<Vec<(u32, OmpIpcRequest)>>,
-    sent_texts: Mutex<Vec<(String, u64, String, bool)>>,
-    sent_keys: Mutex<Vec<(String, u64, Vec<String>)>>,
-    screen_text: String,
-}
-
-#[async_trait::async_trait]
-impl TerminalTransport for MockTransport {
-    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
-        Ok(self.sockets.clone())
-    }
-    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
-        Ok(self.windows.lock().unwrap().clone())
-    }
-    async fn focus_window(&self, socket: &str, window_id: u64) -> Result<(), TransportError> {
-        self.focused
-            .lock()
-            .unwrap()
-            .push((socket.to_string(), window_id));
-        Ok(())
-    }
-    async fn get_text(
-        &self,
-        _socket: &str,
-        _window_id: u64,
-        _lines: usize,
-    ) -> Result<String, TransportError> {
-        Ok(self.screen_text.clone())
-    }
-    async fn send_text(
-        &self,
-        socket: &str,
-        window_id: u64,
-        text: &str,
-        bracketed_paste: bool,
-    ) -> Result<(), TransportError> {
-        self.sent_texts.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            text.to_string(),
-            bracketed_paste,
-        ));
-        Ok(())
-    }
-    async fn send_key(
-        &self,
-        socket: &str,
-        window_id: u64,
-        keys: &[&str],
-    ) -> Result<(), TransportError> {
-        self.sent_keys.lock().unwrap().push((
-            socket.to_string(),
-            window_id,
-            keys.iter().map(|k| (*k).to_string()).collect(),
-        ));
-        Ok(())
-    }
-    async fn launch_tab(
-        &self,
-        socket: &str,
-        cwd: &Path,
-        title: Option<&str>,
-        cmd: &[String],
-    ) -> Result<u64, TransportError> {
-        let mut guard = self.next_window_id.lock().unwrap();
-        *guard += 1;
-        let wid = *guard;
-        self.windows.lock().unwrap().push(KittyWindowInfo {
-            socket: socket.to_string(),
-            os_window_id: 1,
-            tab_id: wid,
-            window_id: wid,
-            pid: 7000 + wid as u32,
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            title: Some(title.unwrap_or("worker").to_string()),
-            cmdline: cmd.to_vec(),
-            is_focused: false,
-            os_window_focused: false,
-            tab_focused: false,
-            window_focused: false,
-            foreground_processes: vec![KittyForegroundProcess {
-                pid: 7000 + wid as u32,
-                cmdline: cmd.to_vec(),
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-            }],
-        });
-        Ok(wid)
-    }
-    async fn omp_ipc_request(
-        &self,
-        pid: u32,
-        request: &OmpIpcRequest,
-    ) -> Result<OmpIpcResponse, TransportError> {
-        self.ipc_calls.lock().unwrap().push((pid, request.clone()));
-        Ok(OmpIpcResponse {
-            ok: true,
-            message: Some("ok".into()),
-            models: Some(vec!["anthropic/claude-sonnet-5-5".into()]),
-            error: None,
-        })
     }
 }
 
@@ -463,20 +354,12 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let transport = Arc::new(MockTransport {
-        sockets: vec!["unix:/tmp/kitty-e2e".into()],
-        screen_text: "e2e screen output".into(),
-        ..Default::default()
-    });
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let transport = Arc::new(FakeWorkerBackend::with_screen_text("e2e screen output").with_kitty_spawn());
+    *transport.models.lock().unwrap() = vec!["anthropic/claude-sonnet-5-5".into()];
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
         transport.clone(),
-        DiscoveryPaths {
-            proc_root: dir.path().join("proc"),
-            hypersession_workers_dir: dir.path().join("hs-workers"),
-            session_bridge_dir: dir.path().join("session-bridge"),
-        },
     ));
 
     let el_cfg = ProviderEndpointConfig {
@@ -731,11 +614,11 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert!(
         transport
-            .focused
+            .presented_worker_ids
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, wid)| *wid == w1_ref.kitty_window_id.unwrap())
+            .any(|id| id == &w1_id)
     );
 
     // Multiple waiting Workers on response.done Turn Boundary -> [TURN_BOUNDARY:BRIEFING] keeping focus unchanged.
@@ -902,18 +785,8 @@ async fn hands_free_speech_wakes_voice_bridge_from_standby_without_ptt() {
 
     let backend = EphemeralBackend::start().await;
     let store = Arc::new(Store::open(&db).unwrap());
-    let transport = Arc::new(MockTransport::default());
-    let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("workers"),
-        session_bridge_dir: tmp.path().join("bridge"),
-        proc_root: tmp.path().join("proc"),
-    };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
-        &cfg,
-        store,
-        transport,
-        paths,
-    ));
+    let worker_backend = Arc::new(FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, worker_backend));
 
     let el_cfg = ProviderEndpointConfig {
         provider: VoiceProvider::Elevenlabs,
@@ -1001,17 +874,11 @@ async fn voice_bridge_streams_user_and_assistant_transcript_deltas_live() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&cfg.db_path).unwrap());
-    let transport = Arc::new(MockTransport::default());
-    let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("workers"),
-        session_bridge_dir: tmp.path().join("bridge"),
-        proc_root: tmp.path().join("proc"),
-    };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let worker_backend = Arc::new(FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
-        transport,
-        paths,
+        worker_backend,
     ));
 
     let el_cfg = ProviderEndpointConfig {
