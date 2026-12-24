@@ -15,7 +15,7 @@ use hypersession_cli::tui::{
     KeyAction, SpawnForm, TuiState, handle_key_event, handle_spawn_key_event,
     render_snapshot_with_state,
 };
-use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider, WorkerCli};
+use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider};
 use hypersession_daemon::{
     CreateWorkerParams, DaemonRuntime, RECONCILE_INTERVAL, VoiceBridge, VoiceBridgeConfig,
     send_ctl_request, start_ctl_server,
@@ -269,8 +269,6 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                             tui_state.status_notice =
                                                 Some("Spawn cancelled: empty project".to_string());
                                         } else {
-                                            let cli = WorkerCli::parse(&submitted.cli)
-                                                .unwrap_or(WorkerCli::Omp);
                                             let prompt = if submitted.prompt.trim().is_empty() {
                                                 None
                                             } else {
@@ -278,7 +276,7 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                             };
                                             let params = CreateWorkerParams {
                                                 project,
-                                                cli,
+                                                cli: submitted.cli,
                                                 prompt,
                                                 ..Default::default()
                                             };
@@ -342,6 +340,12 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                                 Some(format!("Acknowledged {wid}"));
                                         }
                                     }
+                                }
+                                KeyAction::ScrollLogUp => {
+                                    tui_state.scroll_log_up(snapshot.messages.len(), 6);
+                                }
+                                KeyAction::ScrollLogDown => {
+                                    tui_state.scroll_log_down(snapshot.messages.len(), 6);
                                 }
                                 KeyAction::PttSpace => {
                                     if snapshot.status.muted || snapshot.status.ptt_active {

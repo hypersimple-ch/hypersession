@@ -194,10 +194,12 @@ async fn answers_matched_option_on_agy_and_omp_and_checks_dismissal() {
     assert!(!res.used_other);
     assert!(!res.used_fallback);
     assert_eq!(res.delivery_method, AnswerDeliveryMethod::OptionKeypress);
-    let agy_keys = agy_transport.sent_keys.lock().unwrap();
-    assert_eq!(agy_keys[0].2, vec!["Down"]);
-    assert_eq!(agy_keys[1].2, vec!["Enter"]);
-    assert!(agy_transport.sent_texts.lock().unwrap().is_empty());
+    {
+        let agy_keys = agy_transport.sent_keys.lock().unwrap();
+        assert_eq!(agy_keys[0].2, vec!["Down"]);
+        assert_eq!(agy_keys[1].2, vec!["Enter"]);
+        assert!(agy_transport.sent_texts.lock().unwrap().is_empty());
+    }
 
     // omp: selects option 3 ("DuckDB analytics") via substring match and verifies screen dismissed.
     let omp_transport = RecordingTransport::new(false, &["Continuing analysis..."]);
@@ -238,23 +240,25 @@ async fn answers_free_text_via_other_option_with_bracketed_paste() {
         AnswerDeliveryMethod::OtherBracketedPaste
     );
 
-    let keys = transport.sent_keys.lock().unwrap();
-    assert_eq!(keys.len(), 5); // 3x Down, Enter (activate Other), Enter (submit free text)
-    assert_eq!(keys[0].2, vec!["Down"]);
-    assert_eq!(keys[1].2, vec!["Down"]);
-    assert_eq!(keys[2].2, vec!["Down"]);
-    assert_eq!(keys[3].2, vec!["Enter"]);
-    assert_eq!(keys[4].2, vec!["Enter"]);
-    let texts = transport.sent_texts.lock().unwrap();
-    assert_eq!(
-        *texts,
-        vec![(
-            "unix:/tmp/kitty-1".to_string(),
-            7,
-            "Use Redis instead".to_string(),
-            true
-        )]
-    );
+    {
+        let keys = transport.sent_keys.lock().unwrap();
+        assert_eq!(keys.len(), 5); // 3x Down, Enter (activate Other), Enter (submit free text)
+        assert_eq!(keys[0].2, vec!["Down"]);
+        assert_eq!(keys[1].2, vec!["Down"]);
+        assert_eq!(keys[2].2, vec!["Down"]);
+        assert_eq!(keys[3].2, vec!["Enter"]);
+        assert_eq!(keys[4].2, vec!["Enter"]);
+        let texts = transport.sent_texts.lock().unwrap();
+        assert_eq!(
+            *texts,
+            vec![(
+                "unix:/tmp/kitty-1".to_string(),
+                7,
+                "Use Redis instead".to_string(),
+                true
+            )]
+        );
+    }
 
     // Without explicit "Other" option, uses implicit trailing "Other" slot (len + 1 = 4).
     let q_no_other = sample_question();
@@ -297,13 +301,15 @@ async fn falls_back_to_escape_and_dispatch_when_question_remains_on_screen() {
         res.delivery_method,
         AnswerDeliveryMethod::EscapeDispatchFallback
     );
-    let keys = agy_transport.sent_keys.lock().unwrap();
-    assert!(keys.iter().any(|k| k.2 == vec!["Escape"]));
-    assert_eq!(keys.last().unwrap().2, vec!["Enter"]);
-    let texts = agy_transport.sent_texts.lock().unwrap();
-    assert_eq!(texts.len(), 1);
-    assert!(texts[0].3);
-    assert!(texts[0].2.contains("PostgreSQL"));
+    {
+        let keys = agy_transport.sent_keys.lock().unwrap();
+        assert!(keys.iter().any(|k| k.2 == vec!["Escape"]));
+        assert_eq!(keys.last().unwrap().2, vec!["Enter"]);
+        let texts = agy_transport.sent_texts.lock().unwrap();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].3);
+        assert!(texts[0].2.contains("PostgreSQL"));
+    }
 
     // omp fallback: Escape over Kitty, then normal dispatch_omp (IPC when available).
     let omp_transport = RecordingTransport::new(

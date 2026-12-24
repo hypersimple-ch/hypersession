@@ -255,7 +255,7 @@ fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
         SpawnKeyOutcome::Continue
     );
-    assert_eq!(form.cli, "agy");
+    assert_eq!(form.cli, WorkerCli::Agy);
     assert_eq!(
         handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
         SpawnKeyOutcome::Continue
@@ -279,6 +279,100 @@ fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
 
     let cancelled = handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(cancelled, SpawnKeyOutcome::Cancel);
+}
+
+#[test]
+fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tui_scroll.db");
+    let sock = dir.path().join("tui_scroll.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    for i in 1..=20 {
+        store
+            .append_orchestrator_message(&OrchestratorMessage {
+                id: format!("m-{i}"),
+                role: OrchestratorRole::Assistant,
+                text: format!("LOG_LINE_{i:02}"),
+                tool_name: None,
+                tool_ok: None,
+                provider: Some(VoiceProvider::Elevenlabs),
+                created_at: format!("2026-12-24T00:00:{i:02}Z"),
+                updated_at: format!("2026-12-24T00:00:{i:02}Z"),
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let mut state = TuiState::default();
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // Defaults to newest entries at the bottom (auto-follow).
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    let bottom = buffer_text(&terminal);
+    assert!(
+        bottom.contains("LOG_LINE_20"),
+        "expected newest line at bottom:\n{bottom}"
+    );
+    assert!(
+        !bottom.contains("LOG_LINE_01"),
+        "expected oldest line scrolled out at bottom:\n{bottom}"
+    );
+
+    // PageUp / '[' scrolls up to reveal earlier messages.
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+        KeyAction::ScrollLogUp
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE)),
+        KeyAction::ScrollLogUp
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+        KeyAction::ScrollLogDown
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)),
+        KeyAction::ScrollLogDown
+    );
+
+    for _ in 0..10 {
+        state.scroll_log_up(20, 6);
+    }
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    let top = buffer_text(&terminal);
+    assert!(
+        top.contains("LOG_LINE_01"),
+        "expected earliest line after scrolling up:\n{top}"
+    );
+    assert!(
+        !top.contains("LOG_LINE_20"),
+        "expected newest line out of view when scrolled to top:\n{top}"
+    );
+
+    // Scrolling back down returns to bottom follow mode.
+    for _ in 0..10 {
+        state.scroll_log_down(20, 6);
+    }
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &runtime.snapshot(), &state))
+        .unwrap();
+    let bottom_again = buffer_text(&terminal);
+    assert!(
+        bottom_again.contains("LOG_LINE_20"),
+        "expected newest line after scrolling back down:\n{bottom_again}"
+    );
 }
 
 struct RecordingTransport {

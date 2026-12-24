@@ -687,11 +687,11 @@ impl RealtimeVoiceEngine {
             return false;
         }
         let elapsed_ms = self.last_activity_at.elapsed().as_millis() as u64;
-        if let Some(delay_ms) = self.activity.next_sleep_delay_ms(0, self.idle_sleep_ms) {
-            if elapsed_ms >= delay_ms {
-                self.sleep().await;
-                return true;
-            }
+        if let Some(delay_ms) = self.activity.next_sleep_delay_ms(0, self.idle_sleep_ms)
+            && elapsed_ms >= delay_ms
+        {
+            self.sleep().await;
+            return true;
         }
         false
     }
@@ -796,13 +796,27 @@ impl RealtimeVoiceEngine {
         ok: bool,
         output: &Value,
     ) -> Result<(), VoiceError> {
+        self.send_tool_output_with_log(call_id, tool_name, ok, output, true)
+            .await
+    }
+
+    pub async fn send_tool_output_with_log(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        ok: bool,
+        output: &Value,
+        persist_log: bool,
+    ) -> Result<(), VoiceError> {
         self.activity.in_flight_tool_calls = self.activity.in_flight_tool_calls.saturating_sub(1);
         self.last_activity_at = Instant::now();
-        let summary = format!(
-            "{tool_name}: {}",
-            serde_json::to_string(output).unwrap_or_default()
-        );
-        self.record_history(OrchestratorRole::Tool, &summary, Some(tool_name), Some(ok));
+        if persist_log {
+            let summary = format!(
+                "{tool_name}: {}",
+                serde_json::to_string(output).unwrap_or_default()
+            );
+            self.record_history(OrchestratorRole::Tool, &summary, Some(tool_name), Some(ok));
+        }
         let conn = self.conn.as_mut().ok_or(VoiceError::NotConnected)?;
         conn.send_tool_output(call_id, output).await
     }
@@ -905,12 +919,12 @@ impl RealtimeVoiceEngine {
                 }
             }
             "response.output_audio.delta" | "response.audio.delta" => {
-                if let Some(b64) = event.get("delta").and_then(Value::as_str) {
-                    if let Ok(pcm16_24k) = BASE64.decode(b64) {
-                        self.activity.output_audio_playing = true;
-                        self.state = VoiceState::Speaking;
-                        out.push(RealtimeEvent::AssistantAudioDelta { pcm16_24k });
-                    }
+                if let Some(b64) = event.get("delta").and_then(Value::as_str)
+                    && let Ok(pcm16_24k) = BASE64.decode(b64)
+                {
+                    self.activity.output_audio_playing = true;
+                    self.state = VoiceState::Speaking;
+                    out.push(RealtimeEvent::AssistantAudioDelta { pcm16_24k });
                 }
             }
             "response.output_audio_transcript.delta"
