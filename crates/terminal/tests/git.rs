@@ -5,8 +5,8 @@ use std::process::Command;
 use hypersession_terminal::git::{
     GitError, GitMetadata, acquire_worktree_from_pool, checkout_new_branch, create_worktree,
     create_worktree_from, get_uncommitted_diff, is_worktree_dirty, list_repo_worktrees,
-    next_worktree_slot_path, remove_worktree, resolve_base_branch, resolve_git_metadata,
-    slugify_branch_name, validate_branch_name, worktree_base_name,
+    next_worktree_slot_path, remove_worktree, reset_worktree_branch, resolve_base_branch,
+    resolve_git_metadata, slugify_branch_name, validate_branch_name, worktree_base_name,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -341,5 +341,73 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
     assert_eq!(
         git(&slot4, &["branch", "--show-current"]).trim(),
         "worker/t3"
+    );
+}
+
+#[test]
+fn reset_worktree_branch_verifies_base_rejects_dirty_and_supports_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("demo");
+    let wt = tmp.path().join("demo-1");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_real_repo(&repo);
+
+    // Create a second local base branch with a distinct file and README content.
+    git(&repo, &["checkout", "-b", "feat/alt-base"]);
+    std::fs::write(repo.join("README.md"), "# alt base\n").unwrap();
+    std::fs::write(repo.join("alt.txt"), "from alt\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "alt base commit"]);
+    git(&repo, &["checkout", "main"]);
+
+    create_worktree_from(&repo, &wt, "worker/initial", Some("refs/heads/main")).unwrap();
+    assert!(!wt.join("alt.txt").exists());
+
+    // Missing base branch fails without changing current branch.
+    let err = reset_worktree_branch(&wt, "worker/initial", "does-not-exist", false).unwrap_err();
+    assert!(matches!(err, GitError::CommandFailed { .. }));
+    assert_eq!(
+        git(&wt, &["branch", "--show-current"]).trim(),
+        "worker/initial"
+    );
+
+    // Clean reset onto feat/alt-base keeping the same branch name.
+    reset_worktree_branch(&wt, "worker/initial", "feat/alt-base", false).unwrap();
+    assert_eq!(
+        git(&wt, &["branch", "--show-current"]).trim(),
+        "worker/initial"
+    );
+    assert!(wt.join("alt.txt").exists());
+
+    // Rename branch during clean reset back to main.
+    reset_worktree_branch(&wt, "worker/renamed", "main", false).unwrap();
+    assert_eq!(
+        git(&wt, &["branch", "--show-current"]).trim(),
+        "worker/renamed"
+    );
+    assert!(!wt.join("alt.txt").exists());
+
+    // Dirty untracked file rejected when force == false.
+    std::fs::write(wt.join("untracked.txt"), "wip\n").unwrap();
+    let err = reset_worktree_branch(&wt, "worker/renamed", "feat/alt-base", false).unwrap_err();
+    assert!(matches!(err, GitError::DirtyWorktree { .. }));
+    assert!(!wt.join("alt.txt").exists());
+    std::fs::remove_file(wt.join("untracked.txt")).unwrap();
+
+    // Dirty unstaged modification rejected when force == false, allowed with force == true.
+    std::fs::write(wt.join("README.md"), "# local dirty edit\n").unwrap();
+    let err = reset_worktree_branch(&wt, "worker/renamed", "feat/alt-base", false).unwrap_err();
+    assert!(matches!(err, GitError::DirtyWorktree { .. }));
+    assert!(!wt.join("alt.txt").exists());
+
+    reset_worktree_branch(&wt, "worker/forced", "feat/alt-base", true).unwrap();
+    assert_eq!(
+        git(&wt, &["branch", "--show-current"]).trim(),
+        "worker/forced"
+    );
+    assert!(wt.join("alt.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "# alt base\n"
     );
 }

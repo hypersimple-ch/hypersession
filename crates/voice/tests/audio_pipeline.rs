@@ -11,8 +11,8 @@ use hypersession_voice::{
     FRAME_48K_SAMPLES, INTERNAL_SAMPLE_RATE, IdleActivityTracker, LocalSpeechDetector,
     PlaybackRingBuffer, REALTIME_SAMPLE_RATE, build_orchestrator_instructions,
     build_turn_boundary_prompt, compute_rms, elevenlabs_orchestrator_tools,
-    f32_to_pcm16_le, format_conversation_history, open_audio_with_fallback, orchestrator_tools,
-    pcm16_le_to_f32, OrchestratorPromptContext,
+    f32_to_pcm16_le, format_conversation_history, gemini_orchestrator_tools,
+    open_audio_with_fallback, orchestrator_tools, pcm16_le_to_f32, OrchestratorPromptContext,
 };
 
 struct SyntheticAudioIo {
@@ -284,9 +284,9 @@ fn local_speech_detector_and_idle_tracker() {
 }
 
 #[test]
-fn orchestrator_prompt_and_13_tool_schemas_match_contracts() {
+fn orchestrator_prompt_and_14_tool_schemas_match_contracts() {
     let tools = orchestrator_tools();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -305,13 +305,26 @@ fn orchestrator_prompt_and_13_tool_schemas_match_contracts() {
         "archive_worker",
         "drain_attention_queue",
         "control_worker_cli",
+        "reset_worker_branch",
     ] {
         assert!(names.contains(&expected), "missing tool schema {expected}");
     }
 
     let el_tools = elevenlabs_orchestrator_tools();
-    assert_eq!(el_tools.len(), 13);
+    assert_eq!(el_tools.len(), 14);
     assert!(el_tools.iter().all(|t| t["response_timeout_secs"] == 60));
+
+    let gemini_tools = gemini_orchestrator_tools();
+    let gemini_decls = gemini_tools[0]["functionDeclarations"].as_array().unwrap();
+    assert_eq!(gemini_decls.len(), 14);
+    let reset_decl = gemini_decls
+        .iter()
+        .find(|d| d["name"] == "reset_worker_branch")
+        .expect("missing reset_worker_branch in gemini tool schema");
+    assert_eq!(
+        reset_decl["parameters"]["required"],
+        serde_json::json!(["baseBranch"])
+    );
 
     let worker = Worker {
         id: "w-1".into(),

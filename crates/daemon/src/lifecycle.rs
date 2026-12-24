@@ -7,8 +7,9 @@ use hypersession_core::{
     discover_projects, resolve_project,
 };
 use hypersession_terminal::{
-    DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, acquire_worktree_from_pool, get_uncommitted_diff,
-    remove_worktree, slugify_branch_name, validate_branch_name,
+    CliControlAction, DEFAULT_DIFF_MAX_BYTES, OmpIpcRequest, acquire_worktree_from_pool,
+    get_uncommitted_diff, remove_worktree, reset_worktree_branch, slugify_branch_name,
+    validate_branch_name,
 };
 use uuid::Uuid;
 
@@ -364,5 +365,45 @@ impl DaemonRuntime {
         }
         self.notify_changed();
         Ok(archived)
+    }
+
+    /// Recreates a Worker's branch on its existing worktree from a different local base branch
+    /// via `git checkout [-f] -B <branch> <base_branch>`, updates `branch_name` in SQLite,
+    /// dispatches `/clear` (`CliControlAction::Clear`), and notifies runtime subscribers.
+    /// Refuses dirty worktrees unless `force` is true without modifying git state or clearing.
+    pub async fn reset_worker_branch(
+        &self,
+        worker_id: Option<&str>,
+        base_branch: &str,
+        branch_name: Option<&str>,
+        force: bool,
+    ) -> Result<Worker, DaemonError> {
+        let mut worker = self.resolve_target_worker(worker_id)?;
+        let target_path = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+        let branch = branch_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                worker
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("worker/{}", slugify_branch_name(&worker.name)));
+
+        reset_worktree_branch(target_path, &branch, base_branch, force)?;
+
+        worker.branch_name = Some(branch);
+        worker.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_worker(&worker)?;
+        self.notify_changed();
+
+        self.control_worker_cli(Some(&worker.id), CliControlAction::Clear)
+            .await?;
+
+        Ok(worker)
     }
 }
