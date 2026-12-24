@@ -215,11 +215,19 @@ fn config_falls_back_to_provider_with_api_key() {
     google_env.insert("VOICE_PROVIDER".into(), "gemini".into());
     google_env.insert("GEMINI_LANGUAGE".into(), "fr-FR".into());
     google_env.insert("GEMINI_THINKING_LEVEL".into(), "low".into());
+    google_env.insert(
+        "GEMINI_CUSTOM_VOCABULARY".into(),
+        " Kubernetes , PostgreSQL, , Kubernetes , FastAPI ".into(),
+    );
     let google_cfg = AppConfig::from_map(&google_env).unwrap();
     assert_eq!(google_cfg.voice_provider, VoiceProvider::Gemini);
     assert_eq!(google_cfg.gemini_api_key.as_deref(), Some("g-fallback"));
     assert_eq!(google_cfg.gemini_language.as_deref(), Some("fr-FR"));
     assert_eq!(google_cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(
+        google_cfg.gemini_custom_vocabulary,
+        vec!["Kubernetes", "PostgreSQL", "FastAPI"]
+    );
 
     assert_eq!(VoiceProvider::Elevenlabs.other(), VoiceProvider::Openai);
     assert_eq!(VoiceProvider::Openai.other(), VoiceProvider::Gemini);

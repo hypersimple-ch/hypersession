@@ -781,6 +781,7 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "gemini_live_voice",
         "gemini_language",
         "gemini_thinking_level",
+        "gemini_custom_vocabulary",
         "gemini_api_base_url",
         "summarizer_api_url",
         "summarizer_model",
@@ -964,4 +965,123 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
         "unexpected notice2: {notice2}"
     );
     assert_eq!(saved2.gemini_live_voice, "Aoede");
+}
+
+#[test]
+fn settings_custom_vocabulary_editor_supports_add_edit_delete_and_validation() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let type_str = |s: &mut SettingsState, text: &str| {
+        for ch in text.chars() {
+            assert_eq!(
+                handle_settings_key_event(s, key(KeyCode::Char(ch))),
+                SettingsKeyOutcome::Continue
+            );
+        }
+    };
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        while s.selected_field() != target {
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/t.db"), PathBuf::from("/tmp/t.sock"));
+    cfg.gemini_custom_vocabulary = vec!["Kubernetes".into(), "FastAPI".into()];
+    let mut state = SettingsState::new(cfg);
+
+    // Open the custom vocabulary sub-editor
+    jump_to(&mut state, SettingsField::GeminiCustomVocabulary);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    assert!(state.is_vocab_editor_open());
+
+    // Render modal to confirm it displays existing terms
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            hypersession_tui::render_settings_screen(frame, area, &state);
+        })
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("Custom Vocabulary (2)"));
+    assert!(rendered.contains("Kubernetes"));
+    assert!(rendered.contains("FastAPI"));
+
+    // Add a new term
+    handle_settings_key_event(&mut state, key(KeyCode::Char('a')));
+    assert!(state.is_vocab_typing());
+    type_str(&mut state, "Hypersession");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(!state.is_vocab_typing());
+    assert_eq!(
+        state.vocab_editor.as_ref().unwrap().items,
+        vec!["Kubernetes", "FastAPI", "Hypersession"]
+    );
+
+    // Reject duplicate term
+    handle_settings_key_event(&mut state, key(KeyCode::Char('a')));
+    type_str(&mut state, "Kubernetes");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(state.is_vocab_typing());
+    assert!(
+        state
+            .vocab_editor
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("already exists")
+    );
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+
+    // Reject comma in term
+    handle_settings_key_event(&mut state, key(KeyCode::Char('a')));
+    type_str(&mut state, "a,b");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(state.is_vocab_typing());
+    assert!(
+        state
+            .vocab_editor
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("comma")
+    );
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+
+    // Edit the selected term ("Hypersession" -> "HyperSession")
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    handle_settings_key_event(&mut state, ctrl('u'));
+    type_str(&mut state, "HyperSession");
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        state.vocab_editor.as_ref().unwrap().items,
+        vec!["Kubernetes", "FastAPI", "HyperSession"]
+    );
+
+    // Navigate up to "FastAPI" and delete it
+    handle_settings_key_event(&mut state, key(KeyCode::Char('k')));
+    handle_settings_key_event(&mut state, key(KeyCode::Char('d')));
+    assert_eq!(
+        state.vocab_editor.as_ref().unwrap().items,
+        vec!["Kubernetes", "HyperSession"]
+    );
+
+    // Apply back to settings config with Enter
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(!state.is_vocab_editor_open());
+    assert_eq!(
+        state.config.gemini_custom_vocabulary,
+        vec!["Kubernetes", "HyperSession"]
+    );
+
+    // Save notice mentions reconnect/restart
+    let notice = state.save_notice();
+    assert!(
+        notice.contains("reconnect") || notice.contains("restart"),
+        "unexpected notice: {notice}"
+    );
 }

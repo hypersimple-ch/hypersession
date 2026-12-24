@@ -1,7 +1,7 @@
 pub mod settings;
 pub use crate::settings::{
-    SettingsField, SettingsKeyOutcome, SettingsSection, SettingsState, handle_settings_key_event,
-    render_settings_screen,
+    SettingsField, SettingsKeyOutcome, SettingsSection, SettingsState, VocabEditMode,
+    VocabEditorState, handle_settings_key_event, render_settings_screen,
 };
 
 use std::io;
@@ -539,7 +539,35 @@ pub fn render_snapshot_with_state(
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let line = if let Some(settings) = &state.settings {
-        if settings.is_editing() {
+        if settings.is_vocab_typing() {
+            Line::from(vec![
+                hint_key(" Enter"),
+                hint_desc(":confirm term "),
+                hint_key("Ctrl+U"),
+                hint_desc(":clear "),
+                hint_key("Ctrl+S"),
+                hint_desc(":save "),
+                hint_key("Esc"),
+                hint_desc(":cancel input"),
+            ])
+        } else if settings.is_vocab_editor_open() {
+            Line::from(vec![
+                hint_key(" j/k"),
+                hint_desc(":nav "),
+                hint_key("a"),
+                hint_desc(":add "),
+                hint_key("e"),
+                hint_desc(":edit "),
+                hint_key("d"),
+                hint_desc(":delete "),
+                hint_key("Enter"),
+                hint_desc(":apply "),
+                hint_key("Ctrl+S"),
+                hint_desc(":save "),
+                hint_key("Esc"),
+                hint_desc(":cancel"),
+            ])
+        } else if settings.is_editing() {
             Line::from(vec![
                 hint_key(" Enter"),
                 hint_desc(":apply "),

@@ -346,6 +346,7 @@ fn build_models(
             language: Some("en".into()),
             speed: 1.0,
             thinking_level: None,
+            custom_vocabulary: Vec::new(),
             openai_direct_bearer: false,
         })),
     );
@@ -361,6 +362,7 @@ fn build_models(
             language: None,
             speed: 1.1,
             thinking_level: None,
+            custom_vocabulary: Vec::new(),
             openai_direct_bearer: false,
         })),
     );

@@ -57,6 +57,7 @@ pub struct AppConfig {
     pub gemini_live_voice: String,
     pub gemini_language: Option<String>,
     pub gemini_thinking_level: Option<String>,
+    pub gemini_custom_vocabulary: Vec<String>,
     pub gemini_api_base_url: String,
     pub summarizer_api_url: String,
     pub summarizer_api_key: Option<String>,
@@ -195,6 +196,9 @@ impl AppConfig {
             None => DEFAULT_WORKER_CLI,
         };
         let default_worker_model = get("DEFAULT_WORKER_MODEL");
+        let gemini_custom_vocabulary = get("GEMINI_CUSTOM_VOCABULARY")
+            .map(|raw| parse_custom_vocabulary(&raw))
+            .unwrap_or_default();
 
         Ok(Self {
             db_path,
@@ -222,6 +226,7 @@ impl AppConfig {
                 .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string()),
             gemini_language: get("GEMINI_LANGUAGE"),
             gemini_thinking_level: get("GEMINI_THINKING_LEVEL"),
+            gemini_custom_vocabulary,
             gemini_api_base_url: get("GEMINI_API_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_GEMINI_API_BASE_URL.to_string()),
             summarizer_api_url: get("SUMMARIZER_API_URL")
@@ -254,6 +259,7 @@ impl AppConfig {
             gemini_live_voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
             gemini_language: None,
             gemini_thinking_level: None,
+            gemini_custom_vocabulary: Vec::new(),
             gemini_api_base_url: DEFAULT_GEMINI_API_BASE_URL.to_string(),
             summarizer_api_url: DEFAULT_SUMMARIZER_API_URL.to_string(),
             summarizer_api_key: None,
@@ -273,6 +279,7 @@ impl AppConfig {
             .map(|p| p.to_string_lossy())
             .collect::<Vec<_>>()
             .join(",");
+        let gemini_custom_vocab_joined = self.gemini_custom_vocabulary.join(",");
         let clean = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -317,6 +324,10 @@ impl AppConfig {
             ("gemini_live_voice", Some(self.gemini_live_voice.clone())),
             ("gemini_language", clean(&self.gemini_language)),
             ("gemini_thinking_level", clean(&self.gemini_thinking_level)),
+            (
+                "gemini_custom_vocabulary",
+                Some(gemini_custom_vocab_joined),
+            ),
             (
                 "gemini_api_base_url",
                 Some(self.gemini_api_base_url.clone()),
@@ -407,6 +418,12 @@ impl AppConfig {
         }
         if entries.contains_key("gemini_thinking_level") {
             cfg.gemini_thinking_level = opt("gemini_thinking_level");
+        }
+        if let Some(raw_opt) = entries.get("gemini_custom_vocabulary") {
+            cfg.gemini_custom_vocabulary = raw_opt
+                .as_deref()
+                .map(parse_custom_vocabulary)
+                .unwrap_or_default();
         }
         if let Some(v) = opt("gemini_api_base_url") {
             cfg.gemini_api_base_url = v;
@@ -502,6 +519,19 @@ pub fn parse_project_roots(raw: &str) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(expand_tilde)
         .collect()
+}
+
+/// Parses a comma- or newline-separated list of Gemini `customVocabulary` terms,
+/// trimming whitespace, dropping empty entries, and deduplicating while preserving order.
+pub fn parse_custom_vocabulary(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for part in raw.split([',', '\n']) {
+        let term = part.trim();
+        if !term.is_empty() && !terms.iter().any(|existing: &String| existing == term) {
+            terms.push(term.to_string());
+        }
+    }
+    terms
 }
 
 /// Resolves the default SQLite database path:

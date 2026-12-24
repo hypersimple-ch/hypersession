@@ -1,5 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hypersession_core::config::{MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_project_roots};
+use hypersession_core::config::{
+    MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots,
+};
 use hypersession_core::{AppConfig, WorkerCli};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -46,6 +48,7 @@ pub enum SettingsField {
     GeminiLiveVoice,
     GeminiLanguage,
     GeminiThinkingLevel,
+    GeminiCustomVocabulary,
     GeminiApiBaseUrl,
     SummarizerApiUrl,
     SummarizerModel,
@@ -73,6 +76,7 @@ impl SettingsField {
         Self::GeminiLiveVoice,
         Self::GeminiLanguage,
         Self::GeminiThinkingLevel,
+        Self::GeminiCustomVocabulary,
         Self::GeminiApiBaseUrl,
         Self::SummarizerApiUrl,
         Self::SummarizerModel,
@@ -99,6 +103,7 @@ impl SettingsField {
             | Self::GeminiLiveVoice
             | Self::GeminiLanguage
             | Self::GeminiThinkingLevel
+            | Self::GeminiCustomVocabulary
             | Self::GeminiApiBaseUrl => SettingsSection::Voice,
             Self::SummarizerApiUrl | Self::SummarizerModel => SettingsSection::Summarizer,
             Self::ElevenlabsApiKey
@@ -126,6 +131,7 @@ impl SettingsField {
             Self::GeminiLiveVoice => "gemini_live_voice",
             Self::GeminiLanguage => "gemini_language",
             Self::GeminiThinkingLevel => "gemini_thinking_level",
+            Self::GeminiCustomVocabulary => "gemini_custom_vocabulary",
             Self::GeminiApiBaseUrl => "gemini_api_base_url",
             Self::SummarizerApiUrl => "summarizer_api_url",
             Self::SummarizerModel => "summarizer_model",
@@ -140,6 +146,10 @@ impl SettingsField {
         matches!(self, Self::DefaultWorkerCli | Self::VoiceProvider)
     }
 
+    pub fn is_list(self) -> bool {
+        matches!(self, Self::GeminiCustomVocabulary)
+    }
+
     pub fn is_secret(self) -> bool {
         matches!(
             self,
@@ -151,12 +161,139 @@ impl SettingsField {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VocabEditMode {
+    Add(String),
+    Edit { index: usize, buffer: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabEditorState {
+    pub items: Vec<String>,
+    pub selected: usize,
+    pub editing: Option<VocabEditMode>,
+    pub error: Option<String>,
+}
+
+impl VocabEditorState {
+    pub fn new(items: Vec<String>) -> Self {
+        Self {
+            items,
+            selected: 0,
+            editing: None,
+            error: None,
+        }
+    }
+
+    pub fn is_typing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    pub fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.items.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn start_add(&mut self) {
+        self.error = None;
+        self.editing = Some(VocabEditMode::Add(String::new()));
+    }
+
+    pub fn start_edit(&mut self) {
+        self.error = None;
+        if let Some(current) = self.items.get(self.selected) {
+            self.editing = Some(VocabEditMode::Edit {
+                index: self.selected,
+                buffer: current.clone(),
+            });
+        } else {
+            self.start_add();
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        self.error = None;
+        if self.selected < self.items.len() {
+            self.items.remove(self.selected);
+            if self.selected >= self.items.len() && self.selected > 0 {
+                self.selected -= 1;
+            }
+        }
+    }
+
+    pub fn commit_input(&mut self) -> Result<(), String> {
+        let Some(mode) = self.editing.take() else {
+            return Ok(());
+        };
+        let (edit_index, raw) = match &mode {
+            VocabEditMode::Add(buf) => (None, buf.as_str()),
+            VocabEditMode::Edit { index, buffer } => (Some(*index), buffer.as_str()),
+        };
+        let term = raw.trim();
+        if term.is_empty() {
+            self.editing = Some(mode);
+            let err = "term cannot be empty".to_string();
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        if term.contains(',') || term.contains('\n') {
+            self.editing = Some(mode);
+            let err = "term cannot contain commas or newlines".to_string();
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        let duplicate = self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| Some(i) != edit_index && existing == term);
+        if duplicate {
+            let err = format!("term '{term}' already exists");
+            self.editing = Some(mode);
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        match edit_index {
+            None => {
+                self.items.push(term.to_string());
+                self.selected = self.items.len() - 1;
+            }
+            Some(idx) if idx < self.items.len() => {
+                self.items[idx] = term.to_string();
+                self.selected = idx;
+            }
+            Some(_) => {
+                self.items.push(term.to_string());
+                self.selected = self.items.len() - 1;
+            }
+        }
+        self.error = None;
+        Ok(())
+    }
+
+    fn buffer_mut(&mut self) -> Option<&mut String> {
+        match self.editing.as_mut() {
+            Some(VocabEditMode::Add(buf)) => Some(buf),
+            Some(VocabEditMode::Edit { buffer, .. }) => Some(buffer),
+            None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsState {
     pub config: AppConfig,
     original: AppConfig,
     pub selected_index: usize,
     pub editing: Option<String>,
+    pub vocab_editor: Option<VocabEditorState>,
     pub scroll_offset: usize,
     pub error: Option<String>,
 }
@@ -168,6 +305,7 @@ impl SettingsState {
             config,
             selected_index: 0,
             editing: None,
+            vocab_editor: None,
             scroll_offset: 0,
             error: None,
         }
@@ -179,7 +317,24 @@ impl SettingsState {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.vocab_editor.is_some()
+    }
+
+    pub fn is_vocab_editor_open(&self) -> bool {
+        self.vocab_editor.is_some()
+    }
+
+    pub fn is_vocab_typing(&self) -> bool {
+        self.vocab_editor
+            .as_ref()
+            .is_some_and(VocabEditorState::is_typing)
+    }
+
+    pub fn open_vocab_editor(&mut self) {
+        self.error = None;
+        self.vocab_editor = Some(VocabEditorState::new(
+            self.config.gemini_custom_vocabulary.clone(),
+        ));
     }
 
     pub fn move_up(&mut self) {
@@ -224,6 +379,7 @@ impl SettingsState {
             SettingsField::GeminiThinkingLevel => {
                 self.config.gemini_thinking_level.clone().unwrap_or_default()
             }
+            SettingsField::GeminiCustomVocabulary => self.config.gemini_custom_vocabulary.join(", "),
             SettingsField::GeminiApiBaseUrl => self.config.gemini_api_base_url.clone(),
             SettingsField::SummarizerApiUrl => self.config.summarizer_api_url.clone(),
             SettingsField::SummarizerModel => self.config.summarizer_model.clone(),
@@ -343,6 +499,9 @@ impl SettingsState {
             SettingsField::GeminiThinkingLevel => {
                 self.config.gemini_thinking_level = opt;
             }
+            SettingsField::GeminiCustomVocabulary => {
+                self.config.gemini_custom_vocabulary = parse_custom_vocabulary(trimmed);
+            }
             SettingsField::GeminiApiBaseUrl => {
                 if let Some(v) = opt {
                     self.config.gemini_api_base_url = v;
@@ -395,6 +554,7 @@ impl SettingsState {
             || self.config.gemini_live_voice != self.original.gemini_live_voice
             || self.config.gemini_language != self.original.gemini_language
             || self.config.gemini_thinking_level != self.original.gemini_thinking_level
+            || self.config.gemini_custom_vocabulary != self.original.gemini_custom_vocabulary
             || self.config.gemini_api_base_url != self.original.gemini_api_base_url
             || self.config.summarizer_api_url != self.original.summarizer_api_url
             || self.config.summarizer_api_key != self.original.summarizer_api_key
@@ -423,6 +583,99 @@ pub enum SettingsKeyOutcome {
 }
 
 pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> SettingsKeyOutcome {
+    if let Some(editor) = state.vocab_editor.as_mut() {
+        if editor.is_typing() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                    if editor.commit_input().is_err() {
+                        return SettingsKeyOutcome::Continue;
+                    }
+                    let items = state.vocab_editor.take().expect("vocab editor open").items;
+                    state.config.gemini_custom_vocabulary = items;
+                    state.error = None;
+                    let notice = state.save_notice();
+                    return SettingsKeyOutcome::Save(state.config.clone(), notice);
+                }
+                (KeyCode::Esc, _) => {
+                    editor.editing = None;
+                    editor.error = None;
+                    return SettingsKeyOutcome::Continue;
+                }
+                (KeyCode::Enter, _) => {
+                    let _ = editor.commit_input();
+                    return SettingsKeyOutcome::Continue;
+                }
+                (KeyCode::Backspace, _) => {
+                    if let Some(buf) = editor.buffer_mut() {
+                        buf.pop();
+                    }
+                    return SettingsKeyOutcome::Continue;
+                }
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                    if let Some(buf) = editor.buffer_mut() {
+                        buf.clear();
+                    }
+                    return SettingsKeyOutcome::Continue;
+                }
+                (KeyCode::Char(c), m) if m == KeyModifiers::NONE || m == KeyModifiers::SHIFT => {
+                    if let Some(buf) = editor.buffer_mut() {
+                        buf.push(c);
+                    }
+                    return SettingsKeyOutcome::Continue;
+                }
+                _ => return SettingsKeyOutcome::Continue,
+            }
+        }
+
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                state.vocab_editor = None;
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                let items = state.vocab_editor.take().expect("vocab editor open").items;
+                state.config.gemini_custom_vocabulary = items;
+                state.error = None;
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                let items = state.vocab_editor.take().expect("vocab editor open").items;
+                state.config.gemini_custom_vocabulary = items;
+                state.error = None;
+                let notice = state.save_notice();
+                return SettingsKeyOutcome::Save(state.config.clone(), notice);
+            }
+            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                editor.error = None;
+                editor.move_up();
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                editor.error = None;
+                editor.move_down();
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Char('a'), KeyModifiers::NONE)
+            | (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                editor.start_add();
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Char('e'), KeyModifiers::NONE)
+            | (KeyCode::Char('i'), KeyModifiers::NONE)
+            | (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                editor.start_edit();
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::Char('d'), KeyModifiers::NONE)
+            | (KeyCode::Backspace, _)
+            | (KeyCode::Delete, _) => {
+                editor.delete_selected();
+                return SettingsKeyOutcome::Continue;
+            }
+            _ => return SettingsKeyOutcome::Continue,
+        }
+    }
+
     if state.editing.is_some() {
         match (key.code, key.modifiers) {
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
@@ -501,6 +754,8 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
             state.error = None;
             if field.is_enum() {
                 state.toggle_enum(field);
+            } else if field.is_list() && key.code == KeyCode::Char(' ') {
+                state.open_vocab_editor();
             } else if key.code == KeyCode::Char(' ') {
                 state.editing = Some(state.field_raw_value(field));
             }
@@ -511,6 +766,8 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
             state.error = None;
             if field.is_enum() {
                 state.toggle_enum(field);
+            } else if field.is_list() {
+                state.open_vocab_editor();
             } else {
                 state.editing = Some(state.field_raw_value(field));
             }
@@ -581,6 +838,11 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
                 "  (Space: cycle)",
                 Style::default().fg(Color::DarkGray),
             ));
+        } else if is_selected && field.is_list() {
+            spans.push(Span::styled(
+                "  (Space/e: manage)",
+                Style::default().fg(Color::DarkGray),
+            ));
         }
 
         lines.push(Line::from(spans));
@@ -624,4 +886,116 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
 
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)).block(block), area);
+
+    if let Some(editor) = &state.vocab_editor {
+        render_vocab_editor(frame, area, editor);
+    }
+}
+
+fn render_vocab_editor(frame: &mut Frame<'_>, area: Rect, editor: &VocabEditorState) {
+    let modal_w = area.width.saturating_sub(8).clamp(32, 64);
+    let desired_h = (editor.items.len() as u16).saturating_add(7);
+    let modal_h = area.height.saturating_sub(2).clamp(8, desired_h.max(10));
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if editor.items.is_empty() && !matches!(editor.editing, Some(VocabEditMode::Add(_))) {
+        lines.push(Line::from(Span::styled(
+            "  (no terms yet — press 'a' to add)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for (idx, item) in editor.items.iter().enumerate() {
+            let is_selected = idx == editor.selected && editor.editing.is_none();
+            if let Some(VocabEditMode::Edit { index, buffer }) = &editor.editing
+                && *index == idx
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "▸ ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        buffer.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Indexed(236))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("▌", Style::default().fg(Color::Cyan)),
+                ]));
+            } else {
+                let prefix = if is_selected { "▸ " } else { "  " };
+                let style = if is_selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(format!("{prefix}{item}"), style)));
+            }
+        }
+    }
+
+    if let Some(VocabEditMode::Add(buffer)) = &editor.editing {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "+ ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                buffer.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Indexed(236))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▌", Style::default().fg(Color::Green)),
+        ]));
+    }
+
+    if let Some(err) = &editor.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ✗ {err}"),
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let inner_height = modal.height.saturating_sub(2) as usize;
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(inner_height);
+    let focus_idx = match &editor.editing {
+        Some(VocabEditMode::Add(_)) => total_lines.saturating_sub(1),
+        Some(VocabEditMode::Edit { index, .. }) => *index,
+        None => editor.selected,
+    };
+    let scroll_y = focus_idx
+        .saturating_add(1)
+        .saturating_sub(inner_height)
+        .min(max_scroll) as u16;
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" Custom Vocabulary ({}) ", editor.items.len()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    frame.render_widget(Clear, modal);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)).block(block), modal);
 }
