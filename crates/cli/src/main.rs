@@ -11,9 +11,14 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
-use hypersession_cli::tui::{KeyAction, handle_key_event, render_snapshot};
+use hypersession_cli::tui::{
+    KeyAction, TuiState, handle_key_event, render_snapshot_with_state,
+};
 use hypersession_core::{AppConfig, CtlRequest, CtlResponse, Store, VoiceProvider};
-use hypersession_daemon::{DaemonRuntime, send_ctl_request, start_ctl_server};
+use hypersession_daemon::{
+    DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
+};
+use hypersession_terminal::{InstallOptions, install};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -135,7 +140,14 @@ async fn main() -> Result<()> {
             bail!("`hypersession hook {source}` is not implemented yet (scheduled for issue #5)");
         }
         Some(Commands::Install) => {
-            bail!("`hypersession install` is not implemented yet (scheduled for issues #5/#6)");
+            let opts = InstallOptions::default_options(None)
+                .map_err(|err| anyhow::anyhow!(err))?;
+            let report = install(&opts).map_err(|err| anyhow::anyhow!(err))?;
+            println!("Updated agy hooks: {}", report.hooks_path.display());
+            println!("Installed omp extension: {}", report.omp_extension_path.display());
+            println!("\n{}", report.kitty_snippets);
+            println!("\n{}", report.compositor_snippets);
+            Ok(())
         }
         None => run_daemon(config, cli.headless).await,
     }
@@ -147,6 +159,7 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
             .with_context(|| format!("failed to open SQLite DB at {}", config.db_path.display()))?,
     );
     let runtime = Arc::new(DaemonRuntime::new(&config, store));
+    let reconcile = runtime.spawn_reconcile_loop(RECONCILE_INTERVAL);
     let server = start_ctl_server(config.socket_path.clone(), runtime.clone())
         .await
         .map_err(|err| anyhow::anyhow!(err))?;
@@ -166,6 +179,7 @@ async fn run_daemon(config: AppConfig, headless: bool) -> Result<()> {
     };
 
     server.shutdown().await;
+    reconcile.shutdown().await;
     if let Err(err) = &res {
         error!(%err, "hypersession exited with error");
     }
@@ -198,11 +212,13 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
     let mut rev_rx = runtime.subscribe();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tui_state = TuiState::default();
 
     let res: Result<()> = async {
         loop {
             let snapshot = runtime.snapshot();
-            terminal.draw(|frame| render_snapshot(frame, &snapshot))?;
+            tui_state.clamp(snapshot.workers.len());
+            terminal.draw(|frame| render_snapshot_with_state(frame, &snapshot, &tui_state))?;
 
             tokio::select! {
                 _ = sigint.recv() => break,
@@ -213,6 +229,19 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                     match maybe_ev {
                         Some(Ok(Event::Key(key))) => match handle_key_event(key) {
                             KeyAction::Quit => break,
+                            KeyAction::SelectPrevWorker => {
+                                tui_state.move_up(snapshot.workers.len());
+                            }
+                            KeyAction::SelectNextWorker => {
+                                tui_state.move_down(snapshot.workers.len());
+                            }
+                            KeyAction::FocusSelectedWorker => {
+                                if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
+                                    && let Err(err) = runtime.switch_focus(worker_id).await
+                                {
+                                    error!(%err, worker_id, "failed to switch focus from TUI");
+                                }
+                            }
                             KeyAction::Ctl(req) => {
                                 runtime.handle_request(req);
                             }

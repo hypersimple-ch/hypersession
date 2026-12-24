@@ -1,0 +1,500 @@
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+type WorkerCli = "omp";
+type DeliverAs = "steer" | "followUp";
+
+interface WorkerDescriptor {
+  cli: WorkerCli;
+  pid: number;
+  proc_start_time?: number;
+  session_id?: string;
+  title?: string;
+  cwd: string;
+  kitty_socket?: string;
+  kitty_window_id?: number;
+  state: "idle" | "working" | "waiting";
+  ipc_socket: string;
+  updated_at: string;
+}
+
+interface IpcRequest {
+  id?: string;
+  action: "dispatch" | "cancel" | "set_model" | "set_effort" | "compact" | "list_models";
+  text?: string;
+  mode?: "steer" | "queue" | "interrupt";
+  model?: string;
+  effort?: string;
+  instructions?: string;
+}
+
+interface IpcResponse {
+  id?: string;
+  ok: boolean;
+  message?: string;
+  models?: string[];
+  error?: string;
+}
+
+// ExtensionAPI/ExtensionContext are intentionally structural because host `omp`
+// is distributed as a standalone ELF binary without an on-disk `.d.ts` package.
+interface ExtensionContext {
+  cwd?: string;
+  isIdle?: () => boolean;
+  abort?: () => void;
+  compact?: (options?: { customInstructions?: string }) => Promise<void> | void;
+  getModel?: () => { id?: string; provider?: string } | undefined;
+  modelRegistry?: {
+    getAvailable?: () => Array<Record<string, unknown>>;
+    getAll?: () => Array<Record<string, unknown>>;
+  };
+  sessionManager?: {
+    getSessionId?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
+  };
+}
+
+interface ExtensionAPI {
+  on: (event: string, handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown) => void;
+  sendUserMessage?: (
+    content: string,
+    options?: { deliverAs?: DeliverAs; attribution?: string },
+  ) => Promise<void> | void;
+  setModel?: (model: unknown) => Promise<boolean> | boolean;
+  setThinkingLevel?: (level: string) => void;
+  getThinkingLevel?: () => string | undefined;
+  getSessionName?: () => string | undefined;
+  logger?: {
+    debug?: (msg: string, meta?: Record<string, unknown>) => void;
+    warn?: (msg: string, meta?: Record<string, unknown>) => void;
+  };
+}
+
+let rootSessionRegistered = false;
+
+function readProcStartTime(pid: number): number | undefined {
+  try {
+    const stat = require("node:fs").readFileSync(`/proc/${pid}/stat`, "utf8") as string;
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen === -1) return undefined;
+    const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+    const raw = fields[19];
+    if (!raw) return undefined;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hypersessionStateDir(): string {
+  const xdg = process.env.XDG_STATE_HOME?.trim();
+  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".local", "state");
+  return join(base, "hypersession");
+}
+
+function hypersessionControlSocket(): string {
+  const explicit = process.env.HYPERSESSION_SOCKET?.trim();
+  if (explicit && explicit.length > 0) return explicit;
+  const runtime = process.env.XDG_RUNTIME_DIR?.trim();
+  if (runtime && runtime.length > 0) return join(runtime, "hypersession.sock");
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return `/tmp/hypersession-${uid}.sock`;
+}
+
+function ompIpcSocketPath(pid: number): string {
+  const runtime = process.env.XDG_RUNTIME_DIR?.trim();
+  const base = runtime && runtime.length > 0 ? runtime : "/tmp";
+  return join(base, `hypersession-omp-${pid}.sock`);
+}
+
+function descriptorPath(pid: number): string {
+  return join(hypersessionStateDir(), "workers", `${pid}.json`);
+}
+
+function writeDescriptor(desc: WorkerDescriptor): void {
+  const dir = join(hypersessionStateDir(), "workers");
+  mkdirSync(dir, { recursive: true });
+  const target = descriptorPath(desc.pid);
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(desc, null, 2) + "\n", "utf8");
+  renameSync(tmp, target);
+}
+
+function removeDescriptor(pid: number): void {
+  try {
+    unlinkSync(descriptorPath(pid));
+  } catch {
+    // ignore missing descriptor
+  }
+}
+
+function removeSocket(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // ignore missing socket
+  }
+}
+
+function emitWorkerEvent(event: Record<string, unknown>): void {
+  const sockPath = hypersessionControlSocket();
+  const payload = JSON.stringify({ type: "worker_event", event }) + "\n";
+  try {
+    const client: Socket = createConnection(sockPath);
+    client.setTimeout(500);
+    client.on("connect", () => {
+      client.write(payload);
+      client.end();
+    });
+    client.on("timeout", () => client.destroy());
+    client.on("error", () => {
+      // Daemon offline is expected when Hypersession is not running.
+    });
+  } catch {
+    // Never disrupt host omp session.
+  }
+}
+
+function listAvailableModels(ctx: ExtensionContext | null): string[] {
+  if (!ctx?.modelRegistry) return [];
+  const raw =
+    typeof ctx.modelRegistry.getAvailable === "function"
+      ? ctx.modelRegistry.getAvailable()
+      : typeof ctx.modelRegistry.getAll === "function"
+        ? ctx.modelRegistry.getAll()
+        : [];
+  const ids = new Set<string>();
+  for (const item of raw ?? []) {
+    if (!item || typeof item !== "object") continue;
+    const provider = typeof item.provider === "string" ? item.provider : undefined;
+    const id = typeof item.id === "string" ? item.id : undefined;
+    if (provider && id) {
+      ids.add(`${provider}/${id}`);
+    } else if (id) {
+      ids.add(id);
+    }
+  }
+  return Array.from(ids);
+}
+
+function findModelObject(ctx: ExtensionContext | null, requested: string): unknown {
+  if (!ctx?.modelRegistry) return requested;
+  const raw =
+    typeof ctx.modelRegistry.getAvailable === "function"
+      ? ctx.modelRegistry.getAvailable()
+      : typeof ctx.modelRegistry.getAll === "function"
+        ? ctx.modelRegistry.getAll()
+        : [];
+  const needle = requested.trim().toLowerCase();
+  for (const item of raw ?? []) {
+    if (!item || typeof item !== "object") continue;
+    const provider = typeof item.provider === "string" ? item.provider : "";
+    const id = typeof item.id === "string" ? item.id : "";
+    const full = provider && id ? `${provider}/${id}` : id;
+    if (full.toLowerCase() === needle || id.toLowerCase() === needle) {
+      return item;
+    }
+  }
+  return requested;
+}
+
+function parseKittyWindowId(): number | undefined {
+  const raw = process.env.KITTY_WINDOW_ID?.trim();
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function buildPendingQuestion(event: Record<string, unknown>): Record<string, unknown> {
+  const args = (event.input ?? event.args ?? {}) as Record<string, unknown>;
+  const rawHtml = typeof args.html === "string" ? args.html : undefined;
+  const requestId =
+    typeof event.toolCallId === "string" && event.toolCallId.length > 0
+      ? event.toolCallId
+      : `omp-ask-${Date.now()}`;
+  const stripped = rawHtml ? rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : "";
+  const question =
+    typeof args.question === "string" && args.question.trim().length > 0
+      ? args.question.trim()
+      : stripped || "User input requested";
+  return {
+    request_id: requestId,
+    question,
+    options: [],
+    multi_select: false,
+    raw_html: rawHtml,
+    created_at: new Date().toISOString(),
+  };
+}
+
+function registerHypersessionBridge(pi: ExtensionAPI): void {
+  const pid = process.pid;
+  const procStartTime = readProcStartTime(pid);
+  const ipcSocket = ompIpcSocketPath(pid);
+  const kittySocket = process.env.KITTY_LISTEN_ON?.trim() || undefined;
+  const kittyWindowId = parseKittyWindowId();
+
+  let lastCtx: ExtensionContext | null = null;
+  let state: "idle" | "working" | "waiting" = "idle";
+  let ipcServer: Server | null = null;
+  let cleanedUp = false;
+
+  const publishDescriptor = (): void => {
+    const cwd = lastCtx?.cwd ?? process.cwd();
+    const sessionId = lastCtx?.sessionManager?.getSessionId?.();
+    const title = pi.getSessionName?.();
+    writeDescriptor({
+      cli: "omp",
+      pid,
+      proc_start_time: procStartTime,
+      session_id: sessionId,
+      title,
+      cwd,
+      kitty_socket: kittySocket,
+      kitty_window_id: kittyWindowId,
+      state,
+      ipc_socket: ipcSocket,
+      updated_at: new Date().toISOString(),
+    });
+  };
+
+  const emitRegistered = (): void => {
+    emitWorkerEvent({
+      type: "registered",
+      cli: "omp",
+      pid,
+      proc_start_time: procStartTime,
+      cwd: lastCtx?.cwd ?? process.cwd(),
+      kitty_socket: kittySocket,
+      kitty_window_id: kittyWindowId,
+      session_id: lastCtx?.sessionManager?.getSessionId?.(),
+      title: pi.getSessionName?.(),
+      transcript_path: lastCtx?.sessionManager?.getSessionFile?.(),
+    });
+  };
+
+  const handleIpcRequest = async (req: IpcRequest): Promise<IpcResponse> => {
+    try {
+      switch (req.action) {
+        case "dispatch": {
+          const text = (req.text ?? "").trim();
+          if (!text) {
+            return { id: req.id, ok: false, error: "empty dispatch text" };
+          }
+          if (req.mode === "interrupt" && lastCtx && !lastCtx.isIdle?.()) {
+            lastCtx.abort?.();
+          }
+          if (!pi.sendUserMessage) {
+            return { id: req.id, ok: false, error: "sendUserMessage unavailable" };
+          }
+          const deliverAs: DeliverAs = req.mode === "queue" ? "followUp" : "steer";
+          const idle = lastCtx?.isIdle?.() ?? true;
+          if (idle) {
+            await pi.sendUserMessage(text);
+          } else {
+            await pi.sendUserMessage(text, { deliverAs });
+          }
+          return { id: req.id, ok: true, message: "dispatched" };
+        }
+        case "cancel": {
+          lastCtx?.abort?.();
+          return { id: req.id, ok: true, message: "canceled" };
+        }
+        case "set_model": {
+          if (!req.model) {
+            return { id: req.id, ok: false, error: "missing model" };
+          }
+          if (!pi.setModel) {
+            return { id: req.id, ok: false, error: "setModel unavailable" };
+          }
+          const target = findModelObject(lastCtx, req.model);
+          const ok = Boolean(await pi.setModel(target));
+          return ok
+            ? { id: req.id, ok: true, message: `model=${req.model}` }
+            : { id: req.id, ok: false, error: `model rejected: ${req.model}` };
+        }
+        case "set_effort": {
+          if (!req.effort) {
+            return { id: req.id, ok: false, error: "missing effort" };
+          }
+          if (!pi.setThinkingLevel) {
+            return { id: req.id, ok: false, error: "setThinkingLevel unavailable" };
+          }
+          pi.setThinkingLevel(req.effort);
+          return { id: req.id, ok: true, message: `effort=${req.effort}` };
+        }
+        case "compact": {
+          if (!lastCtx?.compact) {
+            return { id: req.id, ok: false, error: "compact unavailable" };
+          }
+          await lastCtx.compact(
+            req.instructions ? { customInstructions: req.instructions } : undefined,
+          );
+          return { id: req.id, ok: true, message: "compacted" };
+        }
+        case "list_models": {
+          return { id: req.id, ok: true, models: listAvailableModels(lastCtx) };
+        }
+        default:
+          return { id: req.id, ok: false, error: "unknown action" };
+      }
+    } catch (err) {
+      return {
+        id: req.id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const startIpcServer = (): void => {
+    removeSocket(ipcSocket);
+    try {
+      const server = createServer((socket) => {
+        let buf = "";
+        socket.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            void (async () => {
+              let resp: IpcResponse;
+              try {
+                const req = JSON.parse(line) as IpcRequest;
+                resp = await handleIpcRequest(req);
+              } catch (err) {
+                resp = {
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+              if (!socket.destroyed) {
+                socket.write(JSON.stringify(resp) + "\n");
+              }
+            })();
+          }
+        });
+      });
+      server.on("error", (err) => {
+        pi.logger?.warn?.("hypersession-bridge IPC server error", { error: String(err) });
+      });
+      server.listen(ipcSocket);
+      ipcServer = server;
+    } catch (err) {
+      pi.logger?.warn?.("hypersession-bridge failed to bind IPC socket", { error: String(err) });
+    }
+  };
+
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    emitWorkerEvent({ type: "shutdown", cli: "omp", pid });
+    if (ipcServer) {
+      try {
+        ipcServer.close();
+      } catch {
+        // ignore
+      }
+      ipcServer = null;
+    }
+    removeSocket(ipcSocket);
+    removeDescriptor(pid);
+  };
+
+  startIpcServer();
+  publishDescriptor();
+
+  pi.on("session_start", (_event, ctx) => {
+    lastCtx = ctx;
+    state = "idle";
+    publishDescriptor();
+    emitRegistered();
+  });
+
+  pi.on("session_switch", (_event, ctx) => {
+    lastCtx = ctx;
+    publishDescriptor();
+    emitRegistered();
+  });
+
+  pi.on("input", (event, ctx) => {
+    lastCtx = ctx;
+    const source = event.source === "interactive" ? "keyboard" : undefined;
+    if (state === "waiting") {
+      state = "idle";
+      publishDescriptor();
+    }
+    if (source) {
+      emitWorkerEvent({ type: "turn_started", cli: "omp", pid, source });
+    }
+  });
+
+  pi.on("turn_start", (_event, ctx) => {
+    lastCtx = ctx;
+    state = "working";
+    publishDescriptor();
+    emitWorkerEvent({ type: "turn_started", cli: "omp", pid, source: undefined });
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    lastCtx = ctx;
+    state = "working";
+    publishDescriptor();
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    if (event.toolName !== "ask") return;
+    lastCtx = ctx;
+    state = "waiting";
+    publishDescriptor();
+    emitWorkerEvent({
+      type: "needs_input",
+      cli: "omp",
+      pid,
+      question: buildPendingQuestion(event),
+    });
+  });
+
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolName !== "ask") return;
+    lastCtx = ctx;
+    state = "working";
+    publishDescriptor();
+    emitWorkerEvent({ type: "question_answered", cli: "omp", pid });
+  });
+
+  pi.on("agent_end", (event, ctx) => {
+    if (event.willContinue) return;
+    lastCtx = ctx;
+    state = "idle";
+    publishDescriptor();
+    emitWorkerEvent({
+      type: "turn_completed",
+      cli: "omp",
+      pid,
+      kitty_focused: undefined,
+      error: typeof event.error === "string" ? event.error : undefined,
+      canceled: Boolean(event.canceled),
+      session_id: ctx?.sessionManager?.getSessionId?.(),
+    });
+  });
+
+  pi.on("session_shutdown", () => {
+    cleanup();
+  });
+
+  process.on("exit", cleanup);
+}
+
+export default function hypersessionBridgeExtension(pi: ExtensionAPI): void {
+  // Ignore in-process subagent sessions and --no-session invocations that share our PID.
+  if (process.argv.includes("--no-session") || rootSessionRegistered) return;
+  rootSessionRegistered = true;
+  registerHypersessionBridge(pi);
+}

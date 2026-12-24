@@ -5,11 +5,58 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiState {
+    pub selected_worker_index: usize,
+}
+
+impl TuiState {
+    pub fn clamp(&mut self, worker_count: usize) {
+        if worker_count == 0 {
+            self.selected_worker_index = 0;
+        } else if self.selected_worker_index >= worker_count {
+            self.selected_worker_index = worker_count - 1;
+        }
+    }
+
+    pub fn move_up(&mut self, worker_count: usize) {
+        if worker_count == 0 {
+            self.selected_worker_index = 0;
+            return;
+        }
+        self.clamp(worker_count);
+        if self.selected_worker_index > 0 {
+            self.selected_worker_index -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self, worker_count: usize) {
+        if worker_count == 0 {
+            self.selected_worker_index = 0;
+            return;
+        }
+        self.clamp(worker_count);
+        if self.selected_worker_index + 1 < worker_count {
+            self.selected_worker_index += 1;
+        }
+    }
+
+    pub fn selected_worker_id<'a>(&self, snapshot: &'a RuntimeSnapshot) -> Option<&'a str> {
+        snapshot
+            .workers
+            .get(self.selected_worker_index)
+            .map(|w| w.id.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     None,
+    SelectPrevWorker,
+    SelectNextWorker,
+    FocusSelectedWorker,
     Ctl(CtlRequest),
     Quit,
 }
@@ -22,11 +69,25 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         (KeyCode::Char('p'), KeyModifiers::NONE) => {
             KeyAction::Ctl(CtlRequest::SwitchProvider { provider: None })
         }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevWorker,
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+            KeyAction::SelectNextWorker
+        }
+        (KeyCode::Enter, KeyModifiers::NONE) => KeyAction::FocusSelectedWorker,
         _ => KeyAction::None,
     }
 }
 
 pub fn render_snapshot(frame: &mut Frame<'_>, snapshot: &RuntimeSnapshot) {
+    let default_state = TuiState::default();
+    render_snapshot_with_state(frame, snapshot, &default_state);
+}
+
+pub fn render_snapshot_with_state(
+    frame: &mut Frame<'_>,
+    snapshot: &RuntimeSnapshot,
+    state: &TuiState,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -44,12 +105,14 @@ pub fn render_snapshot(frame: &mut Frame<'_>, snapshot: &RuntimeSnapshot) {
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(chunks[1]);
 
-    render_workers_pane(frame, middle[0], snapshot);
+    render_workers_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
     render_orchestrator_pane(frame, chunks[2], snapshot);
 
-    let footer = Paragraph::new(" m: toggle mute | p: switch provider | q / Ctrl+C: quit ")
-        .style(Style::default().fg(Color::DarkGray));
+    let footer = Paragraph::new(
+        " j/k ↑/↓: select | Enter: focus | m: toggle mute | p: switch provider | q / Ctrl+C: quit ",
+    )
+    .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, chunks[3]);
 }
 
@@ -108,11 +171,15 @@ fn render_workers_pane(
     frame: &mut Frame<'_>,
     area: ratatui::layout::Rect,
     snapshot: &RuntimeSnapshot,
+    state: &TuiState,
 ) {
     let focused_id = snapshot.status.focused_worker_id.as_deref();
+    let mut list_state = ListState::default();
     let items: Vec<ListItem<'_>> = if snapshot.workers.is_empty() {
         vec![ListItem::new("No active workers")]
     } else {
+        let clamped = state.selected_worker_index.min(snapshot.workers.len() - 1);
+        list_state.select(Some(clamped));
         snapshot
             .workers
             .iter()
@@ -127,12 +194,18 @@ fn render_workers_pane(
                     WorkerStatus::Failed => "failed",
                     WorkerStatus::Archived => "archived",
                 };
+                let branch = w
+                    .branch_name
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| format!(" [{b}]"))
+                    .unwrap_or_default();
                 let summary = w.last_summary.as_deref().unwrap_or("");
                 let text = if summary.is_empty() {
-                    format!("{marker}[{}] {} ({status_str})", w.cli.as_str(), w.name)
+                    format!("{marker}[{}] {} ({status_str}){branch}", w.cli.as_str(), w.name)
                 } else {
                     format!(
-                        "{marker}[{}] {} ({status_str}) — {summary}",
+                        "{marker}[{}] {} ({status_str}){branch} — {summary}",
                         w.cli.as_str(),
                         w.name
                     )
@@ -149,8 +222,11 @@ fn render_workers_pane(
             .collect()
     };
 
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title("Workers"));
-    frame.render_widget(list, area);
+    let list = List::new(items)
+        .highlight_symbol("> ")
+        .highlight_style(Style::default().bg(Color::DarkGray))
+        .block(Block::default().borders(Borders::ALL).title("Workers"));
+    frame.render_stateful_widget(list, area, &mut list_state);
 }
 
 fn render_attention_pane(

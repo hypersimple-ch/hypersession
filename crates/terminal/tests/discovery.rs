@@ -1,0 +1,173 @@
+use std::path::PathBuf;
+
+use hypersession_core::{WorkerCli, WorkerStatus};
+use hypersession_terminal::{
+    DescriptorSource, DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, discover_workers,
+    is_pid_alive_with_start_time, parse_proc_stat,
+};
+
+fn fake_stat(pid: u32, comm: &str, state: char, ppid: u32, start_time: u64) -> String {
+    // 19 fields (indices 0..=18) after state/ppid? No: index 0=state, 1=ppid, ..., 19=start_time.
+    let mut fields: Vec<String> = vec![state.to_string(), ppid.to_string()];
+    for _ in 2..19 {
+        fields.push("0".to_string());
+    }
+    fields.push(start_time.to_string());
+    fields.push("0".to_string());
+    format!("{pid} ({comm}) {}", fields.join(" "))
+}
+
+fn write_proc_entry(proc_root: &std::path::Path, pid: u32, comm: &str, state: char, start_time: u64) {
+    let dir = proc_root.join(pid.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("stat"), fake_stat(pid, comm, state, 1, start_time)).unwrap();
+}
+
+#[test]
+fn parse_proc_stat_handles_spaces_and_parens_in_comm() {
+    let line = fake_stat(4242, "my (worker) cli", 'S', 100, 8158036);
+    let parsed = parse_proc_stat(&line).unwrap();
+    assert_eq!(parsed.pid, 4242);
+    assert_eq!(parsed.comm, "my (worker) cli");
+    assert_eq!(parsed.state, 'S');
+    assert_eq!(parsed.ppid, 100);
+    assert_eq!(parsed.start_time, 8158036);
+    assert!(parsed.is_alive());
+
+    let zombie = parse_proc_stat(&fake_stat(4243, "omp", 'Z', 1, 99)).unwrap();
+    assert!(!zombie.is_alive());
+}
+
+#[test]
+fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs_dir = dir.path().join("hypersession-workers");
+    let sb_dir = dir.path().join("session-bridge");
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(&hs_dir).unwrap();
+    std::fs::create_dir_all(&sb_dir).unwrap();
+    std::fs::create_dir_all(&proc_root).unwrap();
+
+    // PID 1001: live omp in Hypersession descriptor AND stale duplicate in session-bridge
+    write_proc_entry(&proc_root, 1001, "omp", 'S', 5000);
+    std::fs::write(
+        hs_dir.join("1001.json"),
+        r#"{
+            "cli": "omp",
+            "pid": 1001,
+            "proc_start_time": 5000,
+            "session_id": "hs-sess-1",
+            "title": "auth-worker",
+            "cwd": "/tmp/auth",
+            "kitty_socket": "unix:/tmp/kitty-1",
+            "kitty_window_id": 10,
+            "state": "working",
+            "ipc_socket": "/tmp/hypersession-omp-1001.sock"
+        }"#,
+    )
+    .unwrap();
+    let sb_dup_content = r#"{
+        "pid": 1001,
+        "sessionName": "old-name",
+        "kittyWindowId": 10,
+        "kittySocketPath": "unix:/tmp/kitty-1",
+        "state": "idle",
+        "cwd": "/tmp/auth",
+        "startTime": 5000
+    }"#;
+    std::fs::write(sb_dir.join("1001.json"), sb_dup_content).unwrap();
+
+    // PID 1002: live agy adopted from session-bridge read-only fallback
+    write_proc_entry(&proc_root, 1002, "agy", 'S', 6000);
+    let sb_agy_content = r#"{
+        "pid": 1002,
+        "sessionName": "✦ Billing",
+        "kittyWindowId": 11,
+        "kittySocketPath": "unix:/tmp/kitty-1",
+        "state": "waiting",
+        "cwd": "/tmp/billing",
+        "agyConversationId": "conv-abc-123",
+        "conversationTitle": "Fix invoice rounding",
+        "startTime": 6000
+    }"#;
+    std::fs::write(sb_dir.join("1002.json"), sb_agy_content).unwrap();
+
+    // PID 1003: PID REUSED! descriptor says startTime 7000, /proc says 9999
+    write_proc_entry(&proc_root, 1003, "bash", 'S', 9999);
+    let sb_reused_content = r#"{
+        "pid": 1003,
+        "sessionName": "stale-reused",
+        "state": "working",
+        "cwd": "/tmp/stale",
+        "startTime": 7000
+    }"#;
+    std::fs::write(sb_dir.join("1003.json"), sb_reused_content).unwrap();
+
+    // PID 1004: zombie process
+    write_proc_entry(&proc_root, 1004, "omp", 'Z', 8000);
+    std::fs::write(
+        hs_dir.join("1004.json"),
+        r#"{"cli":"omp","pid":1004,"proc_start_time":8000,"cwd":"/tmp/dead","state":"idle"}"#,
+    )
+    .unwrap();
+
+    // Lockfile and tmp file should be ignored
+    std::fs::write(sb_dir.join(".1002.lock"), "").unwrap();
+    std::fs::write(sb_dir.join("1002.json.tmp"), "{").unwrap();
+
+    assert!(!is_pid_alive_with_start_time(&proc_root, 1003, Some(7000)));
+    assert!(is_pid_alive_with_start_time(&proc_root, 1003, Some(9999)));
+
+    let kitty_windows = vec![
+        KittyWindowInfo {
+            socket: "unix:/tmp/kitty-1".into(),
+            os_window_id: 1,
+            tab_id: 1,
+            window_id: 10,
+            pid: 900,
+            cwd: Some("/tmp/auth".into()),
+            title: Some("auth".into()),
+            cmdline: vec!["zsh".into()],
+            foreground_processes: vec![KittyForegroundProcess {
+                pid: 1001,
+                cmdline: vec!["omp".into()],
+                cwd: Some("/tmp/auth".into()),
+            }],
+            is_focused: true,
+            os_window_focused: true,
+            tab_focused: true,
+            window_focused: true,
+        },
+    ];
+
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: hs_dir,
+        session_bridge_dir: sb_dir.clone(),
+        proc_root,
+    };
+
+    let discovered = discover_workers(&paths, &kitty_windows);
+    assert_eq!(discovered.len(), 2);
+
+    let omp = discovered.iter().find(|w| w.pid == 1001).unwrap();
+    assert_eq!(omp.source, DescriptorSource::Hypersession);
+    assert_eq!(omp.cli, WorkerCli::Omp);
+    assert_eq!(omp.name, "auth-worker");
+    assert_eq!(omp.status, WorkerStatus::Running);
+    assert_eq!(omp.kitty_focused, Some(true));
+    assert_eq!(omp.ipc_socket, Some(PathBuf::from("/tmp/hypersession-omp-1001.sock")));
+
+    let agy = discovered.iter().find(|w| w.pid == 1002).unwrap();
+    assert_eq!(agy.source, DescriptorSource::SessionBridge);
+    assert_eq!(agy.cli, WorkerCli::Agy);
+    assert_eq!(agy.name, "Fix invoice rounding");
+    assert_eq!(agy.session_id.as_deref(), Some("conv-abc-123"));
+    assert_eq!(agy.status, WorkerStatus::NeedsInput);
+
+    // Confirm session-bridge files are completely untouched (strictly read-only).
+    assert_eq!(std::fs::read_to_string(sb_dir.join("1001.json")).unwrap(), sb_dup_content);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("1002.json")).unwrap(), sb_agy_content);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("1003.json")).unwrap(), sb_reused_content);
+    assert!(sb_dir.join(".1002.lock").exists());
+    assert!(sb_dir.join("1002.json.tmp").exists());
+}

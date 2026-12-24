@@ -1,10 +1,16 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use chrono::Utc;
 use hypersession_core::{
     AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage, Store,
-    VoiceProvider, VoiceState, Worker,
+    VoiceProvider, VoiceState, Worker, WorkerStatus,
+};
+use hypersession_terminal::{
+    DiscoveredWorker, DiscoveryPaths, KittyOmpTransport, KittyWindowInfo, TerminalTransport,
+    TransportError, discover_workers, is_pid_alive_with_start_time,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -12,13 +18,17 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 const LOG_HISTORY_LIMIT: usize = 50;
+pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("another hypersession instance is already running on {0}")]
     AlreadyRunning(PathBuf),
+    #[error("worker not found: {0}")]
+    WorkerNotFound(String),
     #[error("failed to connect to control socket {path}: {source}")]
     Connect {
         path: PathBuf,
@@ -33,6 +43,10 @@ pub enum DaemonError {
     EmptyResponse,
     #[error("invalid control protocol JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("store error: {0}")]
+    Store(#[from] hypersession_core::StoreError),
+    #[error("terminal transport error: {0}")]
+    Transport(#[from] TransportError),
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +55,13 @@ pub struct RuntimeSnapshot {
     pub workers: Vec<Worker>,
     pub attention: Vec<AttentionItem>,
     pub messages: Vec<OrchestratorMessage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub adopted: Vec<String>,
+    pub updated: Vec<String>,
+    pub archived: Vec<String>,
 }
 
 struct RuntimeState {
@@ -55,16 +76,34 @@ struct RuntimeState {
 pub struct DaemonRuntime {
     socket_path: PathBuf,
     store: Arc<Store>,
+    transport: Arc<dyn TerminalTransport>,
+    discovery_paths: DiscoveryPaths,
     state: Mutex<RuntimeState>,
     revision_tx: watch::Sender<u64>,
 }
 
 impl DaemonRuntime {
     pub fn new(config: &AppConfig, store: Arc<Store>) -> Self {
+        Self::with_transport(
+            config,
+            store,
+            Arc::new(KittyOmpTransport::new()),
+            DiscoveryPaths::default_paths(),
+        )
+    }
+
+    pub fn with_transport(
+        config: &AppConfig,
+        store: Arc<Store>,
+        transport: Arc<dyn TerminalTransport>,
+        discovery_paths: DiscoveryPaths,
+    ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         Self {
             socket_path: config.socket_path.clone(),
             store,
+            transport,
+            discovery_paths,
             state: Mutex::new(RuntimeState {
                 voice_enabled: true,
                 provider: config.voice_provider,
@@ -83,6 +122,14 @@ impl DaemonRuntime {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    pub fn transport(&self) -> &Arc<dyn TerminalTransport> {
+        &self.transport
+    }
+
+    fn notify_changed(&self) {
+        self.revision_tx.send_modify(|rev| *rev += 1);
     }
 
     pub fn handle_request(&self, req: CtlRequest) -> CtlResponse {
@@ -159,7 +206,6 @@ impl DaemonRuntime {
                     Some(format!("provider={}", next.as_str()))
                 }
                 CtlRequest::WorkerEvent { event } => {
-                    // Placeholder accepted/acked until issue #7 wires Worker event ingestion.
                     debug!(?event, "received worker_event (placeholder ack)");
                     Some("worker_event_accepted".to_string())
                 }
@@ -167,12 +213,200 @@ impl DaemonRuntime {
         };
 
         if changed {
-            self.revision_tx.send_modify(|rev| *rev += 1);
+            self.notify_changed();
         }
 
         CtlResponse::Ok {
             message,
             status: Some(self.status()),
+        }
+    }
+
+    /// Reconciles live Kitty windows and worker descriptors against SQLite:
+    /// - adopts newly discovered live `agy`/`omp` Workers
+    /// - updates Kitty socket/window target and metadata for existing live Workers
+    /// - marks Workers whose process exited (or PID was reused) or whose Kitty window closed as `Archived`
+    /// - NEVER alters Orchestrator Focus when Kitty focus changes manually
+    pub async fn reconcile_workers(&self) -> Result<ReconcileReport, DaemonError> {
+        let sockets = match self.transport.discover_sockets().await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(%err, "kitty socket discovery failed during reconciliation");
+                Vec::new()
+            }
+        };
+
+        let mut kitty_windows: Vec<KittyWindowInfo> = Vec::new();
+        let mut reachable_sockets = std::collections::HashSet::new();
+        for sock in &sockets {
+            match self.transport.list_windows(sock).await {
+                Ok(wins) => {
+                    reachable_sockets.insert(sock.clone());
+                    kitty_windows.extend(wins);
+                }
+                Err(err) => {
+                    debug!(socket = %sock, %err, "skipping unreachable kitty socket during reconciliation");
+                }
+            }
+        }
+
+        let discovered = discover_workers(&self.discovery_paths, &kitty_windows);
+        let existing = self.store.list_workers(false)?;
+        let now = Utc::now().to_rfc3339();
+        let mut report = ReconcileReport::default();
+
+        // Adopt or update discovered workers.
+        for item in &discovered {
+            let item_window_closed = match (&item.kitty_socket, item.kitty_window_id) {
+                (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => !kitty_windows
+                    .iter()
+                    .any(|w| w.socket == *sock && w.window_id == wid),
+                _ => false,
+            };
+            if item_window_closed {
+                continue;
+            }
+            if let Some(current) = find_matching_live_worker(&existing, item) {
+                let mut next = current.clone();
+                let mut dirty = false;
+
+                if next.kitty_socket != item.kitty_socket {
+                    next.kitty_socket = item.kitty_socket.clone();
+                    dirty = true;
+                }
+                if next.kitty_window_id != item.kitty_window_id {
+                    next.kitty_window_id = item.kitty_window_id;
+                    dirty = true;
+                }
+                if item.session_id.is_some() && next.session_id != item.session_id {
+                    next.session_id = item.session_id.clone();
+                    dirty = true;
+                }
+                if next.proc_start_time.is_none() && item.proc_start_time.is_some() {
+                    next.proc_start_time = item.proc_start_time;
+                    dirty = true;
+                }
+                if next.name != item.name && current.adopted {
+                    next.name = item.name.clone();
+                    dirty = true;
+                }
+                if next.status != item.status && next.status != WorkerStatus::Archived {
+                    next.status = item.status;
+                    dirty = true;
+                }
+
+                if dirty {
+                    next.updated_at = now.clone();
+                    self.store.upsert_worker(&next)?;
+                    report.updated.push(next.id);
+                }
+            } else {
+                let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
+                let worker = Worker {
+                    id: id.clone(),
+                    cli: item.cli,
+                    name: item.name.clone(),
+                    adopted: true,
+                    pid: item.pid,
+                    proc_start_time: item.proc_start_time,
+                    kitty_socket: item.kitty_socket.clone(),
+                    kitty_window_id: item.kitty_window_id,
+                    session_id: item.session_id.clone(),
+                    transcript_path: None,
+                    repo_path: item.cwd.clone(),
+                    worktree_path: None,
+                    branch_name: None,
+                    model: None,
+                    status: item.status,
+                    last_summary: None,
+                    needs_from_user: None,
+                    pending_question: None,
+                    last_turn_source: None,
+                    last_cursor: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+                self.store.upsert_worker(&worker)?;
+                report.adopted.push(id);
+            }
+        }
+
+        // Archive live workers whose process exited (or PID reused) or whose Kitty window closed.
+        for current in &existing {
+            let pid_alive = is_pid_alive_with_start_time(
+                &self.discovery_paths.proc_root,
+                current.pid,
+                current.proc_start_time,
+            );
+            let window_closed = match (&current.kitty_socket, current.kitty_window_id) {
+                (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => {
+                    !kitty_windows
+                        .iter()
+                        .any(|w| w.socket == *sock && w.window_id == wid)
+                }
+                _ => false,
+            };
+
+            if !pid_alive || window_closed {
+                let mut archived = current.clone();
+                archived.status = WorkerStatus::Archived;
+                archived.updated_at = now.clone();
+                self.store.upsert_worker(&archived)?;
+                let _ = self.store.remove_attention_for_worker(&archived.id)?;
+                report.archived.push(archived.id);
+            }
+        }
+
+        if !report.adopted.is_empty() || !report.updated.is_empty() || !report.archived.is_empty() {
+            self.notify_changed();
+        }
+
+        Ok(report)
+    }
+
+    /// Unidirectional Focus shift (`voice / TUI → Kitty`):
+    /// updates Focus in SQLite, acknowledges the Worker from the Attention Queue,
+    /// and invokes Kitty `focus-window` when a Kitty target is known.
+    pub async fn switch_focus(&self, worker_id: &str) -> Result<Worker, DaemonError> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+
+        self.store.set_focus(Some(&worker.id))?;
+        let _ = self.store.remove_attention_for_worker(&worker.id)?;
+        self.notify_changed();
+
+        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
+            self.transport.focus_window(sock, wid).await?;
+        }
+
+        Ok(worker)
+    }
+
+    pub fn spawn_reconcile_loop(self: &Arc<Self>, interval: Duration) -> ReconcileHandle {
+        let runtime = Arc::clone(self);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if let Err(err) = runtime.reconcile_workers().await {
+                            warn!(%err, "worker reconciliation tick failed");
+                        }
+                    }
+                }
+            }
+        });
+        ReconcileHandle {
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
         }
     }
 
@@ -210,6 +444,43 @@ impl DaemonRuntime {
             workers,
             attention,
             messages,
+        }
+    }
+}
+
+fn find_matching_live_worker<'a>(
+    existing: &'a [Worker],
+    discovered: &DiscoveredWorker,
+) -> Option<&'a Worker> {
+    existing.iter().find(|w| {
+        w.cli == discovered.cli
+            && w.pid == discovered.pid
+            && (w.proc_start_time == discovered.proc_start_time
+                || w.proc_start_time.is_none()
+                || discovered.proc_start_time.is_none())
+    })
+}
+
+pub struct ReconcileHandle {
+    shutdown_tx: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ReconcileHandle {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ReconcileHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
         }
     }
 }
