@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cpal_io;
+pub mod pipewire_io;
 pub mod prompt;
 pub mod realtime;
 pub mod standby;
@@ -10,6 +11,7 @@ pub use audio::{
     PlaybackRingBuffer, REALTIME_SAMPLE_RATE, f32_to_pcm16_le, pcm16_le_to_f32,
 };
 pub use cpal_io::{CpalAudioIo, open_audio_with_fallback, open_default_audio_or_null};
+pub use pipewire_io::PipeWireCatAudioIo;
 pub use prompt::{
     DEFAULT_HISTORY_CHAR_BUDGET, ELEVENLABS_TOOL_TIMEOUT_SECS, MAX_HISTORY_ENTRIES,
     MAX_HISTORY_ENTRY_CHARS, OrchestratorPromptContext, build_orchestrator_instructions,

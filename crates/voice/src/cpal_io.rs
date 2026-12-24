@@ -6,6 +6,7 @@ use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, Stream, Stream
 use tracing::warn;
 
 use crate::audio::{AudioError, AudioIo, INTERNAL_SAMPLE_RATE, NullAudioIo};
+use crate::pipewire_io::PipeWireCatAudioIo;
 
 /// Linux ALSA/PipeWire audio backend backed by `cpal`.
 /// Holds live input/output streams bridging hardware callbacks to lock-protected
@@ -236,9 +237,19 @@ fn pull_mono_output<T>(
     }
 }
 
-/// Opens the default hardware audio backend, degrading gracefully to
-/// `NullAudioIo` (no-audio mode) when no hardware device exists or fails to open.
+/// Opens the default hardware audio backend, preferring PipeWire (`pw-cat`) when
+/// a PipeWire session is active (avoiding ALSA `EBUSY` when `pipewire-alsa` is
+/// absent), falling back to `cpal`, and degrading gracefully to `NullAudioIo`
+/// when no hardware audio backend can be opened.
 pub fn open_default_audio_or_null() -> (Box<dyn AudioIo>, bool) {
+    if PipeWireCatAudioIo::is_available() {
+        match PipeWireCatAudioIo::open_default() {
+            Ok(io) => return (Box::new(io), true),
+            Err(err) => {
+                warn!(error = %err, "PipeWire pw-cat backend unavailable; trying cpal");
+            }
+        }
+    }
     match CpalAudioIo::open_default() {
         Ok(io) => (Box::new(io), true),
         Err(err) => {
