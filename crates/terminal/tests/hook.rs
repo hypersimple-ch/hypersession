@@ -199,3 +199,158 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
         .expect("TurnCompleted event received");
     assert_eq!(completed, (Some(false), false, None));
 }
+
+#[test]
+fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workers_dir = tmp.path().join("workers");
+    let proc_root = tmp.path().join("proc");
+    let sock_path = tmp.path().join("hs.sock");
+
+    write_proc(&proc_root, 700, 1, "agy", 'S', 54321);
+    write_proc(&proc_root, 701, 700, "hypersession", 'R', 54325);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+
+    let env = HookEnv {
+        workers_dir: workers_dir.clone(),
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: Some("unix:/tmp/kitty-2".into()),
+        kitty_window_id: Some(12),
+        kitty_bin: "/nonexistent/kitty".into(),
+        start_pid: 701,
+        socket_timeout: Duration::from_millis(200),
+        kitty_timeout: Duration::from_millis(50),
+    };
+
+    let pre_json = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-proto",
+        "cwd": "/tmp/proto-repo",
+        "transcriptPath": "/tmp/transcript.jsonl",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "ask_question",
+            "args": {
+                "questions": "[{\"is_multi_select\":false,\"options\":[\"(Recommended) Option A\",\"Option B\"],\"question\":\"Which option?\"}]"
+            }
+        },
+        "stepIdx": 19
+    })
+    .to_string();
+
+    assert_eq!(handle_agy_hook(&pre_json, &env), "{\"decision\":\"allow\"}");
+    let desc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("700.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc["state"], "waiting");
+    assert_eq!(desc["session_id"], "conv-proto");
+
+    let post_json = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-proto",
+        "cwd": "/tmp/proto-repo",
+        "transcriptPath": "/tmp/transcript.jsonl",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "ask_question",
+            "args": {}
+        },
+        "stepIdx": 19
+    })
+    .to_string();
+
+    assert_eq!(handle_agy_hook(&post_json, &env), "{}");
+    let desc_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("700.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc_after["state"], "working");
+
+    let events = received.lock().unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        WorkerEvent::Registered {
+            pid: 700,
+            transcript_path: Some(p),
+            ..
+        } if p == Path::new("/tmp/transcript.jsonl")
+    )));
+    let question = events
+        .iter()
+        .find_map(|e| match e {
+            WorkerEvent::NeedsInput {
+                pid: 700, question, ..
+            } => Some(question),
+            _ => None,
+        })
+        .expect("NeedsInput event received");
+    assert_eq!(question.request_id, "toolu_01");
+    assert_eq!(question.question, "Which option?");
+    assert!(!question.multi_select);
+    assert_eq!(question.options.len(), 2);
+    assert_eq!(question.options[0].label, "(Recommended) Option A");
+    assert_eq!(question.options[1].label, "Option B");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::QuestionAnswered { pid: 700, .. }))
+    );
+}
+
+#[test]
+fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workers_dir = tmp.path().join("workers");
+    let proc_root = tmp.path().join("proc");
+    let sock_path = tmp.path().join("hs.sock");
+
+    write_proc(&proc_root, 800, 1, "agy", 'S', 64321);
+    write_proc(&proc_root, 801, 800, "hypersession", 'R', 64325);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+
+    let env = HookEnv {
+        workers_dir: workers_dir.clone(),
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: Some("unix:/tmp/kitty-3".into()),
+        kitty_window_id: Some(15),
+        kitty_bin: "/nonexistent/kitty".into(),
+        start_pid: 801,
+        socket_timeout: Duration::from_millis(200),
+        kitty_timeout: Duration::from_millis(50),
+    };
+
+    let pre_json = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-ns",
+        "cwd": "/tmp/ns-repo",
+        "toolCall": {
+            "id": "toolu_ns",
+            "name": "default_api:ask_question",
+            "args": "{\"questions\":[{\"question\":\"Continue?\",\"is_multi_select\":false,\"options\":[\"Yes\",\"No\"]}]}"
+        }
+    })
+    .to_string();
+
+    assert_eq!(handle_agy_hook(&pre_json, &env), "{\"decision\":\"allow\"}");
+    let desc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("800.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc["state"], "waiting");
+
+    let events = received.lock().unwrap();
+    let question = events
+        .iter()
+        .find_map(|e| match e {
+            WorkerEvent::NeedsInput {
+                pid: 800, question, ..
+            } => Some(question),
+            _ => None,
+        })
+        .expect("NeedsInput event received");
+    assert_eq!(question.request_id, "toolu_ns");
+    assert_eq!(question.question, "Continue?");
+    assert_eq!(question.options.len(), 2);
+}

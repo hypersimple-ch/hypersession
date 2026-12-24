@@ -101,6 +101,16 @@ pub struct LockedWorkerDescriptor {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+struct AgyHookToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 struct AgyHookPayload {
     #[serde(default, rename = "hookEventName")]
     hook_event_name: Option<String>,
@@ -108,6 +118,12 @@ struct AgyHookPayload {
     conversation_id: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default, rename = "transcriptPath")]
+    transcript_path: Option<String>,
+    #[serde(default, rename = "toolCall")]
+    tool_call: Option<AgyHookToolCall>,
+    #[serde(default, rename = "tool_call")]
+    tool_call_snake: Option<AgyHookToolCall>,
     #[serde(default, rename = "tool_name")]
     tool_name: Option<String>,
     #[serde(default, rename = "toolName")]
@@ -133,23 +149,45 @@ impl AgyHookPayload {
         self.hook_event_name.as_deref().unwrap_or("")
     }
 
+    fn tool_call(&self) -> Option<&AgyHookToolCall> {
+        self.tool_call.as_ref().or(self.tool_call_snake.as_ref())
+    }
+
     fn tool_name(&self) -> Option<&str> {
-        self.tool_name
-            .as_deref()
+        self.tool_call()
+            .and_then(|tc| tc.name.as_deref())
+            .or(self.tool_name.as_deref())
             .or(self.tool_name_camel.as_deref())
     }
 
     fn tool_input(&self) -> Option<&Value> {
-        self.tool_input
-            .as_ref()
+        self.tool_call()
+            .and_then(|tc| tc.args.as_ref())
+            .or(self.tool_input.as_ref())
             .or(self.tool_input_camel.as_ref())
     }
 
     fn tool_use_id(&self) -> Option<&str> {
-        self.tool_use_id
-            .as_deref()
+        self.tool_call()
+            .and_then(|tc| tc.id.as_deref())
+            .or(self.tool_use_id.as_deref())
             .or(self.tool_use_id_camel.as_deref())
     }
+
+    fn transcript_path(&self) -> Option<PathBuf> {
+        self.transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn is_ask_question_tool(name: Option<&str>) -> bool {
+    let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw == "ask_question" || raw.ends_with(":ask_question")
 }
 
 /// Returns the stdout JSON string guaranteed by the `agy` hook contract.
@@ -201,15 +239,26 @@ pub fn parse_ask_question_payload(
         .unwrap_or_else(|| format!("agy-ask-{}", Utc::now().timestamp_millis()));
     let created_at = Utc::now().to_rfc3339();
 
-    let Some(input) = tool_input else {
-        return PendingQuestion {
-            request_id: req_id,
-            question: "User input requested".to_string(),
-            options: Vec::new(),
-            multi_select: false,
-            raw_html: None,
-            created_at,
-        };
+    let owned_input: Value;
+    let input = match tool_input {
+        None => {
+            return PendingQuestion {
+                request_id: req_id,
+                question: "User input requested".to_string(),
+                options: Vec::new(),
+                multi_select: false,
+                raw_html: None,
+                created_at,
+            };
+        }
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s.trim()) {
+            Ok(parsed @ Value::Object(_)) => {
+                owned_input = parsed;
+                &owned_input
+            }
+            _ => tool_input.unwrap(),
+        },
+        Some(v) => v,
     };
 
     let questions_val = if let Some(q) = input.get("questions") {
@@ -543,7 +592,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
 
     match event_name {
         "PreToolUse" => {
-            if payload.tool_name() == Some("ask_question") {
+            if is_ask_question_tool(payload.tool_name()) {
                 state = "waiting".to_string();
                 let question =
                     parse_ask_question_payload(payload.tool_input(), payload.tool_use_id());
@@ -555,7 +604,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             }
         }
         "PostToolUse" => {
-            if payload.tool_name() == Some("ask_question") {
+            if is_ask_question_tool(payload.tool_name()) {
                 state = "working".to_string();
                 events_to_send.push(WorkerEvent::QuestionAnswered {
                     cli: WorkerCli::Agy,
@@ -637,7 +686,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             kitty_window_id,
             session_id,
             title: descriptor.title,
-            transcript_path: None,
+            transcript_path: payload.transcript_path(),
         };
         post_worker_event_sync(&env.daemon_socket, &reg, env.socket_timeout);
     }
