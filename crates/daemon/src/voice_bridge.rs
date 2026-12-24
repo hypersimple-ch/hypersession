@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hypersession_core::{AppConfig, TurnBoundaryDecision, VoiceProvider, VoiceState};
 use hypersession_voice::{
@@ -480,7 +480,7 @@ fn run_audio_thread(
     mut spk_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut pipeline = match AudioPipeline::new(gates, playback_ring, None) {
+    let mut pipeline = match AudioPipeline::new(gates, playback_ring, Some(40)) {
         Ok(p) => p,
         Err(err) => {
             warn!(%err, "failed to initialize AudioPipeline");
@@ -489,6 +489,8 @@ fn run_audio_thread(
     };
 
     let tick = Duration::from_millis(FRAME_DURATION_MS as u64);
+    let max_drift = Duration::from_millis(50);
+    let mut next_tick = Instant::now();
     while !*shutdown_rx.borrow() {
         while let Ok(chunk) = spk_rx.try_recv() {
             if let Err(err) = pipeline.enqueue_playback_pcm16_24k(&chunk) {
@@ -506,6 +508,12 @@ fn run_audio_thread(
             }
         }
 
-        std::thread::sleep(tick);
+        next_tick += tick;
+        let now = Instant::now();
+        if let Some(remaining) = next_tick.checked_duration_since(now) {
+            std::thread::sleep(remaining);
+        } else if now.duration_since(next_tick) > max_drift {
+            next_tick = now;
+        }
     }
 }

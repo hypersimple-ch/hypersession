@@ -5,18 +5,22 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::audio::{AudioError, AudioIo, FRAME_48K_SAMPLES, INTERNAL_SAMPLE_RATE};
 
-const CAPTURE_CAPACITY_SAMPLES: usize = (INTERNAL_SAMPLE_RATE as usize) * 2;
-const PLAYBACK_CAPACITY_SAMPLES: usize = (INTERNAL_SAMPLE_RATE as usize) * 5;
+// Keep capture/playback queues tight (40ms / 60ms) so render-to-capture delay
+// stays constant and well within AEC3's echo cancellation window.
+const CAPTURE_CAPACITY_SAMPLES: usize = FRAME_48K_SAMPLES * 4;
+const PLAYBACK_CAPACITY_SAMPLES: usize = FRAME_48K_SAMPLES * 6;
+const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// Native PipeWire audio backend using `pw-cat` (`--record` / `--playback`) at
 /// 48kHz mono `f32` raw PCM. Avoids ALSA `EBUSY` on PipeWire desktops that lack
 /// the `pipewire-alsa` PCM plugin and automatically follows PipeWire default
 /// source/sink routing (including Bluetooth headsets).
 pub struct PipeWireCatAudioIo {
-    capture_buf: Arc<Mutex<VecDeque<f32>>>,
+    capture: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
     playback: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
     stop: Arc<AtomicBool>,
     record_child: Option<Child>,
@@ -102,20 +106,22 @@ impl PipeWireCatAudioIo {
             .take()
             .ok_or_else(|| AudioError::Stream("pw-cat --playback missing stdin".to_string()))?;
 
-        let capture_buf = Arc::new(Mutex::new(VecDeque::with_capacity(
-            CAPTURE_CAPACITY_SAMPLES,
-        )));
-        let playback = Arc::new((
+        let capture = Arc::new((
             Mutex::new(VecDeque::<f32>::with_capacity(CAPTURE_CAPACITY_SAMPLES)),
+            Condvar::new(),
+        ));
+        let playback = Arc::new((
+            Mutex::new(VecDeque::<f32>::with_capacity(PLAYBACK_CAPACITY_SAMPLES)),
             Condvar::new(),
         ));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let reader_buf = Arc::clone(&capture_buf);
+        let reader_pair = Arc::clone(&capture);
         let reader_stop = Arc::clone(&stop);
         let reader_thread = thread::Builder::new()
             .name("pw-cat-capture".into())
             .spawn(move || {
+                let (lock, cvar) = &*reader_pair;
                 let mut byte_buf = [0u8; FRAME_48K_SAMPLES * 4];
                 let mut leftover = [0u8; 4];
                 let mut leftover_len = 0usize;
@@ -129,7 +135,7 @@ impl PipeWireCatAudioIo {
                     };
 
                     let mut offset = 0usize;
-                    let mut buf = reader_buf.lock().expect("capture buf lock poisoned");
+                    let mut buf = lock.lock().expect("capture buf lock poisoned");
 
                     if leftover_len > 0 {
                         let need = 4 - leftover_len;
@@ -155,7 +161,12 @@ impl PipeWireCatAudioIo {
                         leftover[..rem].copy_from_slice(&byte_buf[aligned_end..n]);
                         leftover_len = rem;
                     }
+
+                    if buf.len() >= FRAME_48K_SAMPLES {
+                        cvar.notify_one();
+                    }
                 }
+                cvar.notify_all();
             })
             .map_err(|e| AudioError::Stream(format!("failed to spawn capture thread: {e}")))?;
 
@@ -193,7 +204,7 @@ impl PipeWireCatAudioIo {
             .map_err(|e| AudioError::Stream(format!("failed to spawn playback thread: {e}")))?;
 
         Ok(Self {
-            capture_buf,
+            capture,
             playback,
             stop,
             record_child: Some(record_child),
@@ -217,7 +228,16 @@ impl AudioIo for PipeWireCatAudioIo {
     }
 
     fn read_capture(&mut self, out: &mut [f32]) -> Result<usize, AudioError> {
-        let mut buf = self.capture_buf.lock().expect("capture buf lock poisoned");
+        let (lock, cvar) = &*self.capture;
+        let mut buf = lock.lock().expect("capture buf lock poisoned");
+        if buf.len() < out.len() && !self.stop.load(Ordering::Relaxed) {
+            let (guard, _) = cvar
+                .wait_timeout_while(buf, CAPTURE_WAIT_TIMEOUT, |q| {
+                    q.len() < out.len() && !self.stop.load(Ordering::Relaxed)
+                })
+                .expect("capture cvar poisoned");
+            buf = guard;
+        }
         let n = out.len().min(buf.len());
         for slot in out.iter_mut().take(n) {
             *slot = buf.pop_front().unwrap_or(0.0);
@@ -252,6 +272,8 @@ impl AudioIo for PipeWireCatAudioIo {
 impl Drop for PipeWireCatAudioIo {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let (_, cap_cvar) = &*self.capture;
+        cap_cvar.notify_all();
         let (_, cvar) = &*self.playback;
         cvar.notify_all();
 
