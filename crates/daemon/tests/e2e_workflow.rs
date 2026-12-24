@@ -488,6 +488,7 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         voice: "brian".into(),
         language: Some("en".into()),
         speed: 1.0,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
     let oai_cfg = ProviderEndpointConfig {
@@ -499,14 +500,17 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         voice: "marin".into(),
         language: None,
         speed: 1.1,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
+    let gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
 
     let bridge = VoiceBridge::new(
         runtime.clone(),
         VoiceBridgeConfig {
             elevenlabs: el_cfg,
             openai: oai_cfg,
+            gemini: gemini_cfg,
             initial_provider: VoiceProvider::Elevenlabs,
             idle_sleep_ms: 0,
             auto_connect: true,
@@ -920,6 +924,7 @@ async fn hands_free_speech_wakes_voice_bridge_from_standby_without_ptt() {
         voice: "brian".into(),
         language: None,
         speed: 1.1,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
     let oai_cfg = ProviderEndpointConfig {
@@ -931,14 +936,17 @@ async fn hands_free_speech_wakes_voice_bridge_from_standby_without_ptt() {
         voice: "marin".into(),
         language: None,
         speed: 1.1,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
+    let gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
 
     let bridge = VoiceBridge::new(
         runtime.clone(),
         VoiceBridgeConfig {
             elevenlabs: el_cfg,
             openai: oai_cfg,
+            gemini: gemini_cfg,
             initial_provider: VoiceProvider::Elevenlabs,
             idle_sleep_ms: 0,
             auto_connect: false,
@@ -1015,6 +1023,7 @@ async fn voice_bridge_streams_user_and_assistant_transcript_deltas_live() {
         voice: "brian".into(),
         language: None,
         speed: 1.0,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
     let oai_cfg = ProviderEndpointConfig {
@@ -1026,14 +1035,17 @@ async fn voice_bridge_streams_user_and_assistant_transcript_deltas_live() {
         voice: "marin".into(),
         language: None,
         speed: 1.0,
+        thinking_level: None,
         openai_direct_bearer: false,
     };
+    let gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
 
     let bridge = VoiceBridge::new(
         runtime.clone(),
         VoiceBridgeConfig {
             elevenlabs: el_cfg,
             openai: oai_cfg,
+            gemini: gemini_cfg,
             initial_provider: VoiceProvider::Openai,
             idle_sleep_ms: 0,
             auto_connect: true,

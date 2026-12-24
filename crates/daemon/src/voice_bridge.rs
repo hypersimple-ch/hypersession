@@ -22,6 +22,7 @@ const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub struct VoiceBridgeConfig {
     pub elevenlabs: ProviderEndpointConfig,
     pub openai: ProviderEndpointConfig,
+    pub gemini: ProviderEndpointConfig,
     pub initial_provider: VoiceProvider,
     pub idle_sleep_ms: u64,
     /// When true, connect immediately on start (when API key is present).
@@ -36,6 +37,7 @@ impl VoiceBridgeConfig {
         Self {
             elevenlabs: ProviderEndpointConfig::from_app_config(cfg, VoiceProvider::Elevenlabs),
             openai: ProviderEndpointConfig::from_app_config(cfg, VoiceProvider::Openai),
+            gemini: ProviderEndpointConfig::from_app_config(cfg, VoiceProvider::Gemini),
             initial_provider: cfg.voice_provider,
             idle_sleep_ms: cfg.voice_idle_sleep_ms,
             auto_connect: false,
@@ -99,6 +101,7 @@ impl VoiceBridge {
             config.initial_provider,
             config.elevenlabs,
             config.openai,
+            config.gemini,
             config.idle_sleep_ms,
         )
         .with_playback_ring(playback_ring.clone())

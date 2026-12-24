@@ -16,12 +16,13 @@ pub use prompt::{
     DEFAULT_HISTORY_CHAR_BUDGET, ELEVENLABS_TOOL_TIMEOUT_SECS, MAX_HISTORY_ENTRIES,
     MAX_HISTORY_ENTRY_CHARS, OrchestratorPromptContext, build_orchestrator_instructions,
     build_turn_boundary_prompt, elevenlabs_orchestrator_tools, format_conversation_history,
-    orchestrator_tools,
+    gemini_orchestrator_tools, orchestrator_tools,
 };
 pub use realtime::{
-    ClientSecret, DEFAULT_ELEVENLABS_API_BASE_URL, DEFAULT_OPENAI_API_BASE_URL,
-    ProviderEndpointConfig, RealtimeConnection, RealtimeEvent, RealtimeVoiceEngine, VoiceError,
-    build_client_secret_payload, build_session_update_event, mint_client_secret,
+    ClientSecret, DEFAULT_ELEVENLABS_API_BASE_URL, DEFAULT_GEMINI_API_BASE_URL,
+    DEFAULT_OPENAI_API_BASE_URL, ProviderEndpointConfig, RealtimeConnection, RealtimeEvent,
+    RealtimeVoiceEngine, VoiceError, build_client_secret_payload, build_session_update_event,
+    mint_client_secret,
 };
 pub use standby::{
     DEFAULT_IDLE_SLEEP_MS, FrameRingBuffer, IdleActivityTracker, LocalSpeechDetector,

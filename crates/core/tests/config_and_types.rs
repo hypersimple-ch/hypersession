@@ -165,4 +165,30 @@ fn config_falls_back_to_provider_with_api_key() {
     env.insert("OPENAI_API_KEY".into(), "sk-only".into());
     let cfg = AppConfig::from_map(&env).unwrap();
     assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+
+    let mut gemini_env = HashMap::new();
+    gemini_env.insert("GEMINI_API_KEY".into(), "gm-only".into());
+    let gemini_cfg = AppConfig::from_map(&gemini_env).unwrap();
+    assert_eq!(gemini_cfg.voice_provider, VoiceProvider::Gemini);
+    assert_eq!(gemini_cfg.gemini_live_model, "gemini-live-1");
+    assert_eq!(gemini_cfg.gemini_live_voice, "Kore");
+    assert_eq!(
+        gemini_cfg.gemini_api_base_url,
+        "https://generativelanguage.googleapis.com"
+    );
+
+    let mut google_env = HashMap::new();
+    google_env.insert("GOOGLE_API_KEY".into(), "g-fallback".into());
+    google_env.insert("VOICE_PROVIDER".into(), "gemini".into());
+    google_env.insert("GEMINI_LANGUAGE".into(), "fr-FR".into());
+    google_env.insert("GEMINI_THINKING_LEVEL".into(), "low".into());
+    let google_cfg = AppConfig::from_map(&google_env).unwrap();
+    assert_eq!(google_cfg.voice_provider, VoiceProvider::Gemini);
+    assert_eq!(google_cfg.gemini_api_key.as_deref(), Some("g-fallback"));
+    assert_eq!(google_cfg.gemini_language.as_deref(), Some("fr-FR"));
+    assert_eq!(google_cfg.gemini_thinking_level.as_deref(), Some("low"));
+
+    assert_eq!(VoiceProvider::Elevenlabs.other(), VoiceProvider::Openai);
+    assert_eq!(VoiceProvider::Openai.other(), VoiceProvider::Gemini);
+    assert_eq!(VoiceProvider::Gemini.other(), VoiceProvider::Elevenlabs);
 }

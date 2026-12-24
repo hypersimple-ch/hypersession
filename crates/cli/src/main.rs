@@ -82,6 +82,7 @@ enum CtlAction {
 enum ProviderArg {
     Elevenlabs,
     Openai,
+    Gemini,
 }
 
 impl From<ProviderArg> for VoiceProvider {
@@ -89,6 +90,7 @@ impl From<ProviderArg> for VoiceProvider {
         match value {
             ProviderArg::Elevenlabs => VoiceProvider::Elevenlabs,
             ProviderArg::Openai => VoiceProvider::Openai,
+            ProviderArg::Gemini => VoiceProvider::Gemini,
         }
     }
 }

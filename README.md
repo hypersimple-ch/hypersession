@@ -1,6 +1,6 @@
 # hypersession
 
-Single-process Rust voice-first coordinator for steering multiple concurrent coding-agent Workers (`agy` and `omp`) running natively in **Kitty** terminals, with selectable realtime voice backends (**ElevenLabs Realtime Conversations** and **OpenAI Realtime**), embedded pure-Rust acoustic echo cancellation (`aec3`), SQLite state, a `ratatui` Command-Center TUI, and a Unix control socket for instant global hotkeys.
+Single-process Rust voice-first coordinator for steering multiple concurrent coding-agent Workers (`agy` and `omp`) running natively in **Kitty** terminals, with selectable realtime voice backends (**ElevenLabs Realtime Conversations**, **OpenAI Realtime**, and **Gemini Live (`gemini-live-1`)**), embedded pure-Rust acoustic echo cancellation (`aec3`), SQLite state, a `ratatui` Command-Center TUI, and a Unix control socket for instant global hotkeys.
 
 - Domain vocabulary: [GLOSSARY.md](./GLOSSARY.md)
 - Architecture decisions: [docs/adr/](./docs/adr/)
@@ -9,7 +9,7 @@ Single-process Rust voice-first coordinator for steering multiple concurrent cod
 
 - `crates/core` — Domain types, `.env`/environment `AppConfig`, SQLite WAL `Store`, project discovery, Attention Queue & Turn Boundary rules, and backend `TurnSummarizer`.
 - `crates/terminal` — `TerminalTransport` (Kitty remote control + `omp` IPC), Worker discovery, git worktree helpers, JSONL transcript tail reading, clarifying-question delivery, fast synchronous `agy` hook handler, and `hypersession install`.
-- `crates/voice` — Realtime WebSocket engine (ElevenLabs + OpenAI), 13 Orchestrator tool schemas & prompts, idle standby/resume with pre-roll, 48kHz/24kHz `rubato` resampling, embedded `aec3`, lock-free mute/PTT gates, and `cpal` audio I/O with graceful `NullAudioIo` fallback.
+- `crates/voice` — Realtime WebSocket engine (ElevenLabs + OpenAI + Gemini Live), 13 Orchestrator tool schemas & prompts, idle standby/resume with pre-roll, 48kHz/24kHz `rubato` resampling, embedded `aec3`, lock-free mute/PTT gates, and `cpal` audio I/O with graceful `NullAudioIo` fallback.
 - `crates/daemon` — `DaemonRuntime`, Unix `ctl` socket server/client, Worker lifecycle reconciliation, event processing, `OrchestratorToolExecutor` (all 13 tools), and `VoiceBridge` wiring Realtime + audio + runtime.
 - `crates/cli` — `hypersession` binary: interactive `ratatui` Command-Center TUI, `--headless` daemon mode, `ctl` subcommand, fast `hook agy` subcommand, and `install` subcommand.
 
@@ -18,7 +18,7 @@ Single-process Rust voice-first coordinator for steering multiple concurrent cod
 - **Rust toolchain** (edition 2024, `cargo`)
 - **Kitty** terminal with remote control enabled (`allow_remote_control yes`, `listen_on unix:/tmp/kitty`)
 - **Audio libraries** (ALSA / PipeWire dev headers for `cpal` on Linux; runs cleanly with `NullAudioIo` fallback when no hardware audio device is present)
-- **Voice provider API key** in `.env` (optional for `--headless` / TUI / `ctl` usage): `ELEVENLABS_API_KEY` (default) and/or `OPENAI_API_KEY`
+- **Voice provider API key** in `.env` (optional for `--headless` / TUI / `ctl` usage): `ELEVENLABS_API_KEY` (default), `OPENAI_API_KEY`, and/or `GEMINI_API_KEY`
 
 ## Build & Install
 
@@ -59,6 +59,7 @@ hypersession ctl ptt-toggle
 hypersession ctl toggle-voice
 hypersession ctl switch-provider
 hypersession ctl switch-provider --provider openai
+hypersession ctl switch-provider --provider gemini
 
 # Fast synchronous hook endpoint (invoked by agy; returns immediately even when daemon is offline)
 hypersession hook agy
@@ -78,7 +79,7 @@ hypersession install
 | `m` | Toggle microphone mute |
 | `Space` | Toggle Push-To-Talk while muted |
 | `v` | Toggle voice active / off |
-| `p` | Switch voice provider (`elevenlabs` ↔ `openai`) |
+| `p` | Switch voice provider (`elevenlabs` → `openai` → `gemini`) |
 | `q` / `Ctrl+C` | Exit cleanly (removes control socket) |
 
 ## Kitty Configuration (`kitty.conf`)
@@ -120,7 +121,7 @@ bindsym $mod+Shift+p exec hypersession ctl switch-provider
 | --- | --- | --- |
 | `DB_PATH` | `./data/hypersession.db` | SQLite WAL state database path |
 | `HYPERSESSION_SOCKET` | `$XDG_RUNTIME_DIR/hypersession.sock` (fallback `/tmp/hypersession-$UID.sock`) | Unix control socket override |
-| `VOICE_PROVIDER` | `elevenlabs` | Default realtime voice backend (`elevenlabs` or `openai`) |
+| `VOICE_PROVIDER` | `elevenlabs` | Default realtime voice backend (`elevenlabs`, `openai`, or `gemini`) |
 | `VOICE_SPEED` | `1.15` | Speaking speed multiplier (`0.25`–`1.5`, applied to OpenAI Realtime) |
 | `VOICE_IDLE_SLEEP_MS` | `30000` | Disconnect Realtime WS into standby after idle ms (`0` disables sleep) |
 | `ELEVENLABS_API_KEY` | — | API key for ElevenLabs Realtime Conversations |
@@ -131,6 +132,12 @@ bindsym $mod+Shift+p exec hypersession ctl switch-provider
 | `OPENAI_API_KEY` | — | API key for OpenAI Realtime (and fallback key for Turn Summarizer) |
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime` | OpenAI Realtime model |
 | `OPENAI_REALTIME_VOICE` | `marin` | OpenAI Realtime voice |
+| `GEMINI_API_KEY` | — | API key for Gemini Live API (`GOOGLE_API_KEY` also accepted) |
+| `GEMINI_LIVE_MODEL` | `gemini-live-1` | Gemini Live model |
+| `GEMINI_LIVE_VOICE` | `Kore` | Gemini Live preset voice |
+| `GEMINI_LANGUAGE` | — (optional) | Optional BCP-47 language/locale hint (e.g. `fr-FR`, `en-US`) |
+| `GEMINI_THINKING_LEVEL` | — (optional) | Optional thinking level (`minimal`, `low`, `medium`, `high`) |
+| `GEMINI_API_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini API base URL override |
 | `SUMMARIZER_API_URL` | `https://api.openai.com/v1/chat/completions` | OpenAI-compatible chat/completions endpoint for Turn Summarizer |
 | `SUMMARIZER_API_KEY` | falls back to `OPENAI_API_KEY` | Turn Summarizer bearer key (deterministic fallback when unset) |
 | `SUMMARIZER_MODEL` | `gpt-4.1-mini` | Turn Summarizer model (legacy alias `OPENAI_SUMMARIZER_MODEL` supported) |

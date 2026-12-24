@@ -94,6 +94,7 @@ impl AttentionReason {
 pub enum VoiceProvider {
     Elevenlabs,
     Openai,
+    Gemini,
 }
 
 impl VoiceProvider {
@@ -101,6 +102,7 @@ impl VoiceProvider {
         match self {
             Self::Elevenlabs => "elevenlabs",
             Self::Openai => "openai",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -108,6 +110,7 @@ impl VoiceProvider {
         match s.trim().to_ascii_lowercase().as_str() {
             "elevenlabs" => Some(Self::Elevenlabs),
             "openai" => Some(Self::Openai),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -115,7 +118,8 @@ impl VoiceProvider {
     pub fn other(&self) -> Self {
         match self {
             Self::Elevenlabs => Self::Openai,
-            Self::Openai => Self::Elevenlabs,
+            Self::Openai => Self::Gemini,
+            Self::Gemini => Self::Elevenlabs,
         }
     }
 }

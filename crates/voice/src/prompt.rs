@@ -409,3 +409,40 @@ pub fn elevenlabs_orchestrator_tools() -> Vec<Value> {
         })
         .collect()
 }
+
+/// Returns the 13 Orchestrator tool schemas formatted as Gemini Live API
+/// `tools: [{ "functionDeclarations": [...] }]`.
+pub fn gemini_orchestrator_tools() -> Vec<Value> {
+    let declarations: Vec<Value> = orchestrator_tools()
+        .into_iter()
+        .map(|tool| {
+            let mut decl = serde_json::Map::new();
+            if let Some(name) = tool.get("name") {
+                decl.insert("name".to_string(), name.clone());
+            }
+            if let Some(desc) = tool.get("description") {
+                decl.insert("description".to_string(), desc.clone());
+            }
+            if let Some(params) = tool.get("parameters").and_then(Value::as_object) {
+                let has_props = params
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.is_empty());
+                if has_props {
+                    let mut cleaned = params.clone();
+                    if cleaned
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        cleaned.remove("required");
+                    }
+                    decl.insert("parameters".to_string(), Value::Object(cleaned));
+                }
+            }
+            Value::Object(decl)
+        })
+        .collect();
+
+    vec![json!({ "functionDeclarations": declarations })]
+}

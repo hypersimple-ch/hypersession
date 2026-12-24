@@ -15,12 +15,15 @@ pub const DEFAULT_ELEVENLABS_REALTIME_VOICE: &str = "brian";
 pub const DEFAULT_ELEVENLABS_API_BASE_URL: &str = "https://api.elevenlabs.io";
 pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
 pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
+pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const DEFAULT_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const DEFAULT_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("invalid VOICE_PROVIDER value '{0}' (expected 'elevenlabs' or 'openai')")]
+    #[error("invalid VOICE_PROVIDER value '{0}' (expected 'elevenlabs', 'openai', or 'gemini')")]
     InvalidVoiceProvider(String),
     #[error("invalid numeric value for {key}: '{value}'")]
     InvalidNumber { key: &'static str, value: String },
@@ -46,6 +49,12 @@ pub struct AppConfig {
     pub openai_api_key: Option<String>,
     pub openai_realtime_model: String,
     pub openai_realtime_voice: String,
+    pub gemini_api_key: Option<String>,
+    pub gemini_live_model: String,
+    pub gemini_live_voice: String,
+    pub gemini_language: Option<String>,
+    pub gemini_thinking_level: Option<String>,
+    pub gemini_api_base_url: String,
     pub summarizer_api_url: String,
     pub summarizer_api_key: Option<String>,
     pub summarizer_model: String,
@@ -119,6 +128,7 @@ impl AppConfig {
 
         let elevenlabs_api_key = get("ELEVENLABS_API_KEY");
         let openai_api_key = get("OPENAI_API_KEY");
+        let gemini_api_key = get("GEMINI_API_KEY").or_else(|| get("GOOGLE_API_KEY"));
 
         let voice_provider = match get("VOICE_PROVIDER") {
             Some(raw) => VoiceProvider::parse(&raw)
@@ -128,6 +138,8 @@ impl AppConfig {
                     VoiceProvider::Elevenlabs
                 } else if openai_api_key.is_some() {
                     VoiceProvider::Openai
+                } else if gemini_api_key.is_some() {
+                    VoiceProvider::Gemini
                 } else {
                     VoiceProvider::Elevenlabs
                 }
@@ -189,6 +201,15 @@ impl AppConfig {
                 .unwrap_or_else(|| DEFAULT_OPENAI_REALTIME_MODEL.to_string()),
             openai_realtime_voice: get("OPENAI_REALTIME_VOICE")
                 .unwrap_or_else(|| DEFAULT_OPENAI_REALTIME_VOICE.to_string()),
+            gemini_api_key,
+            gemini_live_model: get("GEMINI_LIVE_MODEL")
+                .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string()),
+            gemini_live_voice: get("GEMINI_LIVE_VOICE")
+                .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string()),
+            gemini_language: get("GEMINI_LANGUAGE"),
+            gemini_thinking_level: get("GEMINI_THINKING_LEVEL"),
+            gemini_api_base_url: get("GEMINI_API_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_GEMINI_API_BASE_URL.to_string()),
             summarizer_api_url: get("SUMMARIZER_API_URL")
                 .unwrap_or_else(|| DEFAULT_SUMMARIZER_API_URL.to_string()),
             summarizer_api_key,
