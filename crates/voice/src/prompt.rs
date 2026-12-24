@@ -53,7 +53,8 @@ Match the user's spoken language (French or English)."
    - Never interrupt mid-topic for background updates.\n\
    - `[TURN_BOUNDARY:AUTO_FOCUS]`: Focus already switched; state update + blocker in 1 short sentence.\n\
    - `[TURN_BOUNDARY:BRIEFING]`: Focus unchanged; 1 short phrase per waiting Worker (name + need), then ask in 3–5 words which to focus, then call `switch_focus`.\n\
-7. Creating a Worker & model selection: if user did NOT specify a model, ask in 3–5 words which model they want (calling `list_models` if needed), then pass `model` to `create_worker`. Prefer `useWorktree: true` when repo already has an active Worker."
+7. Creating a Worker & model selection: if user did NOT specify a model, ask in 3–5 words which model they want (calling `list_models` if needed), then pass `model` to `create_worker`. Prefer `useWorktree: true` when repo already has an active Worker.\n\
+8. Resetting a Worker's base branch: if the user asks to start an existing Worker from a different local branch, call `reset_worker_branch` with `baseBranch` (only set `force: true` if explicitly requested after a dirty-worktree refusal)."
             .to_string(),
     );
 
@@ -211,7 +212,7 @@ pub fn build_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<Str
     hypersession_core::format_turn_boundary_prompt(decision)
 }
 
-/// All 13 Orchestrator tool definitions (12 legacy + `control_worker_cli`)
+/// All 14 Orchestrator tool definitions (12 legacy + `control_worker_cli` + `reset_worker_branch`)
 /// in OpenAI Realtime function schema format.
 pub fn orchestrator_tools() -> Vec<Value> {
     vec![
@@ -392,10 +393,25 @@ pub fn orchestrator_tools() -> Vec<Value> {
                 "required": ["action"]
             }
         }),
+        json!({
+            "type": "function",
+            "name": "reset_worker_branch",
+            "description": "Recreate a Worker's branch on the same worktree from a different local base branch via git checkout -B (never rebasing, cherry-picking, or running git fetch), update SQLite branch_name, and send /clear to reset conversation context. Refuses dirty worktrees unless force is true.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "baseBranch": { "type": "string", "description": "Local base branch or commit ref to reset from." },
+                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "branchName": { "type": "string", "description": "Optional branch name (defaults to current branch or worker/<slug(name)>)." },
+                    "force": { "type": "boolean", "description": "Force reset even if the worktree has uncommitted changes (default false)." }
+                },
+                "required": ["baseBranch"]
+            }
+        }),
     ]
 }
 
-/// Returns the 13 Orchestrator tool schemas with ElevenLabs' `response_timeout_secs: 60`.
+/// Returns the 14 Orchestrator tool schemas with ElevenLabs' `response_timeout_secs: 60`.
 pub fn elevenlabs_orchestrator_tools() -> Vec<Value> {
     orchestrator_tools()
         .into_iter()
@@ -411,7 +427,7 @@ pub fn elevenlabs_orchestrator_tools() -> Vec<Value> {
         .collect()
 }
 
-/// Returns the 13 Orchestrator tool schemas formatted as Gemini Live API
+/// Returns the 14 Orchestrator tool schemas formatted as Gemini Live API
 /// `tools: [{ "functionDeclarations": [...] }]`.
 pub fn gemini_orchestrator_tools() -> Vec<Value> {
     let declarations: Vec<Value> = orchestrator_tools()

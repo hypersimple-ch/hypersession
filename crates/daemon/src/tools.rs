@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{CreateWorkerParams, DaemonError, DaemonRuntime, WorkerContext};
 
-/// Executes all 13 Orchestrator tools declared in `hypersession_voice::prompt`
+/// Executes all 14 Orchestrator tools declared in `hypersession_voice::prompt`
 /// against `DaemonRuntime`, logging every invocation as an `OrchestratorRole::Tool`
 /// message in SQLite, notifying TUI subscribers, and returning structured JSON so
 /// domain errors never crash the live voice session.
@@ -60,6 +60,7 @@ impl OrchestratorToolExecutor {
             "archive_worker" => self.archive_worker(args).await,
             "drain_attention_queue" => self.drain_attention_queue().await,
             "control_worker_cli" => self.control_worker_cli(args).await,
+            "reset_worker_branch" => self.reset_worker_branch(args).await,
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -282,6 +283,19 @@ impl OrchestratorToolExecutor {
         let worker = self
             .runtime
             .control_worker_cli(worker_id.as_deref(), action)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "worker": worker }))
+    }
+
+    async fn reset_worker_branch(&self, args: &Value) -> Result<Value, String> {
+        let base_branch = req_str(args, "baseBranch")?;
+        let worker_id = self.resolve_optional_worker_id(opt_str(args, "worker"))?;
+        let branch_name = opt_str(args, "branchName");
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let worker = self
+            .runtime
+            .reset_worker_branch(worker_id.as_deref(), base_branch, branch_name, force)
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({ "worker": worker }))

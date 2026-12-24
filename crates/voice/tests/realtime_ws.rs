@@ -331,7 +331,7 @@ async fn realtime_secret_minting_tool_roundtrip_barge_in_turn_boundary_and_silen
 
     let msgs = wait_for_client_messages(&server.state, 1).await;
     assert_eq!(msgs[0]["type"], "session.update");
-    assert_eq!(msgs[0]["session"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(msgs[0]["session"]["tools"].as_array().unwrap().len(), 14);
     assert_eq!(msgs[0]["session"]["tools"][0]["response_timeout_secs"], 60);
 
     {
@@ -343,7 +343,7 @@ async fn realtime_secret_minting_tool_roundtrip_barge_in_turn_boundary_and_silen
                 .as_array()
                 .unwrap()
                 .len(),
-            13
+            14
         );
         assert_eq!(
             st.secret_requests[0].body["session"]["tools"][0]["response_timeout_secs"],
@@ -640,7 +640,7 @@ async fn gemini_live_setup_audio_silent_context_barge_in_tool_call_and_turn_boun
     let decls = msgs[0]["setup"]["tools"][0]["functionDeclarations"]
         .as_array()
         .unwrap();
-    assert_eq!(decls.len(), 13);
+    assert_eq!(decls.len(), 14);
 
     {
         let st = server.state.lock().unwrap();
