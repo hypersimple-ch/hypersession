@@ -220,6 +220,7 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
         gemini_live_voice: "Puck".into(),
         gemini_language: Some("fr-FR".into()),
         gemini_thinking_level: Some("medium".into()),
+        gemini_custom_vocabulary: vec!["Kubernetes".into(), "PostgreSQL".into()],
         gemini_api_base_url: "https://custom.googleapis.com".into(),
         summarizer_api_url: "https://sum.example/v1/chat/completions".into(),
         summarizer_api_key: Some("sum-key".into()),
@@ -249,6 +250,7 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
     cleared.gemini_api_key = None;
     cleared.gemini_language = None;
     cleared.gemini_thinking_level = None;
+    cleared.gemini_custom_vocabulary = Vec::new();
     cleared.summarizer_api_key = None;
     cleared.default_worker_model = None;
     cleared.project_roots = Vec::new();

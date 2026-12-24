@@ -334,6 +334,7 @@ fn make_cfg(
         language: Some("fr".into()),
         speed: 1.2,
         thinking_level: Some("low".into()),
+        custom_vocabulary: Vec::new(),
         openai_direct_bearer: direct_bearer,
     }
 }
@@ -839,7 +840,7 @@ fn provider_models_apply_settings_entries_live() {
     assert!(!el.has_api_key());
     assert!(!gemini.has_api_key());
 
-    let mut entries = HashMap::new();
+    let mut entries = std::collections::HashMap::new();
     entries.insert("openai_api_key".into(), Some("sk-oa-live".into()));
     entries.insert("elevenlabs_api_key".into(), Some("sk-el-live".into()));
     entries.insert("gemini_api_key".into(), Some("sk-gem-live".into()));
@@ -863,4 +864,38 @@ fn provider_models_apply_settings_entries_live() {
     assert!(!openai.has_api_key());
     assert!(el.has_api_key());
     assert!(!gemini.has_api_key());
+}
+
+#[test]
+fn gemini_setup_includes_custom_vocabulary_only_when_non_empty() {
+    use hypersession_voice::providers::gemini::build_gemini_setup_event;
+
+    let mut cfg = make_cfg(
+        VoiceProvider::Gemini,
+        "https://generativelanguage.googleapis.com".into(),
+        "ws://127.0.0.1:1/ws".into(),
+        false,
+    );
+    let session_cfg = SessionConfig {
+        instructions: "Test".into(),
+        tools: Vec::new(),
+    };
+
+    let empty_setup = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(empty_setup["setup"]["inputAudioTranscription"], json!({}));
+
+    cfg.custom_vocabulary = vec!["Kubernetes".into(), "Hypersession".into()];
+    let vocab_setup = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(
+        vocab_setup["setup"]["inputAudioTranscription"],
+        json!({ "customVocabulary": ["Kubernetes", "Hypersession"] })
+    );
+
+    let mut entries = std::collections::HashMap::new();
+    entries.insert(
+        "gemini_custom_vocabulary".into(),
+        Some("OAuth2, FastAPI, OAuth2".into()),
+    );
+    cfg.apply_settings_entries(&entries);
+    assert_eq!(cfg.custom_vocabulary, vec!["OAuth2", "FastAPI"]);
 }

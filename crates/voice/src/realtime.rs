@@ -45,6 +45,8 @@ pub struct ProviderEndpointConfig {
     pub speed: f32,
     /// Optional thinking level for Gemini Live (`minimal`, `low`, `medium`, `high`).
     pub thinking_level: Option<String>,
+    /// Optional custom vocabulary hints for Gemini Live `inputAudioTranscription`.
+    pub custom_vocabulary: Vec<String>,
     /// When true for OpenAI, connect directly using `Authorization: Bearer <api_key>`
     /// instead of minting an ephemeral client secret first.
     pub openai_direct_bearer: bool,
@@ -63,6 +65,7 @@ impl ProviderEndpointConfig {
                 language: cfg.elevenlabs_language.clone(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
+                custom_vocabulary: Vec::new(),
                 openai_direct_bearer: false,
             },
             VoiceProvider::Openai => Self {
@@ -75,6 +78,7 @@ impl ProviderEndpointConfig {
                 language: None,
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
+                custom_vocabulary: Vec::new(),
                 openai_direct_bearer: false,
             },
             VoiceProvider::Gemini => Self {
@@ -87,6 +91,7 @@ impl ProviderEndpointConfig {
                 language: cfg.gemini_language.clone(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: cfg.gemini_thinking_level.clone(),
+                custom_vocabulary: cfg.gemini_custom_vocabulary.clone(),
                 openai_direct_bearer: false,
             },
         }
@@ -158,6 +163,12 @@ impl ProviderEndpointConfig {
                 }
                 if entries.contains_key("gemini_thinking_level") {
                     self.thinking_level = get("gemini_thinking_level");
+                }
+                if let Some(raw_opt) = entries.get("gemini_custom_vocabulary") {
+                    self.custom_vocabulary = raw_opt
+                        .as_deref()
+                        .map(hypersession_core::config::parse_custom_vocabulary)
+                        .unwrap_or_default();
                 }
                 if let Some(v) = get("gemini_api_base_url") {
                     self.api_base_url = v;

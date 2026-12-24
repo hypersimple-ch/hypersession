@@ -81,13 +81,20 @@ pub fn build_gemini_setup_event(
             "thinkingLevel": level.to_ascii_uppercase()
         });
     }
+    let input_audio_transcription = if cfg.custom_vocabulary.is_empty() {
+        json!({})
+    } else {
+        json!({
+            "customVocabulary": cfg.custom_vocabulary
+        })
+    };
     let mut setup = json!({
         "model": model,
         "generationConfig": gen_config,
         "systemInstruction": {
             "parts": [{ "text": session_cfg.instructions }]
         },
-        "inputAudioTranscription": {},
+        "inputAudioTranscription": input_audio_transcription,
         "outputAudioTranscription": {},
         "realtimeInputConfig": {
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
