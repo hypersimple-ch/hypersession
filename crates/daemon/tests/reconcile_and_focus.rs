@@ -250,3 +250,108 @@ async fn reconcile_adopts_archives_and_switch_focus_is_unidirectional() {
     );
     assert!(store.list_workers(false).unwrap().is_empty());
 }
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git command failed");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let hs_dir = dir.path().join("hs-workers");
+    let sb_dir = dir.path().join("session-bridge");
+    let proc_root = dir.path().join("proc");
+    let project_dir = dir.path().join("hypersession");
+    let main_repo = project_dir.join("hypersession-main");
+    let linked_wt = project_dir.join("hypersession-1");
+    for d in [&hs_dir, &sb_dir, &proc_root, &main_repo] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&main_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(main_repo.join("README.md"), "# demo\n").unwrap();
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    let wt_str = linked_wt.to_string_lossy().into_owned();
+    run_git(&main_repo, &["worktree", "add", "-b", "worker/feat-1", &wt_str]);
+
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+    let canonical_wt = std::fs::canonicalize(&linked_wt).unwrap();
+
+    write_proc(&proc_root, 3001, "omp", 'S', 3333);
+    write_proc(&proc_root, 3002, "agy", 'S', 4444);
+
+    // Worker 3001 in linked worktree, Worker 3002 in main checkout.
+    std::fs::write(
+        hs_dir.join("3001.json"),
+        format!(
+            r#"{{"cli":"omp","pid":3001,"proc_start_time":3333,"title":"wt-worker","cwd":"{}","kitty_socket":"unix:/tmp/k1","kitty_window_id":31,"state":"idle"}}"#,
+            linked_wt.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sb_dir.join("3002.json"),
+        format!(
+            r#"{{"pid":3002,"sessionName":"main-worker","kittyWindowId":32,"kittySocketPath":"unix:/tmp/k1","state":"idle","cwd":"{}","agyConversationId":"conv-main","startTime":4444}}"#,
+            main_repo.display()
+        ),
+    )
+    .unwrap();
+
+    let transport = Arc::new(MockTransport {
+        sockets: vec!["unix:/tmp/k1".to_string()],
+        windows: Mutex::new(vec![
+            make_window("unix:/tmp/k1", 31, 3001, false),
+            make_window("unix:/tmp/k1", 32, 3002, true),
+        ]),
+        focused_calls: Mutex::new(Vec::new()),
+    });
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport,
+        DiscoveryPaths {
+            hypersession_workers_dir: hs_dir,
+            session_bridge_dir: sb_dir,
+            proc_root,
+        },
+    );
+
+    let report = runtime.reconcile_workers().await.unwrap();
+    assert_eq!(report.adopted.len(), 2);
+
+    let workers = store.list_workers(false).unwrap();
+    let wt_worker = workers.iter().find(|w| w.pid == 3001).unwrap();
+    assert_eq!(wt_worker.repo_path, canonical_main);
+    assert_eq!(wt_worker.worktree_path, Some(canonical_wt));
+    assert_eq!(wt_worker.branch_name.as_deref(), Some("worker/feat-1"));
+
+    let main_worker = workers.iter().find(|w| w.pid == 3002).unwrap();
+    assert_eq!(main_worker.repo_path, canonical_main);
+    assert_eq!(main_worker.worktree_path, None);
+    assert_eq!(main_worker.branch_name.as_deref(), Some("main"));
+}

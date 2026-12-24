@@ -12,6 +12,16 @@ pub struct WorktreeInfo {
     pub branch: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitMetadata {
+    /// Canonical path to the main repository root (never a linked worktree).
+    pub repo_path: PathBuf,
+    /// Canonical path to the linked worktree, or `None` when inside the main checkout.
+    pub worktree_path: Option<PathBuf>,
+    /// Current branch name, or `None` when on detached HEAD or unavailable.
+    pub branch_name: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("invalid git branch name '{branch}': {reason}")]
@@ -206,4 +216,56 @@ pub fn remove_worktree(
         run_git(repo_path, &["worktree", "remove", &wt_str])?;
     }
     Ok(())
+}
+
+/// Resolves the canonical main repository root, linked worktree path (when distinct from
+/// the main repository root), and current branch name for `cwd`.
+/// Returns `None` when `cwd` does not exist or is not inside a git work tree.
+pub fn resolve_git_metadata(cwd: &Path) -> Option<GitMetadata> {
+    if !cwd.is_dir() {
+        return None;
+    }
+
+    let toplevel = run_git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let toplevel = toplevel.trim();
+    if toplevel.is_empty() {
+        return None;
+    }
+    let wt_root = std::fs::canonicalize(toplevel).unwrap_or_else(|_| PathBuf::from(toplevel));
+
+    let repo_path = run_git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .ok()
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let common_dir =
+                std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                common_dir
+                    .parent()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| wt_root.clone());
+
+    let worktree_path = if wt_root != repo_path {
+        Some(wt_root)
+    } else {
+        None
+    };
+
+    let branch_name = run_git(cwd, &["branch", "--show-current"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Some(GitMetadata {
+        repo_path,
+        worktree_path,
+        branch_name,
+    })
 }

@@ -442,3 +442,65 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert!(git(&canonical_repo, &["branch", "--list", "feat/clean-task"]).contains("feat/clean-task"));
     assert!(!canonical_repo.join("clean_only.txt").exists());
 }
+
+#[tokio::test]
+async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logical_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let project_parent = projects_root.join("hypersession");
+    let main_repo = project_parent.join("hypersession-main");
+    let linked_wt_1 = project_parent.join("hypersession-1");
+    let linked_wt_2 = project_parent.join("hypersession-wt-old");
+    init_real_repo(&main_repo);
+    let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
+
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "worker/existing-1",
+            &linked_wt_1.to_string_lossy(),
+        ],
+    );
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "worker/existing-2",
+            &linked_wt_2.to_string_lossy(),
+        ],
+    );
+
+    let transport = Arc::new(MockTransport::new("unix:/tmp/kitty-test"));
+    let (runtime, _store) = make_runtime(tmp.path(), vec![projects_root], transport);
+
+    let listed = runtime.list_projects(None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "hypersession");
+    assert_eq!(listed[0].path, canonical_main);
+    assert!(listed[0].is_git_repo);
+
+    let filtered = runtime.list_projects(Some("hyper")).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "hypersession");
+
+    let worker = runtime
+        .create_worker(CreateWorkerParams {
+            project: "hypersession".into(),
+            cli: WorkerCli::Omp,
+            name: Some("SlotCheck".into()),
+            model: None,
+            prompt: None,
+            use_worktree: Some(false),
+            branch_name: None,
+            focus: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker.repo_path, canonical_main);
+    assert!(worker.worktree_path.is_none());
+}

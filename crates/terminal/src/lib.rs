@@ -17,9 +17,9 @@ pub use discovery::{
     DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,
 };
 pub use git::{
-    DEFAULT_DIFF_MAX_BYTES, GitError, WorktreeInfo, create_worktree, get_uncommitted_diff,
-    is_worktree_dirty, remove_worktree, sibling_worktree_path, slugify_branch_name,
-    validate_branch_name,
+    DEFAULT_DIFF_MAX_BYTES, GitError, GitMetadata, WorktreeInfo, create_worktree,
+    get_uncommitted_diff, is_worktree_dirty, remove_worktree, resolve_git_metadata,
+    sibling_worktree_path, slugify_branch_name, validate_branch_name,
 };
 pub use hook::{
     HookEnv, LockedWorkerDescriptor, agy_hook_stdout_json, find_enclosing_agy_process,

@@ -2,8 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use hypersession_terminal::git::{
-    GitError, create_worktree, get_uncommitted_diff, is_worktree_dirty, remove_worktree,
-    slugify_branch_name, validate_branch_name,
+    GitError, GitMetadata, create_worktree, get_uncommitted_diff, is_worktree_dirty,
+    remove_worktree, resolve_git_metadata, slugify_branch_name, validate_branch_name,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -114,4 +114,70 @@ fn worktree_lifecycle_diff_truncation_and_safe_removal() {
     assert!(branches.contains("worker/clean-b"));
     // Must NOT auto-merge into main.
     assert!(!repo.join("committed.txt").exists());
+}
+
+#[test]
+fn resolve_git_metadata_for_main_checkout_linked_worktree_detached_and_non_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("demo-main");
+    let wt_path = tmp.path().join("demo-1");
+    let detached_wt = tmp.path().join("demo-detached");
+    let plain_dir = tmp.path().join("not-a-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    init_real_repo(&repo);
+
+    let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+
+    // Main checkout: worktree_path is None.
+    let main_meta = resolve_git_metadata(&repo).expect("main repo metadata");
+    assert_eq!(
+        main_meta,
+        GitMetadata {
+            repo_path: canonical_repo.clone(),
+            worktree_path: None,
+            branch_name: Some("main".to_string()),
+        }
+    );
+
+    // Subdirectory inside main checkout resolves to the same main repo root.
+    let main_sub = repo.join("sub");
+    std::fs::create_dir_all(&main_sub).unwrap();
+    assert_eq!(resolve_git_metadata(&main_sub), Some(main_meta));
+
+    // Linked worktree on a branch.
+    create_worktree(&repo, &wt_path, "worker/slot-1").unwrap();
+    let canonical_wt = std::fs::canonicalize(&wt_path).unwrap();
+    let wt_meta = resolve_git_metadata(&wt_path).expect("linked worktree metadata");
+    assert_eq!(
+        wt_meta,
+        GitMetadata {
+            repo_path: canonical_repo.clone(),
+            worktree_path: Some(canonical_wt.clone()),
+            branch_name: Some("worker/slot-1".to_string()),
+        }
+    );
+
+    // Subdirectory inside linked worktree resolves to the same main repo and worktree root.
+    let wt_sub = wt_path.join("nested");
+    std::fs::create_dir_all(&wt_sub).unwrap();
+    assert_eq!(resolve_git_metadata(&wt_sub), Some(wt_meta));
+
+    // Detached HEAD linked worktree reports branch_name = None.
+    let wt_str = detached_wt.to_string_lossy().into_owned();
+    git(&repo, &["worktree", "add", "--detach", &wt_str, "HEAD"]);
+    let canonical_detached = std::fs::canonicalize(&detached_wt).unwrap();
+    let detached_meta = resolve_git_metadata(&detached_wt).expect("detached worktree metadata");
+    assert_eq!(
+        detached_meta,
+        GitMetadata {
+            repo_path: canonical_repo,
+            worktree_path: Some(canonical_detached),
+            branch_name: None,
+        }
+    );
+
+    // Non-git directory and missing path return None.
+    assert_eq!(resolve_git_metadata(&plain_dir), None);
+    assert_eq!(resolve_git_metadata(&tmp.path().join("does-not-exist")), None);
 }

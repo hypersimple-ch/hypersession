@@ -96,3 +96,65 @@ fn resolve_project_supports_absolute_path_exact_prefix_substring_and_ambiguity()
         Err(ProjectResolveError::NotFound { .. })
     ));
 }
+
+#[test]
+fn discover_projects_excludes_linked_worktrees_with_git_file() {
+    let root = tempfile::tempdir().unwrap();
+    let main_repo = root.path().join("alpha");
+    let linked_wt = root.path().join("alpha-1");
+    let nested_in_wt = linked_wt.join("fake-nested-repo");
+
+    make_git_repo(&main_repo);
+    std::fs::create_dir_all(&linked_wt).unwrap();
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}/.git/worktrees/alpha-1\n", main_repo.display()),
+    )
+    .unwrap();
+    // Should not descend into linked worktree either.
+    make_git_repo(&nested_in_wt);
+
+    let found = discover_projects(&[root.path().to_path_buf()], 3);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "alpha");
+    assert_eq!(found[0].path, std::fs::canonicalize(&main_repo).unwrap());
+}
+
+#[test]
+fn discover_projects_uses_logical_name_for_project_main_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("hypersession");
+    let main_repo = parent.join("hypersession-main");
+    let sibling_wt = parent.join("hypersession-1");
+
+    make_git_repo(&main_repo);
+    std::fs::create_dir_all(&sibling_wt).unwrap();
+    std::fs::write(
+        sibling_wt.join(".git"),
+        format!(
+            "gitdir: {}/.git/worktrees/hypersession-1\n",
+            main_repo.display()
+        ),
+    )
+    .unwrap();
+
+    // Non-matching parent dir should keep the repo directory name.
+    let other_parent = root.path().join("workspace");
+    let other_main = other_parent.join("tool-main");
+    make_git_repo(&other_main);
+
+    let found = discover_projects(&[root.path().to_path_buf()], 3);
+    assert_eq!(found.len(), 2);
+
+    let hs = found.iter().find(|p| p.name == "hypersession").unwrap();
+    assert_eq!(hs.path, std::fs::canonicalize(&main_repo).unwrap());
+    assert!(hs.is_git_repo);
+
+    let other = found.iter().find(|p| p.name == "tool-main").unwrap();
+    assert_eq!(other.path, std::fs::canonicalize(&other_main).unwrap());
+
+    // resolve_project matches logical name cleanly.
+    let resolved = resolve_project("hypersession", &found).unwrap();
+    assert_eq!(resolved.name, "hypersession");
+    assert_eq!(resolved.path, std::fs::canonicalize(&main_repo).unwrap());
+}
