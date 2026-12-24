@@ -822,16 +822,75 @@ impl RealtimeVoiceEngine {
         let Some(store) = &self.store else {
             return false;
         };
-        let Ok(Some(cfg)) = store.load_settings(
-            std::path::Path::new(""),
-            std::path::Path::new(""),
-        ) else {
+        let Ok(entries) = store.load_settings_entries() else {
             return false;
         };
-        self.elevenlabs_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Elevenlabs);
-        self.openai_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Openai);
-        self.gemini_cfg = ProviderEndpointConfig::from_app_config(&cfg, VoiceProvider::Gemini);
-        self.idle_sleep_ms = cfg.voice_idle_sleep_ms;
+        if entries.is_empty() {
+            return false;
+        }
+        let get = |key: &str| -> Option<String> {
+            entries
+                .get(key)
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(raw) = get("voice_idle_sleep_ms")
+            && let Ok(ms) = raw.parse::<u64>()
+        {
+            self.idle_sleep_ms = ms;
+        }
+        if let Some(raw) = get("voice_speed")
+            && let Ok(speed) = raw.parse::<f32>()
+        {
+            let clamped = speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED);
+            self.elevenlabs_cfg.speed = clamped;
+            self.openai_cfg.speed = clamped;
+            self.gemini_cfg.speed = clamped;
+        }
+        if entries.contains_key("elevenlabs_api_key") {
+            self.elevenlabs_cfg.api_key = get("elevenlabs_api_key");
+        }
+        if let Some(v) = get("elevenlabs_realtime_model") {
+            self.elevenlabs_cfg.model = v;
+        }
+        if let Some(v) = get("elevenlabs_realtime_voice") {
+            self.elevenlabs_cfg.voice = v;
+        }
+        if entries.contains_key("elevenlabs_language") {
+            self.elevenlabs_cfg.language = get("elevenlabs_language");
+        }
+        if let Some(v) = get("elevenlabs_api_base_url") {
+            self.elevenlabs_cfg.api_base_url = v;
+        }
+        if entries.contains_key("openai_api_key") {
+            self.openai_cfg.api_key = get("openai_api_key");
+        }
+        if let Some(v) = get("openai_realtime_model") {
+            self.openai_cfg.model = v;
+        }
+        if let Some(v) = get("openai_realtime_voice") {
+            self.openai_cfg.voice = v;
+        }
+        if entries.contains_key("gemini_api_key") {
+            self.gemini_cfg.api_key = get("gemini_api_key");
+        }
+        if let Some(v) = get("gemini_live_model") {
+            self.gemini_cfg.model = v;
+        }
+        if let Some(v) = get("gemini_live_voice") {
+            self.gemini_cfg.voice = v;
+        }
+        if entries.contains_key("gemini_language") {
+            self.gemini_cfg.language = get("gemini_language");
+        }
+        if entries.contains_key("gemini_thinking_level") {
+            self.gemini_cfg.thinking_level = get("gemini_thinking_level");
+        }
+        if let Some(v) = get("gemini_api_base_url") {
+            self.gemini_cfg.api_base_url = v;
+        }
         true
     }
 

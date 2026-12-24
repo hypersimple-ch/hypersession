@@ -496,11 +496,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn load_settings(
-        &self,
-        db_path: &Path,
-        socket_path: &Path,
-    ) -> Result<Option<AppConfig>, StoreError> {
+    pub fn load_settings_entries(&self) -> Result<HashMap<String, Option<String>>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
         let rows = stmt.query_map([], |row| {
@@ -511,6 +507,15 @@ impl Store {
             let (k, v) = row?;
             entries.insert(k, v);
         }
+        Ok(entries)
+    }
+
+    pub fn load_settings(
+        &self,
+        db_path: &Path,
+        socket_path: &Path,
+    ) -> Result<Option<AppConfig>, StoreError> {
+        let entries = self.load_settings_entries()?;
         if entries.is_empty() {
             return Ok(None);
         }
@@ -556,7 +561,8 @@ impl Store {
         };
         let cli = match read_opt("default_worker_cli")? {
             Some(raw) => {
-                Some(WorkerCli::parse(&raw).ok_or(ConfigError::InvalidWorkerCli(raw))?)
+                let normalized = raw.to_ascii_lowercase();
+                Some(WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?)
             }
             None => None,
         };
