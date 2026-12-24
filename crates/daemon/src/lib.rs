@@ -14,7 +14,8 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 use chrono::Utc;
 use hypersession_core::{
     AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    ProjectResolveError, Store, TurnSummarizer, VoiceProvider, VoiceState, Worker, WorkerStatus,
+    OrchestratorRole, ProjectResolveError, Store, TurnSummarizer, VoiceProvider, VoiceState,
+    Worker, WorkerStatus,
 };
 use hypersession_terminal::{
     DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWindowInfo,
@@ -73,12 +74,21 @@ pub enum DaemonError {
     Git(#[from] GitError),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingMessage {
+    pub role: OrchestratorRole,
+    pub item_id: Option<String>,
+    pub text: String,
+    pub started_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     pub status: DaemonStatus,
     pub workers: Vec<Worker>,
     pub attention: Vec<AttentionItem>,
     pub messages: Vec<OrchestratorMessage>,
+    pub streaming_messages: Vec<StreamingMessage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,6 +105,7 @@ struct RuntimeState {
     ptt_active: bool,
     aec_enabled: bool,
     voice_state: VoiceState,
+    streaming_messages: Vec<StreamingMessage>,
 }
 
 pub struct DaemonRuntime {
@@ -142,6 +153,7 @@ impl DaemonRuntime {
                 ptt_active: false,
                 aec_enabled: true,
                 voice_state: VoiceState::Standby,
+                streaming_messages: Vec::new(),
             }),
             revision_tx,
         }
@@ -202,6 +214,127 @@ impl DaemonRuntime {
         self.store.append_orchestrator_message(msg)?;
         self.notify_changed();
         Ok(())
+    }
+
+    pub fn begin_streaming_message(&self, role: OrchestratorRole, item_id: Option<&str>) {
+        let changed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if let Some(existing) = st.streaming_messages.iter_mut().find(|m| m.role == role) {
+                if existing.text.is_empty() && existing.item_id.as_deref() == item_id {
+                    false
+                } else {
+                    existing.item_id = item_id.map(str::to_string);
+                    existing.text.clear();
+                    existing.started_at = Utc::now().to_rfc3339();
+                    true
+                }
+            } else {
+                st.streaming_messages.push(StreamingMessage {
+                    role,
+                    item_id: item_id.map(str::to_string),
+                    text: String::new(),
+                    started_at: Utc::now().to_rfc3339(),
+                });
+                true
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn append_streaming_delta(
+        &self,
+        role: OrchestratorRole,
+        item_id: Option<&str>,
+        delta: &str,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if let Some(existing) = st.streaming_messages.iter_mut().find(|m| m.role == role) {
+                if let (Some(existing_id), Some(incoming_id)) =
+                    (existing.item_id.as_deref(), item_id)
+                    && existing_id != incoming_id
+                {
+                    existing.item_id = Some(incoming_id.to_string());
+                    existing.text.clear();
+                    existing.started_at = Utc::now().to_rfc3339();
+                } else if existing.item_id.is_none() && item_id.is_some() {
+                    existing.item_id = item_id.map(str::to_string);
+                }
+                existing.text.push_str(delta);
+            } else {
+                st.streaming_messages.push(StreamingMessage {
+                    role,
+                    item_id: item_id.map(str::to_string),
+                    text: delta.to_string(),
+                    started_at: Utc::now().to_rfc3339(),
+                });
+            }
+        }
+        self.notify_changed();
+    }
+
+    pub fn finish_streaming_message(&self, role: OrchestratorRole, item_id: Option<&str>) {
+        {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            st.streaming_messages.retain(|m| {
+                if m.role != role {
+                    return true;
+                }
+                if let (Some(existing_id), Some(finished_id)) =
+                    (m.item_id.as_deref(), item_id)
+                    && existing_id != finished_id
+                {
+                    return true;
+                }
+                false
+            });
+        }
+        self.notify_changed();
+    }
+
+    pub fn clear_streaming_message(&self, role: OrchestratorRole) {
+        let removed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            let before = st.streaming_messages.len();
+            st.streaming_messages.retain(|m| m.role != role);
+            st.streaming_messages.len() != before
+        };
+        if removed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_empty_streaming_message(&self, role: OrchestratorRole) {
+        let removed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            let before = st.streaming_messages.len();
+            st.streaming_messages
+                .retain(|m| !(m.role == role && m.text.is_empty()));
+            st.streaming_messages.len() != before
+        };
+        if removed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_all_streaming_messages(&self) {
+        let had_any = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if st.streaming_messages.is_empty() {
+                false
+            } else {
+                st.streaming_messages.clear();
+                true
+            }
+        };
+        if had_any {
+            self.notify_changed();
+        }
     }
 
     fn notify_changed(&self) {
@@ -511,6 +644,12 @@ impl DaemonRuntime {
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let status = self.status();
+        let streaming_messages = self
+            .state
+            .lock()
+            .expect("runtime state mutex poisoned")
+            .streaming_messages
+            .clone();
         let workers = self.store.list_workers(false).unwrap_or_default();
         let attention = self.store.list_attention().unwrap_or_default();
         let messages = self
@@ -522,6 +661,7 @@ impl DaemonRuntime {
             workers,
             attention,
             messages,
+            streaming_messages,
         }
     }
 }

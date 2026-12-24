@@ -674,7 +674,9 @@ fn render_orchestrator_pane(
     snapshot: &RuntimeSnapshot,
     state: &TuiState,
 ) {
-    let text: Vec<Line<'_>> = if snapshot.messages.is_empty() {
+    let is_streaming = !snapshot.streaming_messages.is_empty();
+    let total_messages = snapshot.messages.len() + snapshot.streaming_messages.len();
+    let text: Vec<Line<'_>> = if total_messages == 0 {
         vec![Line::from(Span::styled(
             "No orchestrator messages yet. Speak to wake, or press Space (PTT) / 'v' to connect.",
             Style::default()
@@ -682,62 +684,99 @@ fn render_orchestrator_pane(
                 .add_modifier(Modifier::ITALIC),
         ))]
     } else {
-        snapshot
-            .messages
-            .iter()
-            .map(|m| {
-                let (role, role_color, body_style) = match m.role {
-                    OrchestratorRole::User => (
-                        "User",
-                        Color::Green,
-                        Style::default().fg(Color::White),
-                    ),
-                    OrchestratorRole::Assistant => (
-                        "Orchestrator",
-                        Color::Cyan,
-                        Style::default().fg(Color::White),
-                    ),
-                    OrchestratorRole::Tool => (
-                        "Tool",
-                        Color::Magenta,
-                        Style::default().fg(Color::Gray),
-                    ),
-                    OrchestratorRole::System => (
-                        "System",
-                        Color::DarkGray,
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                };
-
-                let mut spans = Vec::with_capacity(4);
-                if let Some(hhmm) = short_hhmm(&m.created_at) {
-                    spans.push(Span::styled(
-                        format!("{hhmm} "),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-                spans.push(Span::styled(
-                    format!("[{role}] "),
+        let mut lines = Vec::with_capacity(total_messages);
+        for m in &snapshot.messages {
+            let (role, role_color, body_style) = match m.role {
+                OrchestratorRole::User => (
+                    "User",
+                    Color::Green,
+                    Style::default().fg(Color::White),
+                ),
+                OrchestratorRole::Assistant => (
+                    "Orchestrator",
+                    Color::Cyan,
+                    Style::default().fg(Color::White),
+                ),
+                OrchestratorRole::Tool => (
+                    "Tool",
+                    Color::Magenta,
+                    Style::default().fg(Color::Gray),
+                ),
+                OrchestratorRole::System => (
+                    "System",
+                    Color::DarkGray,
                     Style::default()
-                        .fg(role_color)
-                        .add_modifier(Modifier::BOLD),
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            };
+
+            let mut spans = Vec::with_capacity(4);
+            if let Some(hhmm) = short_hhmm(&m.created_at) {
+                spans.push(Span::styled(
+                    format!("{hhmm} "),
+                    Style::default().fg(Color::DarkGray),
                 ));
-                if m.role == OrchestratorRole::Tool
-                    && let Some(ok) = m.tool_ok
-                {
-                    let (sym, col) = if ok {
-                        ("✓ ", Color::Green)
-                    } else {
-                        ("✗ ", Color::Red)
-                    };
-                    spans.push(Span::styled(sym, Style::default().fg(col)));
-                }
-                spans.push(Span::styled(m.text.as_str(), body_style));
-                Line::from(spans)
-            })
-            .collect()
+            }
+            spans.push(Span::styled(
+                format!("[{role}] "),
+                Style::default()
+                    .fg(role_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if m.role == OrchestratorRole::Tool
+                && let Some(ok) = m.tool_ok
+            {
+                let (sym, col) = if ok {
+                    ("✓ ", Color::Green)
+                } else {
+                    ("✗ ", Color::Red)
+                };
+                spans.push(Span::styled(sym, Style::default().fg(col)));
+            }
+            spans.push(Span::styled(m.text.as_str(), body_style));
+            lines.push(Line::from(spans));
+        }
+
+        for m in &snapshot.streaming_messages {
+            let (role, role_color) = match m.role {
+                OrchestratorRole::User => ("User", Color::Green),
+                OrchestratorRole::Assistant => ("Orchestrator", Color::Cyan),
+                OrchestratorRole::Tool => ("Tool", Color::Magenta),
+                OrchestratorRole::System => ("System", Color::DarkGray),
+            };
+
+            let mut spans = Vec::with_capacity(4);
+            if let Some(hhmm) = short_hhmm(&m.started_at) {
+                spans.push(Span::styled(
+                    format!("{hhmm} "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            spans.push(Span::styled(
+                format!("[{role}] "),
+                Style::default()
+                    .fg(role_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if m.text.is_empty() {
+                spans.push(Span::styled(
+                    "…",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    m.text.as_str(),
+                    Style::default().fg(Color::White),
+                ));
+                spans.push(Span::styled("▌", Style::default().fg(role_color)));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        lines
     };
 
     let border_color = match snapshot.status.voice_state {
@@ -756,7 +795,14 @@ fn render_orchestrator_pane(
     let scroll_y = state.log_scroll.unwrap_or(max_scroll).min(max_scroll);
     let is_live = state.log_scroll.is_none() || scroll_y >= max_scroll;
 
-    let status_badge = if is_live {
+    let status_badge = if is_live && is_streaming {
+        Span::styled(
+            " ◉ STREAMING ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if is_live {
         Span::styled(
             " ● LIVE ",
             Style::default()
@@ -772,7 +818,7 @@ fn render_orchestrator_pane(
         )
     };
 
-    let title = format!(" Orchestrator ({}) ", snapshot.messages.len());
+    let title = format!(" Orchestrator ({total_messages}) ");
     let log = draft_paragraph.scroll((scroll_y, 0)).block(
         Block::default()
             .borders(Borders::ALL)

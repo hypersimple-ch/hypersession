@@ -350,7 +350,9 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                                 .max(4)
                                         })
                                         .unwrap_or(16);
-                                    tui_state.scroll_log_up(snapshot.messages.len(), rows);
+                                    let total = snapshot.messages.len()
+                                        + snapshot.streaming_messages.len();
+                                    tui_state.scroll_log_up(total, rows);
                                 }
                                 KeyAction::ScrollLogDown => {
                                     let rows = terminal
@@ -361,7 +363,9 @@ async fn run_tui(runtime: Arc<DaemonRuntime>) -> Result<()> {
                                                 .max(4)
                                         })
                                         .unwrap_or(16);
-                                    tui_state.scroll_log_down(snapshot.messages.len(), rows);
+                                    let total = snapshot.messages.len()
+                                        + snapshot.streaming_messages.len();
+                                    tui_state.scroll_log_down(total, rows);
                                 }
                                 KeyAction::PttSpace => {
                                     if snapshot.status.muted || snapshot.status.ptt_active {

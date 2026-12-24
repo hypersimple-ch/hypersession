@@ -882,7 +882,8 @@ impl RealtimeVoiceEngine {
                 self.activity.user_speaking = false;
                 out.push(RealtimeEvent::SpeechStopped);
             }
-            "conversation.item.input_audio_transcription.delta" => {
+            "conversation.item.input_audio_transcription.delta"
+            | "input_audio_transcription.delta" => {
                 let delta = event
                     .get("delta")
                     .and_then(Value::as_str)

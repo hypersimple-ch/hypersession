@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hypersession_core::{AppConfig, TurnBoundaryDecision, VoiceProvider, VoiceState};
+use hypersession_core::{
+    AppConfig, OrchestratorRole, TurnBoundaryDecision, VoiceProvider, VoiceState,
+};
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, LocalSpeechDetector,
     PlaybackRingBuffer, ProviderEndpointConfig, RealtimeEvent, RealtimeVoiceEngine, WakeReason,
@@ -290,6 +292,7 @@ impl VoiceBridge {
                         Err(err) => {
                             warn!(%err, "Realtime WS error");
                             self.engine.sleep().await;
+                            self.runtime.clear_all_streaming_messages();
                             self.runtime.set_voice_state(VoiceState::Error);
                         }
                     }
@@ -298,6 +301,7 @@ impl VoiceBridge {
         }
 
         self.engine.sleep().await;
+        self.runtime.clear_all_streaming_messages();
         self.runtime.set_voice_state(VoiceState::Off);
         if let Some(handle) = audio_task {
             let _ = handle.await;
@@ -335,6 +339,7 @@ impl VoiceBridge {
             if !st.voice_enabled {
                 self.speech_detector.reset();
                 self.engine.sleep().await;
+                self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Off);
             } else if self.engine.has_active_api_key() && !self.engine.is_connected() {
                 if let Err(err) = self.engine.wake(WakeReason::Manual).await {
@@ -351,6 +356,7 @@ impl VoiceBridge {
         if st.provider != self.last_provider {
             let next = st.provider;
             self.last_provider = next;
+            self.runtime.clear_all_streaming_messages();
             if self.engine.has_api_key(next) || !self.engine.is_connected() {
                 if let Err(err) = self.engine.switch_provider(next).await {
                     warn!(%err, provider = next.as_str(), "failed to switch voice provider");
@@ -397,6 +403,8 @@ impl VoiceBridge {
                     name,
                     arguments,
                 } => {
+                    self.runtime
+                        .clear_streaming_message(OrchestratorRole::Assistant);
                     let output = self.executor.execute(&name, &arguments).await;
                     let ok = output.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     // OrchestratorToolExecutor already persists the single SQLite Tool row.
@@ -409,6 +417,10 @@ impl VoiceBridge {
                     }
                 }
                 RealtimeEvent::TurnBoundary { .. } => {
+                    self.runtime
+                        .clear_streaming_message(OrchestratorRole::Assistant);
+                    self.runtime
+                        .clear_empty_streaming_message(OrchestratorRole::User);
                     if self.last_voice_enabled {
                         self.drain_and_announce().await;
                     }
@@ -416,17 +428,40 @@ impl VoiceBridge {
                 }
                 RealtimeEvent::SpeechStarted => {
                     info!("realtime: user speech started");
+                    self.runtime
+                        .begin_streaming_message(OrchestratorRole::User, None);
                     self.sync_voice_state_to_runtime();
                 }
                 RealtimeEvent::SpeechStopped => {
                     info!("realtime: user speech stopped");
                     self.sync_voice_state_to_runtime();
                 }
-                RealtimeEvent::UserTranscriptCompleted { transcript, .. } => {
+                RealtimeEvent::UserTranscriptDelta { item_id, delta } => {
+                    self.runtime.append_streaming_delta(
+                        OrchestratorRole::User,
+                        item_id.as_deref(),
+                        &delta,
+                    );
+                }
+                RealtimeEvent::UserTranscriptCompleted {
+                    item_id,
+                    transcript,
+                } => {
                     info!(%transcript, "realtime: user transcript");
+                    self.runtime
+                        .finish_streaming_message(OrchestratorRole::User, item_id.as_deref());
+                }
+                RealtimeEvent::AssistantTranscriptDelta { delta } => {
+                    self.runtime.append_streaming_delta(
+                        OrchestratorRole::Assistant,
+                        None,
+                        &delta,
+                    );
                 }
                 RealtimeEvent::AssistantTranscriptCompleted { transcript } => {
                     info!(%transcript, "realtime: assistant transcript");
+                    self.runtime
+                        .finish_streaming_message(OrchestratorRole::Assistant, None);
                 }
                 RealtimeEvent::Connected { provider, resumed } => {
                     info!(provider = provider.as_str(), resumed, "realtime: connected");
@@ -434,17 +469,19 @@ impl VoiceBridge {
                 }
                 RealtimeEvent::Disconnected { provider, reason } => {
                     warn!(provider = provider.as_str(), %reason, "realtime: disconnected");
+                    self.runtime.clear_all_streaming_messages();
                     self.sync_voice_state_to_runtime();
                 }
                 RealtimeEvent::Slept { provider } => {
                     info!(provider = provider.as_str(), "realtime: slept");
+                    self.runtime.clear_all_streaming_messages();
                     self.sync_voice_state_to_runtime();
                 }
                 RealtimeEvent::Error { message } => {
                     warn!(%message, "Realtime server error");
+                    self.runtime.clear_all_streaming_messages();
                     self.runtime.set_voice_state(VoiceState::Error);
                 }
-                _ => {}
             }
         }
     }

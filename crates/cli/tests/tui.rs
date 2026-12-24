@@ -588,3 +588,113 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
     assert!(rendered_after.contains("* [agy] ui-polish"));
     assert!(rendered_after.contains("Queue empty"));
 }
+
+#[test]
+fn tui_renders_live_streaming_user_and_assistant_messages_until_finalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tui_stream.db");
+    let sock = dir.path().join("tui_stream.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::new(&cfg, store.clone()));
+    let mut rev_rx = runtime.subscribe();
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+    // 1. User starts speaking -> placeholder ellipsis + STREAMING badge
+    let _ = rev_rx.borrow_and_update();
+    runtime.begin_streaming_message(OrchestratorRole::User, None);
+    assert!(rev_rx.has_changed().unwrap());
+
+    terminal
+        .draw(|frame| render_snapshot(frame, &runtime.snapshot()))
+        .unwrap();
+    let frame1 = buffer_text(&terminal);
+    assert!(frame1.contains("STREAMING"), "missing STREAMING badge:\n{frame1}");
+    assert!(frame1.contains("[User] …"), "missing speech placeholder:\n{frame1}");
+    assert!(frame1.contains("Orchestrator (1)"), "missing count:\n{frame1}");
+
+    // 2. User transcript deltas stream in + assistant starts streaming in parallel
+    runtime.append_streaming_delta(OrchestratorRole::User, Some("item-1"), "Bonjour ");
+    runtime.append_streaming_delta(OrchestratorRole::User, Some("item-1"), "l'assistant");
+    runtime.append_streaming_delta(OrchestratorRole::Assistant, None, "Salut, ");
+    runtime.append_streaming_delta(OrchestratorRole::Assistant, None, "je vérifie");
+
+    terminal
+        .draw(|frame| render_snapshot(frame, &runtime.snapshot()))
+        .unwrap();
+    let frame2 = buffer_text(&terminal);
+    assert!(
+        frame2.contains("[User] Bonjour l'assistant▌"),
+        "missing live user transcript:\n{frame2}"
+    );
+    assert!(
+        frame2.contains("[Orchestrator] Salut, je vérifie▌"),
+        "missing live assistant transcript:\n{frame2}"
+    );
+    assert!(frame2.contains("Orchestrator (2)"), "missing count:\n{frame2}");
+
+    // 3. User transcript finalizes in SQLite -> transitions cleanly, assistant stays streaming
+    store
+        .append_orchestrator_message(&OrchestratorMessage {
+            id: "u1".into(),
+            role: OrchestratorRole::User,
+            text: "Bonjour l'assistant".into(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Openai),
+            created_at: "2026-12-24T09:00:00Z".into(),
+            updated_at: "2026-12-24T09:00:00Z".into(),
+        })
+        .unwrap();
+    let _ = rev_rx.borrow_and_update();
+    runtime.finish_streaming_message(OrchestratorRole::User, Some("item-1"));
+    assert!(rev_rx.has_changed().unwrap());
+
+    terminal
+        .draw(|frame| render_snapshot(frame, &runtime.snapshot()))
+        .unwrap();
+    let frame3 = buffer_text(&terminal);
+    assert!(
+        frame3.contains("[User] Bonjour l'assistant") && !frame3.contains("l'assistant▌"),
+        "user message should be finalized without cursor:\n{frame3}"
+    );
+    assert!(
+        frame3.contains("[Orchestrator] Salut, je vérifie▌"),
+        "assistant should still be streaming:\n{frame3}"
+    );
+    assert!(frame3.contains("STREAMING"), "still streaming assistant:\n{frame3}");
+
+    // 4. Assistant finishes -> returns to LIVE badge, no streaming cursor
+    store
+        .append_orchestrator_message(&OrchestratorMessage {
+            id: "a1".into(),
+            role: OrchestratorRole::Assistant,
+            text: "Salut, je vérifie tout ça.".into(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Openai),
+            created_at: "2026-12-24T09:00:01Z".into(),
+            updated_at: "2026-12-24T09:00:01Z".into(),
+        })
+        .unwrap();
+    runtime.finish_streaming_message(OrchestratorRole::Assistant, None);
+
+    terminal
+        .draw(|frame| render_snapshot(frame, &runtime.snapshot()))
+        .unwrap();
+    let frame4 = buffer_text(&terminal);
+    assert!(frame4.contains("LIVE"), "should return to LIVE badge:\n{frame4}");
+    assert!(!frame4.contains("STREAMING"), "should not show STREAMING:\n{frame4}");
+    assert!(!frame4.contains('▌'), "cursor should disappear when finalized:\n{frame4}");
+    assert!(
+        frame4.contains("Salut, je vérifie tout ça."),
+        "missing finalized assistant message:\n{frame4}"
+    );
+}

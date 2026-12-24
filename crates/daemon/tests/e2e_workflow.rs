@@ -970,3 +970,163 @@ async fn hands_free_speech_wakes_voice_bridge_from_standby_without_ptt() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn voice_bridge_streams_user_and_assistant_transcript_deltas_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = EphemeralBackend::start().await;
+
+    let mut env = HashMap::new();
+    env.insert(
+        "DB_PATH".into(),
+        tmp.path().join("stream.db").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        tmp.path()
+            .join("stream.sock")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert("VOICE_PROVIDER".into(), "openai".into());
+    env.insert("OPENAI_API_KEY".into(), "oai-key".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&cfg.db_path).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let paths = DiscoveryPaths {
+        hypersession_workers_dir: tmp.path().join("workers"),
+        session_bridge_dir: tmp.path().join("bridge"),
+        proc_root: tmp.path().join("proc"),
+    };
+    let runtime = Arc::new(DaemonRuntime::with_transport(
+        &cfg,
+        store.clone(),
+        transport,
+        paths,
+    ));
+
+    let el_cfg = ProviderEndpointConfig {
+        provider: VoiceProvider::Elevenlabs,
+        api_key: None,
+        api_base_url: backend.http_base(),
+        ws_url_override: Some(backend.ws_url("/v1/convai/realtime")),
+        model: "eleven_realtime_v1_max".into(),
+        voice: "brian".into(),
+        language: None,
+        speed: 1.0,
+        openai_direct_bearer: false,
+    };
+    let oai_cfg = ProviderEndpointConfig {
+        provider: VoiceProvider::Openai,
+        api_key: Some("oai-key".into()),
+        api_base_url: backend.http_base(),
+        ws_url_override: Some(backend.ws_url("/v1/realtime")),
+        model: "gpt-realtime".into(),
+        voice: "marin".into(),
+        language: None,
+        speed: 1.0,
+        openai_direct_bearer: false,
+    };
+
+    let bridge = VoiceBridge::new(
+        runtime.clone(),
+        VoiceBridgeConfig {
+            elevenlabs: el_cfg,
+            openai: oai_cfg,
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 0,
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = bridge.spawn_with_audio(None, false);
+
+    // Wait for session.update so WS is connected.
+    let _ = wait_for_ws_predicate(&backend.capture, "session.update", |msgs| {
+        msgs.iter().any(|m| m["type"] == "session.update")
+    })
+    .await;
+
+    let mut rev_rx = runtime.subscribe();
+    async fn wait_snapshot(
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        rt: &Arc<DaemonRuntime>,
+        pred: impl Fn(&hypersession_daemon::RuntimeSnapshot) -> bool,
+    ) -> hypersession_daemon::RuntimeSnapshot {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = rt.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for snapshot condition");
+            tokio::time::timeout(remaining, rx.changed())
+                .await
+                .expect("watch timeout")
+                .expect("watch closed");
+        }
+    }
+
+    // Stream user speech + deltas before completion.
+    backend.send_ws_event(json!({ "type": "input_audio_buffer.speech_started" }));
+    backend.send_ws_event(json!({
+        "type": "conversation.item.input_audio_transcription.delta",
+        "item_id": "item_u1",
+        "delta": "Lance "
+    }));
+    backend.send_ws_event(json!({
+        "type": "conversation.item.input_audio_transcription.delta",
+        "item_id": "item_u1",
+        "delta": "les tests"
+    }));
+
+    let snap = wait_snapshot(&mut rev_rx, &runtime, |s| {
+        s.streaming_messages
+            .iter()
+            .any(|m| m.role == OrchestratorRole::User && m.text == "Lance les tests")
+    })
+    .await;
+    assert!(snap.messages.is_empty(), "draft must not hit SQLite yet");
+
+    // Assistant starts streaming while user transcription finishes.
+    backend.send_ws_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Je lance "
+    }));
+    backend.send_ws_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "cargo test."
+    }));
+
+    let snap = wait_snapshot(&mut rev_rx, &runtime, |s| {
+        s.streaming_messages
+            .iter()
+            .any(|m| m.role == OrchestratorRole::Assistant && m.text == "Je lance cargo test.")
+    })
+    .await;
+    assert_eq!(snap.streaming_messages.len(), 2);
+
+    // Finalize user and assistant transcripts.
+    backend.send_ws_event(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u1",
+        "transcript": "Lance les tests"
+    }));
+    backend.send_ws_event(json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": "Je lance cargo test."
+    }));
+
+    let snap = wait_snapshot(&mut rev_rx, &runtime, |s| {
+        s.streaming_messages.is_empty() && s.messages.len() == 2
+    })
+    .await;
+    assert_eq!(snap.messages[0].role, OrchestratorRole::User);
+    assert_eq!(snap.messages[0].text, "Lance les tests");
+    assert_eq!(snap.messages[1].role, OrchestratorRole::Assistant);
+    assert_eq!(snap.messages[1].text, "Je lance cargo test.");
+
+    handle.shutdown().await;
+}
