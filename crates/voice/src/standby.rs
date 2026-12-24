@@ -23,13 +23,13 @@ pub struct LocalSpeechDetector {
 impl Default for LocalSpeechDetector {
     fn default() -> Self {
         Self {
-            min_rms_threshold: 0.018,
+            min_rms_threshold: 0.004,
             noise_floor_multiplier: 3.0,
-            min_noise_floor: 0.001,
+            min_noise_floor: 0.0004,
             max_noise_floor: 0.05,
             noise_alpha: 0.05,
             min_speech_frames: 2,
-            noise_floor: 0.004,
+            noise_floor: 0.001,
             consecutive_speech_frames: 0,
         }
     }

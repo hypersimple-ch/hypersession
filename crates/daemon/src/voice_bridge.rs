@@ -5,7 +5,7 @@ use hypersession_core::{AppConfig, TurnBoundaryDecision, VoiceProvider, VoiceSta
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, LocalSpeechDetector,
     PlaybackRingBuffer, ProviderEndpointConfig, RealtimeEvent, RealtimeVoiceEngine, WakeReason,
-    open_default_audio_or_null, pcm16_le_to_f32,
+    compute_rms, open_default_audio_or_null, pcm16_le_to_f32,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -193,6 +193,9 @@ impl VoiceBridge {
             }
         }
 
+        let mut mic_frames: u64 = 0;
+        let mut mic_peak_rms: f32 = 0.0;
+
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -227,21 +230,41 @@ impl VoiceBridge {
                     }
                 }
                 Some(pcm16) = mic_rx.recv() => {
+                    mic_frames += 1;
+                    let samples = pcm16_le_to_f32(&pcm16);
+                    let rms = compute_rms(&samples);
+                    if rms > mic_peak_rms {
+                        mic_peak_rms = rms;
+                    }
+                    if mic_frames.is_multiple_of(100) {
+                        debug!(
+                            frames = mic_frames,
+                            peak_rms = mic_peak_rms,
+                            noise_floor = self.speech_detector.noise_floor(),
+                            min_rms_threshold = self.speech_detector.min_rms_threshold,
+                            connected = self.engine.is_connected(),
+                            muted = self.gates.is_muted(),
+                            ptt = self.gates.is_ptt_active(),
+                            "mic audio heartbeat"
+                        );
+                        mic_peak_rms = 0.0;
+                    }
                     if self.last_voice_enabled && self.gates.should_transmit_mic() {
                         if !self.engine.is_connected() {
                             if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
                                 debug!(%err, "failed to buffer pre-roll mic audio chunk");
                             }
-                            if !self.gates.is_muted() && self.engine.has_active_api_key() {
-                                let samples = pcm16_le_to_f32(&pcm16);
-                                if self.speech_detector.push_frame(&samples) {
-                                    self.speech_detector.reset();
-                                    if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
-                                        warn!(%err, "failed to wake voice engine on unmuted speech");
-                                        self.runtime.set_voice_state(VoiceState::Error);
-                                    } else {
-                                        self.sync_voice_state_to_runtime();
-                                    }
+                            if !self.gates.is_muted()
+                                && self.engine.has_active_api_key()
+                                && self.speech_detector.push_frame(&samples)
+                            {
+                                info!(rms, noise_floor = self.speech_detector.noise_floor(), "local speech detected; waking voice engine");
+                                self.speech_detector.reset();
+                                if let Err(err) = self.engine.wake(WakeReason::UnmuteSpeech).await {
+                                    warn!(%err, "failed to wake voice engine on unmuted speech");
+                                    self.runtime.set_voice_state(VoiceState::Error);
+                                } else {
+                                    self.sync_voice_state_to_runtime();
                                 }
                             }
                         } else if let Err(err) = self.engine.send_audio_pcm16(&pcm16).await {
@@ -391,11 +414,30 @@ impl VoiceBridge {
                     }
                     self.sync_voice_state_to_runtime();
                 }
-                RealtimeEvent::SpeechStarted
-                | RealtimeEvent::SpeechStopped
-                | RealtimeEvent::Connected { .. }
-                | RealtimeEvent::Disconnected { .. }
-                | RealtimeEvent::Slept { .. } => {
+                RealtimeEvent::SpeechStarted => {
+                    info!("realtime: user speech started");
+                    self.sync_voice_state_to_runtime();
+                }
+                RealtimeEvent::SpeechStopped => {
+                    info!("realtime: user speech stopped");
+                    self.sync_voice_state_to_runtime();
+                }
+                RealtimeEvent::UserTranscriptCompleted { transcript, .. } => {
+                    info!(%transcript, "realtime: user transcript");
+                }
+                RealtimeEvent::AssistantTranscriptCompleted { transcript } => {
+                    info!(%transcript, "realtime: assistant transcript");
+                }
+                RealtimeEvent::Connected { provider, resumed } => {
+                    info!(provider = provider.as_str(), resumed, "realtime: connected");
+                    self.sync_voice_state_to_runtime();
+                }
+                RealtimeEvent::Disconnected { provider, reason } => {
+                    warn!(provider = provider.as_str(), %reason, "realtime: disconnected");
+                    self.sync_voice_state_to_runtime();
+                }
+                RealtimeEvent::Slept { provider } => {
+                    info!(provider = provider.as_str(), "realtime: slept");
                     self.sync_voice_state_to_runtime();
                 }
                 RealtimeEvent::Error { message } => {

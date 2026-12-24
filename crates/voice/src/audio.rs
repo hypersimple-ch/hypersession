@@ -160,7 +160,7 @@ impl Aec3Processor {
         let mut builder = linear::builder(format, format)
             .enable_high_pass_filter(true)
             .enable_noise_suppression(true)
-            .enable_gain_controller2(false)
+            .enable_gain_controller2(true)
             .enable_post_filter(true);
         if let Some(delay_ms) = initial_delay_ms {
             builder = builder.initial_delay_ms(delay_ms);

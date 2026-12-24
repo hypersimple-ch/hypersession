@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::audio::{PlaybackRingBuffer, REALTIME_SAMPLE_RATE};
@@ -419,6 +420,7 @@ impl RealtimeConnection {
             }
         }
 
+        info!(provider = cfg.provider.as_str(), ws_url = %ws_url, "connecting Realtime WebSocket");
         let (stream, _resp) = connect_async(request)
             .await
             .map_err(|e| VoiceError::WebSocket(e.to_string()))?;
@@ -432,6 +434,7 @@ impl RealtimeConnection {
 
         let update = build_session_update_event(cfg, instructions);
         conn.send_json(&update).await?;
+        info!(provider = cfg.provider.as_str(), "Realtime WebSocket connected; session.update sent");
 
         Ok(conn)
     }
@@ -856,6 +859,12 @@ impl RealtimeVoiceEngine {
     pub fn handle_server_event(&mut self, event: &Value) -> Vec<RealtimeEvent> {
         let mut out = Vec::new();
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+        if event_type != "response.output_audio.delta" && event_type != "response.audio.delta" {
+            debug!(event_type, "realtime server event");
+        }
+        if event_type == "error" {
+            warn!(%event, "realtime server error frame");
+        }
         self.last_activity_at = Instant::now();
 
         match event_type {
