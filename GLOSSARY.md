@@ -13,12 +13,12 @@ The conversational agent the user speaks with to discuss progress, dispatch requ
 _Avoid_: voice agent, agent de discussion, router
 
 **Worker**:
-An external coding agent assigned to an independent task that runs autonomously and escalates only when finished or when it needs clarification or explicit confirmation.
-_Avoid_: subagent, agent, session
+An external coding agent — either adopted from an already-running session or spawned for a new task — that works autonomously and escalates only when finished, blocked on clarification, or failed.
+_Avoid_: subagent, agent, session, tab
 
 **Focus**:
-The Worker currently displayed to the user and serving as the active subject of conversation.
-_Avoid_: active chat, selected window
+The Worker currently targeted by the Orchestrator as the active subject of conversation; shifting Focus brings that Worker into view, while browsing other Workers directly does not shift Focus.
+_Avoid_: active chat, selected window, active tab
 
 ## Coordination
 

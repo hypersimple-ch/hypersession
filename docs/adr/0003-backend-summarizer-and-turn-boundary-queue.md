@@ -16,4 +16,4 @@ A lightweight backend LLM summarizes each completed or blocked Worker turn into 
 
 - When one Worker waits at a Turn Boundary, the Orchestrator announces it and automatically shifts Focus to it.
 - When multiple Workers wait, the Orchestrator delivers a Briefing of what each needs and shifts Focus only after the user chooses.
-- Direct keyboard messages typed in a Worker's UI chat are silently synced to the Orchestrator's context to prevent state drift.
+- Direct keyboard-initiated turns in a Worker sync silently to the Orchestrator's context when that Worker's terminal window is focused, and enter the Attention Queue only when unfocused, blocked on input, or failed.

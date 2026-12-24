@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0005
 ---
 
 # Drive Workers via Paseo (Native `omp` / ACP Providers)

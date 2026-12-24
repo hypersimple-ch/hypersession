@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0005
 ---
 
 # Paseo Sidecar Integration with Embedded Iframe Focus

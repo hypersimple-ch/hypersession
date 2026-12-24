@@ -1,7 +1,7 @@
 # ADR-0002: Browser Realtime Voice + Persistent Local Control Plane
 
 ## Status
-Accepted (Updated for ElevenLabs Realtime Conversations API + OpenAI Realtime option)
+Superseded by ADR-0006
 
 ## Context
 Hypersession needs low-latency, natural hands-free voice (VAD, barge-in, mute, Spacebar PTT while muted) combined with persistent orchestration state that survives browser reloads and coordinates multiple concurrent Workers.
