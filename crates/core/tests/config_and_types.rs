@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, DaemonStatus, DispatchMode, PendingQuestion,
-    QuestionOption, TurnSource, VoiceProvider, VoiceState, WorkerCli, WorkerEvent,
+    QuestionOption, TurnSource, VoiceProvider, VoiceState, WorkerCli, WorkerEvent, default_db_path,
 };
 
 #[test]
@@ -78,7 +78,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     let env: HashMap<String, String> = HashMap::new();
     let cfg = AppConfig::from_map(&env).unwrap();
 
-    assert_eq!(cfg.db_path, PathBuf::from("./data/hypersession.db"));
+    assert_eq!(cfg.db_path, default_db_path(None, None));
     assert_eq!(cfg.voice_provider, VoiceProvider::Elevenlabs);
     assert!((cfg.voice_speed - 1.15).abs() < f32::EPSILON);
     assert_eq!(cfg.voice_idle_sleep_ms, 30_000);
@@ -92,12 +92,45 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
         "https://api.openai.com/v1/chat/completions"
     );
     assert_eq!(cfg.summarizer_model, "gpt-4.1-mini");
+    assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
+    assert_eq!(cfg.default_worker_model, None);
 
     let expected_fallback = PathBuf::from(format!(
         "/tmp/hypersession-{}.sock",
         unsafe { libc::geteuid() }
     ));
     assert_eq!(cfg.socket_path, expected_fallback);
+}
+
+#[test]
+fn default_db_path_uses_xdg_state_home_or_local_state_fallback() {
+    assert_eq!(
+        default_db_path(Some("/xdg/state"), Some("/home/alice")),
+        PathBuf::from("/xdg/state/hypersession/hypersession.db")
+    );
+    assert_eq!(
+        default_db_path(Some(""), Some("/home/alice")),
+        PathBuf::from("/home/alice/.local/state/hypersession/hypersession.db")
+    );
+    assert_eq!(
+        default_db_path(None, Some("/home/alice")),
+        PathBuf::from("/home/alice/.local/state/hypersession/hypersession.db")
+    );
+
+    let mut env = HashMap::new();
+    env.insert("XDG_STATE_HOME".into(), "/custom/state".into());
+    env.insert("DEFAULT_WORKER_CLI".into(), "agy".into());
+    env.insert("DEFAULT_WORKER_MODEL".into(), "gemini-4-neon-high".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(
+        cfg.db_path,
+        PathBuf::from("/custom/state/hypersession/hypersession.db")
+    );
+    assert_eq!(cfg.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(
+        cfg.default_worker_model.as_deref(),
+        Some("gemini-4-neon-high")
+    );
 }
 
 #[test]
