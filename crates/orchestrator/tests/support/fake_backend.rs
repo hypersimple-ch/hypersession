@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use hypersession_core::{DispatchMode, PendingQuestion, Worker};
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredWorker,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredWorker, SkillEntry,
     SpawnWorkerRequest, SpawnedWorkerHandle, TransportError, WorkerBackend, WorkerContext,
     WorkerLivenessReport, answer_worker_question_with_cli, read_transcript_tail,
     resolve_transcript_path,
@@ -38,6 +38,8 @@ pub struct FakeWorkerBackend {
     pub next_spawn_pid: Mutex<u32>,
     pub spawn_with_kitty: Mutex<bool>,
     pub dispatches: Mutex<Vec<DispatchCall>>,
+    pub slash_dispatches: Mutex<Vec<DispatchCall>>,
+    pub skills: Mutex<Vec<SkillEntry>>,
     pub cancels: Mutex<Vec<String>>,
     pub controls: Mutex<Vec<ControlCall>>,
     pub answers: Mutex<Vec<AnswerCall>>,
@@ -177,6 +179,24 @@ impl WorkerBackend for FakeWorkerBackend {
 
     async fn list_models(&self, _workers: &[Worker]) -> Result<Vec<String>, TransportError> {
         Ok(self.models.lock().unwrap().clone())
+    }
+
+    async fn list_skills(&self, _worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+        Ok(self.skills.lock().unwrap().clone())
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        worker: &Worker,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        self.slash_dispatches.lock().unwrap().push(DispatchCall {
+            worker_id: worker.id.clone(),
+            message: command_text.to_string(),
+            mode,
+        });
+        Ok(())
     }
 
     async fn read_context(

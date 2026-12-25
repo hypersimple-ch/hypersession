@@ -534,6 +534,11 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         "without inventing",
         "dispatch",
         "skill",
+        "project",
+        "model",
+        "provider",
+        "branch",
+        "worker naming",
     ] {
         assert!(
             sys_lower.contains(needle),
@@ -550,18 +555,26 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         "test output must exceed MAX_SUMMARY_CHARS (320)"
     );
 
-    let cases = [
-        (PromptRefinementMode::Dispatch, "dispatch"),
+    for (mode, expected_mode_hints) in [
+        (PromptRefinementMode::Dispatch, vec!["dispatch"]),
         (
             PromptRefinementMode::Skill {
                 skill_name: "grill-me".into(),
             },
-            "grill-me",
+            vec!["grill-me"],
         ),
-        (PromptRefinementMode::InlineWorkerCreate, "inline worker creation"),
-    ];
-
-    for (mode, expected_mode_hint) in cases {
+        (
+            PromptRefinementMode::InlineWorkerCreate,
+            vec![
+                "inline worker creation",
+                "project",
+                "model",
+                "provider",
+                "branch",
+                "worker naming",
+            ],
+        ),
+    ] {
         let body = serde_json::json!({
             "choices": [{
                 "message": { "content": long_refined }
@@ -613,12 +626,13 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
             PROMPT_REFINEMENT_SYSTEM_PROMPT
         );
         let user_content = payload["messages"][1]["content"].as_str().unwrap();
-        assert!(
-            user_content
-                .to_ascii_lowercase()
-                .contains(expected_mode_hint),
-            "expected mode hint '{expected_mode_hint}' in user prompt: {user_content}"
-        );
+        let user_lower = user_content.to_ascii_lowercase();
+        for hint in expected_mode_hints {
+            assert!(
+                user_lower.contains(hint),
+                "expected mode hint '{hint}' in user prompt: {user_content}"
+            );
+        }
         assert!(user_content.contains("compute_backoff_ms"));
         assert!(user_content.contains("Tu veux garder le jitter borné à 250ms ?"));
         assert!(user_content.contains("DEFAULT_IDLE_SLEEP_MS"));
