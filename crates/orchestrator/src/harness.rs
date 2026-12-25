@@ -198,15 +198,45 @@ async fn refine_and_apply_prompt(
     target_field: &str,
     arguments: &mut Value,
     cancel_rx: &watch::Receiver<bool>,
+    call_id: &str,
+    tool: &str,
 ) -> bool {
     let input = PromptRefinementInput { mode, dialogue };
     let refined = summarizer.refine_prompt(&input).await;
     if *cancel_rx.borrow() {
+        debug!(
+            call_id = %call_id,
+            tool = %tool,
+            target_field,
+            "prompt refinement discarded because tool call was cancelled"
+        );
         return false;
     }
     if !refined.trim().is_empty()
         && let Some(obj) = arguments.as_object_mut()
     {
+        let before = obj
+            .get(target_field)
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let changed = before.as_deref() != Some(refined.as_str());
+        info!(
+            call_id = %call_id,
+            tool = %tool,
+            target_field,
+            changed,
+            before_chars = before.as_deref().map_or(0, |s| s.chars().count()),
+            after_chars = refined.chars().count(),
+            "applied refined prompt to tool arguments"
+        );
+        debug!(
+            call_id = %call_id,
+            tool = %tool,
+            target_field,
+            before = before.as_deref().unwrap_or(""),
+            after = %refined,
+            "refined tool prompt diff"
+        );
         obj.insert(target_field.to_string(), Value::String(refined));
     }
     true
@@ -968,6 +998,11 @@ impl OrchestratorHarness {
                 self.announced_attention_ids.clear();
             }
             Ok((decision, Some(prompt))) => {
+                let decision_label = match &decision {
+                    TurnBoundaryDecision::None => "none",
+                    TurnBoundaryDecision::ConfirmNext { .. } => "confirm_next",
+                    TurnBoundaryDecision::Briefing { .. } => "briefing",
+                };
                 let items: &[hypersession_core::AttentionItem] = match decision {
                     TurnBoundaryDecision::None => &[],
                     TurnBoundaryDecision::ConfirmNext { ref item } => std::slice::from_ref(item),
@@ -991,10 +1026,24 @@ impl OrchestratorHarness {
                         warn!(%err, "failed to send Turn Boundary prompt to session");
                         self.runtime.set_voice_state(VoiceState::Error);
                     } else {
+                        info!(
+                            decision = decision_label,
+                            items = items.len(),
+                            prompt_chars = prompt.chars().count(),
+                            prompt = %prompt,
+                            "sent attention summary to voice orchestrator"
+                        );
                         self.mark_active();
                         self.sync_voice_state_to_runtime();
                     }
                 } else {
+                    info!(
+                        decision = decision_label,
+                        items = items.len(),
+                        prompt_chars = prompt.chars().count(),
+                        prompt = %prompt,
+                        "queued attention summary for voice orchestrator wake"
+                    );
                     self.standby.pending_turn_boundary_prompt = Some(prompt);
                     self.wake(WakeReason::PendingAttention).await;
                 }
@@ -1065,21 +1114,38 @@ impl OrchestratorHarness {
                 }
                 ev = event_rx.recv() => {
                     match ev {
-                        Ok(RuntimeEvent::SilentContextSync { text, .. }) => {
+                        Ok(RuntimeEvent::SilentContextSync { agent_name, text, .. }) => {
                             if let Some(session) = self.session.as_mut() {
                                 if let Err(err) = session.send_silent_context(&text).await {
                                     debug!(%err, "failed to inject silent context sync");
+                                } else {
+                                    info!(
+                                        agent = %agent_name,
+                                        text = %text,
+                                        "sent silent context sync to voice orchestrator"
+                                    );
                                 }
                             } else {
+                                info!(
+                                    agent = %agent_name,
+                                    text = %text,
+                                    "queued silent context sync for voice orchestrator wake"
+                                );
                                 self.standby.pending_silent_syncs.push_back(text);
                             }
                         }
-                        Ok(RuntimeEvent::AttentionEnqueued { .. }) => {
+                        Ok(RuntimeEvent::AttentionEnqueued { item }) => {
                             if self.is_voice_idle()
                                 && self.last_voice_enabled
                                 && self.can_announce_by_voice()
                             {
                                 self.drain_and_announce().await;
+                            } else {
+                                debug!(
+                                    agent = %item.agent_name,
+                                    reason = item.reason.as_str(),
+                                    "attention enqueued; waiting for turn boundary"
+                                );
                             }
                         }
                         Ok(RuntimeEvent::TurnBoundary { .. }) => {}
@@ -1399,6 +1465,8 @@ impl OrchestratorHarness {
                                 target_field,
                                 &mut arguments,
                                 &cancel_rx_check,
+                                &call_id_task,
+                                &name_task,
                             )
                             .await
                             {
@@ -1419,16 +1487,24 @@ impl OrchestratorHarness {
                             dialogue,
                             watermark,
                         } => {
-                            if !is_dispatch_answering_question(&arguments, &runtime)
-                                && !refine_and_apply_prompt(
-                                    &summarizer,
-                                    PromptRefinementMode::Dispatch,
-                                    dialogue,
-                                    "message",
-                                    &mut arguments,
-                                    &cancel_rx_check,
-                                )
-                                .await
+                            if is_dispatch_answering_question(&arguments, &runtime) {
+                                debug!(
+                                    call_id = %call_id_task,
+                                    tool = %name_task,
+                                    reason = "answering_question",
+                                    "skipped prompt refinement"
+                                );
+                            } else if !refine_and_apply_prompt(
+                                &summarizer,
+                                PromptRefinementMode::Dispatch,
+                                dialogue,
+                                "message",
+                                &mut arguments,
+                                &cancel_rx_check,
+                                &call_id_task,
+                                &name_task,
+                            )
+                            .await
                             {
                                 send_cancelled_completion(
                                     &done_tx,

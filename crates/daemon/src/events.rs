@@ -11,7 +11,7 @@ use hypersession_core::{
     format_turn_boundary_prompt,
 };
 use hypersession_terminal::{TranscriptRole, AgentContext, resolve_git_metadata};
-use tracing::debug;
+use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::{DaemonError, DaemonRuntime};
@@ -252,6 +252,18 @@ impl DaemonRuntime {
                 self.store.upsert_agent(&agent)?;
 
                 let item = enqueue_attention(&self.store, &agent, AttentionReason::NeedsInput, &summary.summary, summary.needs_from_user.clone())?;
+                info!(
+                    agent = %agent.name,
+                    agent_id = %agent.id,
+                    reason = AttentionReason::NeedsInput.as_str(),
+                    summary_status = summary.status.as_str(),
+                    used_fallback = summary.used_fallback,
+                    transcript_excerpts = input.transcript.len(),
+                    route = "attention_queue",
+                    summary = %summary.summary,
+                    needs_from_user = summary.needs_from_user.as_deref().unwrap_or(""),
+                    "agent turn summarized and routed"
+                );
                 let ev = RuntimeEvent::AttentionEnqueued { item };
                 self.emit_runtime_event(ev.clone());
                 self.notify_changed();
@@ -356,6 +368,27 @@ impl DaemonRuntime {
                     )?;
                     RuntimeEvent::AttentionEnqueued { item }
                 };
+
+                info!(
+                    agent = %agent.name,
+                    agent_id = %agent.id,
+                    turn_source = ?turn_source,
+                    kitty_focused = ?resolved_kitty_focused,
+                    canceled,
+                    has_error,
+                    reason = reason.as_str(),
+                    summary_status = summary.status.as_str(),
+                    used_fallback = summary.used_fallback,
+                    transcript_excerpts = input.transcript.len(),
+                    route = if is_silent_keyboard_completion {
+                        "silent_context_sync"
+                    } else {
+                        "attention_queue"
+                    },
+                    summary = %summary.summary,
+                    needs_from_user = summary.needs_from_user.as_deref().unwrap_or(""),
+                    "agent turn summarized and routed"
+                );
 
                 self.emit_runtime_event(ev.clone());
                 self.notify_changed();

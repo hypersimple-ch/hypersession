@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{AttentionReason, SummarizerState};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tracing::{debug, info, warn};
 
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Agent turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Agent names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
@@ -314,19 +315,76 @@ impl TurnSummarizer {
 
     pub async fn summarize(&self, input: &SummaryInput) -> SummaryResult {
         let cfg = self.snapshot_config();
+        let transcript_excerpts = input.transcript.len();
         if cfg.api_key.is_none() {
-            return deterministic_fallback_summary(input);
+            let fallback = deterministic_fallback_summary(input);
+            info!(
+                agent = %input.agent_name,
+                reason = input.reason.as_str(),
+                transcript_excerpts,
+                used_fallback = true,
+                fallback_reason = "missing_api_key",
+                "summarizer turn summary skipped; using fallback"
+            );
+            debug!(
+                agent = %input.agent_name,
+                status = fallback.status.as_str(),
+                used_fallback = true,
+                summary = %fallback.summary,
+                needs_from_user = fallback.needs_from_user.as_deref().unwrap_or(""),
+                "summarizer turn summary payload"
+            );
+            return fallback;
         }
 
+        let started = Instant::now();
         let guard = self.tracker.begin_request();
         match self.call_api(&cfg, input).await {
             Ok(res) => {
                 guard.finish(true);
+                info!(
+                    agent = %input.agent_name,
+                    model = %cfg.model,
+                    reason = input.reason.as_str(),
+                    status = res.status.as_str(),
+                    transcript_excerpts,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = false,
+                    summary_chars = res.summary.chars().count(),
+                    has_needs_from_user = res.needs_from_user.is_some(),
+                    "summarizer turn summary completed"
+                );
+                debug!(
+                    agent = %input.agent_name,
+                    status = res.status.as_str(),
+                    summary = %res.summary,
+                    needs_from_user = res.needs_from_user.as_deref().unwrap_or(""),
+                    "summarizer turn summary payload"
+                );
                 res
             }
-            Err(_) => {
+            Err(err) => {
                 guard.finish(false);
-                deterministic_fallback_summary(input)
+                let fallback = deterministic_fallback_summary(input);
+                warn!(
+                    agent = %input.agent_name,
+                    model = %cfg.model,
+                    reason = input.reason.as_str(),
+                    transcript_excerpts,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = true,
+                    err = %err,
+                    "summarizer turn summary failed; using fallback"
+                );
+                debug!(
+                    agent = %input.agent_name,
+                    status = fallback.status.as_str(),
+                    used_fallback = true,
+                    summary = %fallback.summary,
+                    needs_from_user = fallback.needs_from_user.as_deref().unwrap_or(""),
+                    "summarizer turn summary payload"
+                );
+                fallback
             }
         }
     }
@@ -335,8 +393,11 @@ impl TurnSummarizer {
         &self,
         cfg: &SummarizerRuntimeConfig,
         body: &Value,
-    ) -> Result<String, ()> {
-        let api_key = cfg.api_key.as_deref().ok_or(())?;
+    ) -> Result<String, String> {
+        let api_key = cfg
+            .api_key
+            .as_deref()
+            .ok_or_else(|| "missing API key".to_string())?;
         let resp = self
             .client
             .post(&cfg.api_url)
@@ -344,11 +405,15 @@ impl TurnSummarizer {
             .json(body)
             .send()
             .await
-            .map_err(|_| ())?;
-        if !resp.status().is_success() {
-            return Err(());
+            .map_err(|err| format!("request failed: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP status {status}"));
         }
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        let parsed: ChatCompletionResponse = resp
+            .json()
+            .await
+            .map_err(|err| format!("invalid JSON response: {err}"))?;
         parsed
             .choices
             .first()
@@ -356,14 +421,14 @@ impl TurnSummarizer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or(())
+            .ok_or_else(|| "empty completion content".to_string())
     }
 
     async fn call_api(
         &self,
         cfg: &SummarizerRuntimeConfig,
         input: &SummaryInput,
-    ) -> Result<SummaryResult, ()> {
+    ) -> Result<SummaryResult, String> {
         let body = json!({
             "model": cfg.model,
             "temperature": 0.1,
@@ -406,11 +471,12 @@ impl TurnSummarizer {
         });
 
         let content = self.post_chat_completion_text(cfg, &body).await?;
-        let raw: RawSummaryPayload = serde_json::from_str(&content).map_err(|_| ())?;
+        let raw: RawSummaryPayload = serde_json::from_str(&content)
+            .map_err(|err| format!("invalid summary JSON payload: {err}"))?;
         let status = AttentionReason::parse(&raw.status).unwrap_or(input.reason);
         let summary = compact_text(&raw.summary, MAX_SUMMARY_CHARS);
         if summary.is_empty() {
-            return Err(());
+            return Err("empty summary text".to_string());
         }
         let needs_from_user = raw
             .needs_from_user
@@ -455,14 +521,44 @@ impl TurnSummarizer {
             );
         };
 
+        let started = Instant::now();
         let guard = self.tracker.begin_request();
         match self.call_compact_api(&cfg, &user_prompt).await {
             Ok(summary) if !summary.is_empty() => {
                 guard.finish(true);
+                info!(
+                    model = %cfg.model,
+                    messages = messages.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    summary_chars = summary.chars().count(),
+                    "summarizer history compaction completed"
+                );
                 summary
             }
-            _ => {
+            Ok(_) => {
                 guard.finish(false);
+                warn!(
+                    model = %cfg.model,
+                    messages = messages.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    err = "empty response",
+                    "summarizer history compaction failed; using fallback"
+                );
+                deterministic_compact_history(
+                    previous_summary,
+                    messages,
+                    MAX_COMPACTED_HISTORY_CHARS,
+                )
+            }
+            Err(err) => {
+                guard.finish(false);
+                warn!(
+                    model = %cfg.model,
+                    messages = messages.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    err = %err,
+                    "summarizer history compaction failed; using fallback"
+                );
                 deterministic_compact_history(
                     previous_summary,
                     messages,
@@ -476,7 +572,7 @@ impl TurnSummarizer {
         &self,
         cfg: &SummarizerRuntimeConfig,
         user_prompt: &str,
-    ) -> Result<String, ()> {
+    ) -> Result<String, String> {
         let body = json!({
             "model": cfg.model,
             "temperature": 0.1,
@@ -491,6 +587,8 @@ impl TurnSummarizer {
     }
 
     pub async fn refine_prompt(&self, input: &PromptRefinementInput) -> String {
+        let mode = refinement_mode_label(&input.mode);
+        let turns = input.dialogue.len();
         let fallback = deterministic_fallback_refined_prompt(input);
         if fallback.is_empty() {
             return String::new();
@@ -498,17 +596,64 @@ impl TurnSummarizer {
 
         let cfg = self.snapshot_config();
         if cfg.api_key.is_none() {
+            info!(
+                mode,
+                turns,
+                used_fallback = true,
+                reason = "missing_api_key",
+                refined_chars = fallback.chars().count(),
+                "summarizer prompt refinement skipped; using fallback"
+            );
             return fallback;
         }
 
+        let started = Instant::now();
         let guard = self.tracker.begin_request();
         match self.call_refine_prompt_api(&cfg, input).await {
             Ok(refined) if !refined.is_empty() => {
                 guard.finish(true);
+                info!(
+                    mode,
+                    model = %cfg.model,
+                    turns,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = false,
+                    raw_chars = fallback.chars().count(),
+                    refined_chars = refined.chars().count(),
+                    "summarizer prompt refinement completed"
+                );
+                debug!(
+                    mode,
+                    raw = %fallback,
+                    refined = %refined,
+                    "summarizer prompt refinement payload"
+                );
                 refined
             }
-            _ => {
+            Ok(_) => {
                 guard.finish(false);
+                warn!(
+                    mode,
+                    model = %cfg.model,
+                    turns,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = true,
+                    err = "empty response",
+                    "summarizer prompt refinement failed; using fallback"
+                );
+                fallback
+            }
+            Err(err) => {
+                guard.finish(false);
+                warn!(
+                    mode,
+                    model = %cfg.model,
+                    turns,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = true,
+                    err = %err,
+                    "summarizer prompt refinement failed; using fallback"
+                );
                 fallback
             }
         }
@@ -518,7 +663,7 @@ impl TurnSummarizer {
         &self,
         cfg: &SummarizerRuntimeConfig,
         input: &PromptRefinementInput,
-    ) -> Result<String, ()> {
+    ) -> Result<String, String> {
         let user_prompt = build_prompt_refinement_user_prompt(input)?;
         let body = json!({
             "model": cfg.model,
@@ -530,6 +675,14 @@ impl TurnSummarizer {
         });
 
         self.post_chat_completion_text(cfg, &body).await
+    }
+}
+
+fn refinement_mode_label(mode: &PromptRefinementMode) -> &'static str {
+    match mode {
+        PromptRefinementMode::Dispatch => "dispatch",
+        PromptRefinementMode::Skill { .. } => "skill",
+        PromptRefinementMode::InlineAgentCreate => "inline_agent_create",
     }
 }
 
@@ -565,7 +718,7 @@ fn build_compact_history_user_prompt(
     Some(user_parts.join("\n\n"))
 }
 
-fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, ()> {
+fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, String> {
     let mode_line = match &input.mode {
         PromptRefinementMode::Dispatch => {
             "Target mode: Dispatch to the focused Agent. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
@@ -597,7 +750,7 @@ fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<
         })
         .collect();
     if lines.is_empty() {
-        return Err(());
+        return Err("empty dialogue".to_string());
     }
 
     Ok(format!("{mode_line}\n\nDialogue:\n{}", lines.join("\n")))
