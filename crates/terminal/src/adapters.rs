@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use hypersession_core::DispatchMode;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use serde_json::Value;
 use crate::transport::{OmpIpcRequest, TerminalTransport, TransportError};
 
 pub const DEFAULT_AGY_ALTERNATE_SUBMIT_KEY: &str = "alt+m";
+pub const DEFAULT_CONTROL_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgyQueuedMessagesMode {
@@ -195,9 +197,12 @@ pub async fn control_omp(
         CliControlAction::SetModel(model) => Some(OmpIpcRequest::SetModel {
             model: model.clone(),
         }),
-        CliControlAction::SetEffort(effort) => Some(OmpIpcRequest::SetEffort {
-            effort: effort.clone(),
-        }),
+        CliControlAction::SetEffort(effort) => {
+            let (_, bare_effort) = parse_effort_spec(effort);
+            Some(OmpIpcRequest::SetEffort {
+                effort: bare_effort.to_string(),
+            })
+        }
         CliControlAction::Compact => Some(OmpIpcRequest::Compact { instructions: None }),
         CliControlAction::TogglePlan | CliControlAction::Clear => None,
     };
@@ -222,7 +227,8 @@ pub async fn control_omp(
             send_slash_command(transport, sock, wid, &format!("/model {model}")).await
         }
         CliControlAction::SetEffort(effort) => {
-            send_slash_command(transport, sock, wid, &format!("/effort {effort}")).await
+            let (_, bare_effort) = parse_effort_spec(effort);
+            send_slash_command(transport, sock, wid, &format!("/effort {bare_effort}")).await
         }
         CliControlAction::TogglePlan => send_plan_toggle(transport, sock, wid).await,
         CliControlAction::Compact => send_slash_command(transport, sock, wid, "/compact").await,
@@ -278,13 +284,78 @@ pub async fn control_agy(
     target: AgentTarget<'_>,
     action: &CliControlAction,
 ) -> Result<(), TransportError> {
+    control_agy_with_delay(transport, target, action, DEFAULT_CONTROL_SETTLE_DELAY).await
+}
+
+/// Executes a CLI-native control action on an `agy` Agent over Kitty with an explicit
+/// settle delay between TUI keypresses and screen polling.
+///
+/// For `CliControlAction::SetEffort`, standalone models use `/effort <level>`.
+/// If `agy` reports that effort isn't adjustable for Orchestrator (or when the effort
+/// value uses an explicit `planner:`, `executor:`, or `both:` prefix), this drives the
+/// interactive `/model` picker to adjust the target Orchestrator role(s).
+pub async fn control_agy_with_delay(
+    transport: &dyn TerminalTransport,
+    target: AgentTarget<'_>,
+    action: &CliControlAction,
+    settle_delay: Duration,
+) -> Result<(), TransportError> {
     let (sock, wid) = target.require_kitty()?;
     match action {
         CliControlAction::SetModel(model) => {
             send_slash_command(transport, sock, wid, &format!("/model {model}")).await
         }
-        CliControlAction::SetEffort(effort) => {
-            send_slash_command(transport, sock, wid, &format!("/effort {effort}")).await
+        CliControlAction::SetEffort(raw_effort) => {
+            let (explicit_role, effort_str) = parse_effort_spec(raw_effort);
+            if let Some(role) = explicit_role {
+                return set_agy_orchestrator_effort(
+                    transport,
+                    sock,
+                    wid,
+                    role,
+                    effort_str,
+                    settle_delay,
+                )
+                .await;
+            }
+
+            send_slash_command(transport, sock, wid, &format!("/effort {effort_str}")).await?;
+
+            if !settle_delay.is_zero() {
+                tokio::time::sleep(settle_delay).await;
+            }
+            let mut screen = transport
+                .get_text(sock, wid, 30)
+                .await
+                .ok()
+                .unwrap_or_default();
+            if !settle_delay.is_zero() {
+                for _ in 0..3 {
+                    if screen_shows_effort_response(&screen) {
+                        break;
+                    }
+                    tokio::time::sleep(settle_delay).await;
+                    screen = transport
+                        .get_text(sock, wid, 30)
+                        .await
+                        .ok()
+                        .unwrap_or_default();
+                }
+            }
+
+            if !screen_reports_orchestrator_effort_unadjustable(&screen) {
+                return Ok(());
+            }
+
+            set_agy_orchestrator_effort(
+                transport,
+                sock,
+                wid,
+                OrchestratorEffortTarget::Planner,
+                effort_str,
+                settle_delay,
+            )
+            .await
         }
         CliControlAction::TogglePlan => send_plan_toggle(transport, sock, wid).await,
         CliControlAction::Compact => send_slash_command(transport, sock, wid, "/compact").await,
@@ -376,5 +447,337 @@ async fn send_plan_toggle(
             Some(_) => continue,
         }
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl EffortLevel {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra" | "extra-high" | "extra_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrchestratorEffortTarget {
+    Planner,
+    Executor,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrchestratorRoleKind {
+    Planner,
+    Executor,
+}
+
+impl std::fmt::Display for OrchestratorRoleKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Planner => f.write_str("Planner"),
+            Self::Executor => f.write_str("Executor"),
+        }
+    }
+}
+
+fn parse_effort_spec(raw: &str) -> (Option<OrchestratorEffortTarget>, &str) {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let target = match prefix.trim().to_ascii_lowercase().as_str() {
+            "planner" => Some(OrchestratorEffortTarget::Planner),
+            "executor" => Some(OrchestratorEffortTarget::Executor),
+            "both" => Some(OrchestratorEffortTarget::Both),
+            _ => None,
+        };
+        if target.is_some() {
+            return (target, rest.trim());
+        }
+    }
+    (None, trimmed)
+}
+
+fn last_non_empty_lines(screen: &str, count: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() > count {
+        lines.drain(..lines.len() - count);
+    }
+    lines
+}
+
+fn screen_reports_orchestrator_effort_unadjustable(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    let slice = if let Some(idx) = lower.rfind("> /effort") {
+        &lower[idx..]
+    } else {
+        let tail = last_non_empty_lines(screen, 12)
+            .join("\n")
+            .to_ascii_lowercase();
+        return tail.contains("effort isn't adjustable for orchestrator")
+            || tail.contains("effort isn\u{2019}t adjustable for orchestrator");
+    };
+    slice.contains("effort isn't adjustable for orchestrator")
+        || slice.contains("effort isn\u{2019}t adjustable for orchestrator")
+}
+
+fn screen_shows_effort_response(screen: &str) -> bool {
+    let tail = last_non_empty_lines(screen, 12)
+        .join("\n")
+        .to_ascii_lowercase();
+    tail.contains("> /effort") || tail.contains("effort")
+}
+
+fn screen_shows_model_picker(screen: &str) -> bool {
+    screen.contains("Switch Model") || screen.contains("tab Next Field")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrchestratorPickerState {
+    focused_effort_role: Option<OrchestratorRoleKind>,
+    planner_effort: Option<EffortLevel>,
+    executor_effort: Option<EffortLevel>,
+}
+
+impl OrchestratorPickerState {
+    fn effort_for(self, role: OrchestratorRoleKind) -> Option<EffortLevel> {
+        match role {
+            OrchestratorRoleKind::Planner => self.planner_effort,
+            OrchestratorRoleKind::Executor => self.executor_effort,
+        }
+    }
+}
+
+fn parse_effort_from_role_line(line: &str) -> Option<(EffortLevel, bool)> {
+    let (_, after_effort) = line.split_once("Effort")?;
+    if let (Some(open), Some(close)) = (after_effort.rfind('['), after_effort.rfind(']'))
+        && open < close
+        && let Some(level) = EffortLevel::parse(&after_effort[open + 1..close])
+    {
+        return Some((level, true));
+    }
+
+    let last_token = after_effort
+        .split_whitespace()
+        .last()?
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    EffortLevel::parse(last_token).map(|level| (level, false))
+}
+
+fn parse_orchestrator_picker_state(screen: &str) -> Option<OrchestratorPickerState> {
+    let section = if let Some(idx) = screen.rfind("Orchestrator") {
+        let after = &screen[idx..];
+        after.split("Keyboard:").next().unwrap_or(after)
+    } else {
+        return None;
+    };
+
+    let effort_lines: Vec<&str> = section
+        .lines()
+        .filter(|line| line.contains("Effort") && parse_effort_from_role_line(line).is_some())
+        .collect();
+
+    if effort_lines.len() < 2 {
+        return None;
+    }
+
+    let planner_line = effort_lines[effort_lines.len() - 2];
+    let executor_line = effort_lines[effort_lines.len() - 1];
+
+    let (planner_effort, planner_focused) = parse_effort_from_role_line(planner_line)
+        .map(|(l, f)| (Some(l), f))
+        .unwrap_or((None, false));
+    let (executor_effort, executor_focused) = parse_effort_from_role_line(executor_line)
+        .map(|(l, f)| (Some(l), f))
+        .unwrap_or((None, false));
+
+    let focused_effort_role = if planner_focused {
+        Some(OrchestratorRoleKind::Planner)
+    } else if executor_focused {
+        Some(OrchestratorRoleKind::Executor)
+    } else {
+        None
+    };
+
+    Some(OrchestratorPickerState {
+        focused_effort_role,
+        planner_effort,
+        executor_effort,
+    })
+}
+
+async fn set_agy_orchestrator_effort(
+    transport: &dyn TerminalTransport,
+    socket: &str,
+    window_id: u64,
+    target_role: OrchestratorEffortTarget,
+    effort_str: &str,
+    settle_delay: Duration,
+) -> Result<(), TransportError> {
+    let target_effort = EffortLevel::parse(effort_str).ok_or_else(|| {
+        TransportError::Other(format!(
+            "unsupported effort level '{effort_str}' (expected low, medium, high, xhigh, or max)"
+        ))
+    })?;
+
+    send_slash_command(transport, socket, window_id, "/model").await?;
+
+    let max_polls = if settle_delay.is_zero() { 1 } else { 8 };
+    let mut initial_state = None;
+    let mut saw_picker_without_orchestrator = false;
+    for _ in 0..max_polls {
+        if !settle_delay.is_zero() {
+            tokio::time::sleep(settle_delay).await;
+        }
+        let screen = transport.get_text(socket, window_id, 35).await?;
+        if let Some(state) = parse_orchestrator_picker_state(&screen) {
+            initial_state = Some(state);
+            break;
+        }
+        if screen_shows_model_picker(&screen) {
+            saw_picker_without_orchestrator = true;
+            break;
+        }
+    }
+
+    let Some(mut state) = initial_state else {
+        let _ = transport.send_key(socket, window_id, &["Escape"]).await;
+        if saw_picker_without_orchestrator {
+            return Err(TransportError::Other(
+                "agent is not currently using Orchestrator in /model picker".to_string(),
+            ));
+        }
+        return Err(TransportError::Other(
+            "failed to open agy /model picker for Orchestrator effort".to_string(),
+        ));
+    };
+
+    let result = adjust_orchestrator_roles(
+        transport,
+        socket,
+        window_id,
+        &mut state,
+        target_role,
+        target_effort,
+        settle_delay,
+    )
+    .await;
+
+    if let Err(err) = result {
+        let _ = transport.send_key(socket, window_id, &["Escape"]).await;
+        return Err(err);
+    }
+
+    transport.send_key(socket, window_id, &["Enter"]).await
+}
+
+async fn adjust_orchestrator_roles(
+    transport: &dyn TerminalTransport,
+    socket: &str,
+    window_id: u64,
+    state: &mut OrchestratorPickerState,
+    target_role: OrchestratorEffortTarget,
+    target_effort: EffortLevel,
+    settle_delay: Duration,
+) -> Result<(), TransportError> {
+    let roles: &[OrchestratorRoleKind] = match target_role {
+        OrchestratorEffortTarget::Planner => &[OrchestratorRoleKind::Planner],
+        OrchestratorEffortTarget::Executor => &[OrchestratorRoleKind::Executor],
+        OrchestratorEffortTarget::Both => &[
+            OrchestratorRoleKind::Planner,
+            OrchestratorRoleKind::Executor,
+        ],
+    };
+
+    for &role in roles {
+        let mut focused = state.focused_effort_role == Some(role);
+        if !focused {
+            for _ in 0..5 {
+                transport.send_key(socket, window_id, &["Tab"]).await?;
+                if !settle_delay.is_zero() {
+                    tokio::time::sleep(settle_delay).await;
+                }
+                let screen = transport.get_text(socket, window_id, 35).await?;
+                if let Some(next_state) = parse_orchestrator_picker_state(&screen) {
+                    *state = next_state;
+                    if state.focused_effort_role == Some(role) {
+                        focused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !focused {
+            return Err(TransportError::Other(format!(
+                "failed to focus Orchestrator {role} Effort control in /model picker"
+            )));
+        }
+
+        let mut reached = false;
+        for _ in 0..6 {
+            let current = state.effort_for(role).ok_or_else(|| {
+                TransportError::Other(format!(
+                    "could not read current Orchestrator {role} effort in /model picker"
+                ))
+            })?;
+            if current == target_effort {
+                reached = true;
+                break;
+            }
+            let key = if current < target_effort {
+                "Right"
+            } else {
+                "Left"
+            };
+            transport.send_key(socket, window_id, &[key]).await?;
+            if !settle_delay.is_zero() {
+                tokio::time::sleep(settle_delay).await;
+            }
+            let screen = transport.get_text(socket, window_id, 35).await?;
+            let next_state = parse_orchestrator_picker_state(&screen).ok_or_else(|| {
+                TransportError::Other(format!(
+                    "lost Orchestrator /model picker while adjusting {role} effort"
+                ))
+            })?;
+            if next_state.effort_for(role) == Some(current) {
+                return Err(TransportError::Other(format!(
+                    "Orchestrator {role} model does not support effort '{}' (clamped at '{}')",
+                    target_effort.as_str(),
+                    current.as_str()
+                )));
+            }
+            *state = next_state;
+        }
+
+        if !reached {
+            return Err(TransportError::Other(format!(
+                "failed to set Orchestrator {role} effort to '{}'",
+                target_effort.as_str()
+            )));
+        }
+    }
+
     Ok(())
 }

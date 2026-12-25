@@ -14,8 +14,9 @@ pub mod transport;
 
 pub use adapters::{
     AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
-    DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, cancel_agy, cancel_omp, control_agy, control_omp,
-    dispatch_agy, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
+    DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, DEFAULT_CONTROL_SETTLE_DELAY, cancel_agy, cancel_omp,
+    control_agy, control_agy_with_delay, control_omp, dispatch_agy,
+    dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
     dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
