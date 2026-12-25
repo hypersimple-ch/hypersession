@@ -210,6 +210,9 @@ pub enum KeyAction {
     SelectPrevAgent,
     SelectNextAgent,
     FocusSelectedAgent,
+    RestoreSelectedAgent,
+    RestoreAllInterrupted,
+    ArchiveSelectedAgent,
     OpenSpawnPrompt,
     OpenSettings,
     AcknowledgeAttention,
@@ -231,6 +234,11 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
             KeyAction::Ctl(CtlRequest::SwitchProvider { provider: None })
         }
         (KeyCode::Char('n'), KeyModifiers::NONE) => KeyAction::OpenSpawnPrompt,
+        (KeyCode::Char('r'), KeyModifiers::NONE) => KeyAction::RestoreSelectedAgent,
+        (KeyCode::Char('R'), m) if m == KeyModifiers::SHIFT || m == KeyModifiers::NONE => {
+            KeyAction::RestoreAllInterrupted
+        }
+        (KeyCode::Char('x'), KeyModifiers::NONE) => KeyAction::ArchiveSelectedAgent,
         (KeyCode::Char('s'), KeyModifiers::NONE) => KeyAction::OpenSettings,
         (KeyCode::Char('a'), KeyModifiers::NONE) => KeyAction::AcknowledgeAttention,
         (KeyCode::PageUp, _) | (KeyCode::Char('['), KeyModifiers::NONE) => KeyAction::ScrollLogUp,
@@ -373,6 +381,106 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                         error!(%err, agent_id, "failed to switch focus from TUI");
                                         tui_state.status_notice =
                                             Some(format!("Focus error: {err}"));
+                                    }
+                                }
+                                KeyAction::RestoreSelectedAgent => {
+                                    if let Some(agent) =
+                                        snapshot.agents.get(tui_state.selected_agent_index)
+                                    {
+                                        if agent.status != AgentStatus::Interrupted {
+                                            tui_state.status_notice = Some(format!(
+                                                "{} is not interrupted",
+                                                agent.name
+                                            ));
+                                        } else {
+                                            match frontend
+                                                .execute(FrontendCommand::RestoreAgent {
+                                                    agent_id: agent.id.clone(),
+                                                    resume_turn: None,
+                                                    prompt: None,
+                                                    focus: true,
+                                                })
+                                                .await
+                                            {
+                                                Ok(FrontendOutcome::AgentRestored { agent }) => {
+                                                    tui_state.status_notice =
+                                                        Some(format!("Restored {}", agent.name));
+                                                }
+                                                Ok(_) => {
+                                                    tui_state.status_notice =
+                                                        Some(format!("Restored {}", agent.name));
+                                                }
+                                                Err(err) => {
+                                                    error!(%err, agent_id = %agent.id, "failed to restore agent from TUI");
+                                                    tui_state.status_notice =
+                                                        Some(format!("Restore error: {err}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                KeyAction::RestoreAllInterrupted => {
+                                    match frontend
+                                        .execute(FrontendCommand::RestoreAllAgents {
+                                            resume_turn: None,
+                                            prompt: None,
+                                        })
+                                        .await
+                                    {
+                                        Ok(FrontendOutcome::AgentsRestored {
+                                            restored,
+                                            failed,
+                                        }) => {
+                                            tui_state.status_notice = if failed.is_empty() {
+                                                Some(format!(
+                                                    "Restored {} interrupted agent(s)",
+                                                    restored.len()
+                                                ))
+                                            } else {
+                                                Some(format!(
+                                                    "Restored {}, failed {}",
+                                                    restored.len(),
+                                                    failed.len()
+                                                ))
+                                            };
+                                        }
+                                        Ok(_) => {
+                                            tui_state.status_notice = Some(
+                                                "Restored interrupted agents".to_string(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            error!(%err, "failed to restore all interrupted agents from TUI");
+                                            tui_state.status_notice =
+                                                Some(format!("Restore all error: {err}"));
+                                        }
+                                    }
+                                }
+                                KeyAction::ArchiveSelectedAgent => {
+                                    if let Some(agent) =
+                                        snapshot.agents.get(tui_state.selected_agent_index)
+                                    {
+                                        match frontend
+                                            .execute(FrontendCommand::ArchiveAgent {
+                                                agent_id: agent.id.clone(),
+                                                force: false,
+                                            })
+                                            .await
+                                        {
+                                            Ok(FrontendOutcome::AgentArchived { agent }) => {
+                                                tui_state.status_notice =
+                                                    Some(format!("Archived {}", agent.name));
+                                            }
+                                            Ok(_) => {
+                                                tui_state.status_notice =
+                                                    Some(format!("Archived {}", agent.name));
+                                            }
+                                            Err(err) => {
+                                                error!(%err, agent_id = %agent.id, "failed to archive agent from TUI");
+                                                tui_state.status_notice =
+                                                    Some(format!("Archive error: {err}"));
+                                            }
+                                        }
                                     }
                                 }
                                 KeyAction::OpenSpawnPrompt => {
@@ -755,23 +863,29 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     } else {
         Line::from(vec![
             hint_key(" j/k"),
-            hint_desc(":select "),
-            hint_key("Enter"),
+            hint_desc(":sel "),
+            hint_key("⏎"),
             hint_desc(":focus "),
             hint_key("n"),
-            hint_desc(":spawn "),
+            hint_desc(":new "),
+            hint_key("r"),
+            hint_desc(":restore "),
+            hint_key("R"),
+            hint_desc(":restore all "),
+            hint_key("x"),
+            hint_desc(":archive "),
             hint_key("a"),
             hint_desc(":ack "),
             hint_key("[/]"),
-            hint_desc(":scroll "),
+            hint_desc(":scr "),
             hint_key("m"),
             hint_desc(":mute "),
-            hint_key("Space"),
+            hint_key("Spc"),
             hint_desc(":PTT "),
             hint_key("v"),
             hint_desc(":voice "),
             hint_key("p"),
-            hint_desc(":provider "),
+            hint_desc(":prov "),
             hint_key("s"),
             hint_desc(":settings "),
             hint_key("q"),
@@ -981,14 +1095,25 @@ fn render_agents_pane(
             .map(|w| {
                 let is_focused = focused_id == Some(w.id.as_str());
                 let marker = if is_focused { "* " } else { "  " };
-                let (status_str, status_color) = match w.status {
-                    AgentStatus::Idle => ("idle", Color::DarkGray),
-                    AgentStatus::Running => ("running", Color::Green),
-                    AgentStatus::NeedsInput => ("needs_input", Color::Yellow),
-                    AgentStatus::Completed => ("completed", Color::Cyan),
-                    AgentStatus::Failed => ("failed", Color::Red),
-                    AgentStatus::Interrupted => ("interrupted", Color::Magenta),
-                    AgentStatus::Archived => ("archived", Color::DarkGray),
+                let status_span = match w.status {
+                    AgentStatus::Idle => Span::styled(" (idle)", Style::default().fg(Color::DarkGray)),
+                    AgentStatus::Running => Span::styled(" (running)", Style::default().fg(Color::Green)),
+                    AgentStatus::NeedsInput => {
+                        Span::styled(" (needs_input)", Style::default().fg(Color::Yellow))
+                    }
+                    AgentStatus::Completed => {
+                        Span::styled(" (completed)", Style::default().fg(Color::Cyan))
+                    }
+                    AgentStatus::Failed => Span::styled(" (failed)", Style::default().fg(Color::Red)),
+                    AgentStatus::Interrupted => Span::styled(
+                        " INTERRUPTED",
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    AgentStatus::Archived => {
+                        Span::styled(" (archived)", Style::default().fg(Color::DarkGray))
+                    }
                 };
                 let name_style = if is_focused {
                     Style::default()
@@ -1008,11 +1133,22 @@ fn render_agents_pane(
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(w.name.as_str(), name_style),
-                    Span::styled(
-                        format!(" ({status_str})"),
-                        Style::default().fg(status_color),
-                    ),
+                    status_span,
                 ];
+
+                if w.status == AgentStatus::Interrupted
+                    && let Some(prev) = w.previous_status
+                {
+                    let inner_width = area.width.saturating_sub(6) as usize;
+                    let used_width: usize = spans.iter().map(|s| s.width()).sum();
+                    let prior_text = format!(" (was {})", prev.as_str());
+                    if used_width + prior_text.len() <= inner_width {
+                        spans.push(Span::styled(
+                            prior_text,
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
 
                 if let Some(session_name) = w
                     .session_name

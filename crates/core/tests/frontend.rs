@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
-    OrchestratorRole, RuntimeFrontend, StreamingMessage, SummarizerState, ToolSummary,
-    VoiceProvider, VoiceState, Agent, AgentCli, AgentStatus,
+    OrchestratorRole, RestoreFailureInfo, RuntimeFrontend, StreamingMessage, SummarizerState,
+    ToolSummary, VoiceProvider, VoiceState, Agent, AgentCli, AgentStatus,
 };
 use tokio::sync::watch;
 
@@ -188,12 +188,57 @@ fn frontend_types_roundtrip_json() {
         FrontendCommand::SaveSettings {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
         },
+        FrontendCommand::RestoreAgent {
+            agent_id: "w-1".into(),
+            resume_turn: Some(true),
+            prompt: Some("continue".into()),
+            focus: false,
+        },
+        FrontendCommand::RestoreAllAgents {
+            resume_turn: None,
+            prompt: None,
+        },
+        FrontendCommand::ArchiveAgent {
+            agent_id: "w-1".into(),
+            force: true,
+        },
     ];
     for cmd in commands {
         let s = serde_json::to_string(&cmd).unwrap();
         let back: FrontendCommand = serde_json::from_str(&s).unwrap();
         assert_eq!(back, cmd);
     }
+
+    // Minimal backward-compatible JSON payloads default optional fields.
+    let minimal_restore: FrontendCommand =
+        serde_json::from_str(r#"{"type":"restore_agent","agent_id":"w-1"}"#).unwrap();
+    assert_eq!(
+        minimal_restore,
+        FrontendCommand::RestoreAgent {
+            agent_id: "w-1".into(),
+            resume_turn: None,
+            prompt: None,
+            focus: true,
+        }
+    );
+    let minimal_restore_all: FrontendCommand =
+        serde_json::from_str(r#"{"type":"restore_all_agents"}"#).unwrap();
+    assert_eq!(
+        minimal_restore_all,
+        FrontendCommand::RestoreAllAgents {
+            resume_turn: None,
+            prompt: None,
+        }
+    );
+    let minimal_archive: FrontendCommand =
+        serde_json::from_str(r#"{"type":"archive_agent","agent_id":"w-1"}"#).unwrap();
+    assert_eq!(
+        minimal_archive,
+        FrontendCommand::ArchiveAgent {
+            agent_id: "w-1".into(),
+            force: false,
+        }
+    );
 
     let outcomes = vec![
         FrontendOutcome::Ack,
@@ -209,6 +254,20 @@ fn frontend_types_roundtrip_json() {
         FrontendOutcome::AgentSpawned {
             agent: snap.agents[0].clone(),
         },
+        FrontendOutcome::AgentRestored {
+            agent: snap.agents[0].clone(),
+        },
+        FrontendOutcome::AgentsRestored {
+            restored: vec![snap.agents[0].clone()],
+            failed: vec![RestoreFailureInfo {
+                agent_id: "w-2".into(),
+                name: "broken".into(),
+                error: "missing dir".into(),
+            }],
+        },
+        FrontendOutcome::AgentArchived {
+            agent: snap.agents[0].clone(),
+        },
         FrontendOutcome::AttentionAcknowledged { acknowledged: true },
         FrontendOutcome::SettingsLoaded {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
@@ -219,6 +278,16 @@ fn frontend_types_roundtrip_json() {
         let back: FrontendOutcome = serde_json::from_str(&s).unwrap();
         assert_eq!(back, outcome);
     }
+
+    let minimal_batch: FrontendOutcome =
+        serde_json::from_str(r#"{"kind":"agents_restored","restored":[]}"#).unwrap();
+    assert_eq!(
+        minimal_batch,
+        FrontendOutcome::AgentsRestored {
+            restored: Vec::new(),
+            failed: Vec::new(),
+        }
+    );
 
     let err = FrontendError::new("boom");
     let err_json = serde_json::to_string(&err).unwrap();
