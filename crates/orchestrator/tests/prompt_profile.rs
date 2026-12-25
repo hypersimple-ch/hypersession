@@ -30,6 +30,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>
         model: None,
         status,
         previous_status: None,
+        attention_since: None,
         last_summary: summary.map(str::to_string),
         needs_from_user: None,
         pending_question: None,
@@ -151,7 +152,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("Auth [FOCUS]"));
     assert!(instructions.contains("Billing (id=w2"));
     assert!(!instructions.contains("Old (id=w3"));
-    assert!(instructions.contains("Pending Attention Queue:"));
+    assert!(!instructions.contains("Pending Attention Queue:"));
     assert!(instructions.contains("Session resumed from idle standby"));
     assert!(instructions.contains("[User] Check auth"));
     assert!(instructions.contains("immediately call `create_agent` without `prompt`"));
@@ -204,12 +205,10 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
 #[test]
 fn build_session_config_reads_live_store_state_and_history() {
     let store = Store::open_in_memory().expect("in-memory store");
-    let w = sample_agent("w1", "Nav", AgentStatus::Running, Some("Fixing sidebar"));
+    let mut w = sample_agent("w1", "Nav", AgentStatus::NeedsInput, Some("Need approval"));
+    w.needs_from_user = Some("Approve?".to_string());
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
-    store
-        .upsert_attention(&sample_attention("w1", "Nav"))
-        .unwrap();
     store
         .append_orchestrator_message(&OrchestratorMessage {
             id: "m1".to_string(),
@@ -233,7 +232,9 @@ fn build_session_config_reads_live_store_state_and_history() {
     let cfg = build_session_config(&UltraBriefBilingualProfile, &store, tools.clone(), true);
     assert_eq!(cfg.tools, tools);
     assert!(cfg.instructions.contains("Current Focus: Nav (w1)"));
-    assert!(cfg.instructions.contains("Pending Attention Queue:"));
+    assert!(cfg.instructions.contains("Active Agents:"));
+    assert!(cfg.instructions.contains("Nav [FOCUS] (id=w1, status=needs_input"));
+    assert!(!cfg.instructions.contains("Pending Attention Queue:"));
     assert!(cfg.instructions.contains("How is Nav doing?"));
     assert!(cfg.instructions.contains("Session resumed from idle standby"));
 }
@@ -642,4 +643,108 @@ fn prompt_lists_restore_agent_and_renders_interrupted_previous_status() {
         rendered.contains("`Interrupted` Agents can be inspected"),
         "prompt missing Interrupted Agent guidance:\n{rendered}"
     );
+}
+
+#[test]
+fn ultra_brief_profile_orders_active_agents_by_attention_priority_without_duplicate_queue() {
+    let mut idle = sample_agent("w-idle", "IdleOne", AgentStatus::Idle, Some("Waiting for task"));
+    idle.created_at = "2026-01-01T00:00:01Z".into();
+
+    let mut running = sample_agent("w-run", "RunOne", AgentStatus::Running, Some("Editing code"));
+    running.created_at = "2026-01-01T00:00:02Z".into();
+
+    let mut completed = sample_agent("w-done", "DoneOne", AgentStatus::Completed, Some("Finished PR"));
+    completed.attention_since = Some("2026-01-01T00:02:00Z".into());
+    completed.created_at = "2026-01-01T00:00:03Z".into();
+
+    let mut interrupted = sample_agent("w-int", "IntOne", AgentStatus::Interrupted, Some("Lost terminal"));
+    interrupted.previous_status = Some(AgentStatus::Running);
+    interrupted.attention_since = Some("2026-01-01T00:03:00Z".into());
+
+    let mut failed = sample_agent("w-fail", "FailOne", AgentStatus::Failed, Some("Tests failed"));
+    failed.needs_from_user = Some("Inspect error log".into());
+    failed.attention_since = Some("2026-01-01T00:04:00Z".into());
+
+    let mut needs_late = sample_agent("w-need-2", "NeedLate", AgentStatus::NeedsInput, Some("Later blocker"));
+    needs_late.attention_since = Some("2026-01-01T00:05:00Z".into());
+    needs_late.created_at = "2026-01-01T00:00:01Z".into();
+
+    let mut needs_early_b = sample_agent("w-need-1b", "NeedEarlyB", AgentStatus::NeedsInput, Some("Tie B"));
+    needs_early_b.attention_since = Some("2026-01-01T00:01:00Z".into());
+    needs_early_b.created_at = "2026-01-01T00:00:20Z".into();
+
+    let mut needs_early_a = sample_agent("w-need-1a", "NeedEarlyA", AgentStatus::NeedsInput, Some("Tie A"));
+    needs_early_a.attention_since = Some("2026-01-01T00:01:00Z".into());
+    needs_early_a.created_at = "2026-01-01T00:00:10Z".into();
+    needs_early_a.needs_from_user = Some("Pick an option".into());
+    needs_early_a.pending_question = Some(hypersession_core::PendingQuestion {
+        request_id: "q-1".into(),
+        question: "Continue?".into(),
+        options: vec![],
+        multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-01-01T00:01:00Z".into(),
+    });
+
+    let ctx = PromptContext {
+        agents: vec![
+            idle,
+            running,
+            completed,
+            interrupted,
+            failed,
+            needs_late,
+            needs_early_b,
+            needs_early_a,
+        ],
+        focused_agent_id: Some("w-run".into()),
+        attention_queue: vec![sample_attention("w-need-1a", "NeedEarlyA")],
+        ..Default::default()
+    };
+
+    let rendered = UltraBriefBilingualProfile.build_instructions(&ctx);
+    assert!(
+        !rendered.contains("Pending Attention Queue:"),
+        "duplicated Pending Attention Queue section must be removed:\n{rendered}"
+    );
+
+    let active_section = rendered
+        .split("Active Agents:\n")
+        .nth(1)
+        .expect("Active Agents section present")
+        .split("\n\n")
+        .next()
+        .expect("Active Agents block");
+    let lines: Vec<&str> = active_section.lines().collect();
+    assert_eq!(lines.len(), 8, "expected 8 active agents:\n{active_section}");
+
+    let expected_order = [
+        "NeedEarlyA",
+        "NeedEarlyB",
+        "NeedLate",
+        "FailOne",
+        "IntOne",
+        "DoneOne",
+        "RunOne",
+        "IdleOne",
+    ];
+    for (line, expected_name) in lines.iter().zip(expected_order.iter()) {
+        assert!(
+            line.starts_with(&format!("- {expected_name}")),
+            "expected {expected_name} at this position, got: {line}\nfull section:\n{active_section}"
+        );
+    }
+
+    // Verify retained metadata fields
+    assert!(lines[0].contains("status=needs_input"));
+    assert!(lines[0].contains("repo=/tmp/repo"));
+    assert!(lines[0].contains("branch=feat/test"));
+    assert!(lines[0].contains("Tie A"));
+    assert!(lines[0].contains("(needs: Pick an option)"));
+    assert!(lines[0].contains("[question: Continue?]"));
+    assert!(lines[4].contains("status=interrupted, previous_status=running"));
+    assert!(lines[6].contains("RunOne [FOCUS]"));
 }

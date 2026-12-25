@@ -315,15 +315,6 @@ impl DaemonRuntime {
         }
     }
 
-    /// Removes the Attention Queue item for `agent_id` and notifies subscribers if removed.
-    pub fn acknowledge_attention(&self, agent_id: &str) -> Result<bool, DaemonError> {
-        let removed = self.store.remove_attention_for_agent(agent_id)?;
-        if removed {
-            self.notify_changed();
-        }
-        Ok(removed)
-    }
-
     pub fn record_orchestrator_message(&self, msg: &OrchestratorMessage) -> Result<(), DaemonError> {
         self.store.append_orchestrator_message(msg)?;
         self.notify_changed();
@@ -638,14 +629,20 @@ impl DaemonRuntime {
                     dirty = true;
                 }
                 if next.status != item.status && next.status != AgentStatus::Archived {
-                    next.status = item.status;
-                    dirty = true;
+                    let preserve_waiting = item.status == AgentStatus::Idle
+                        && matches!(
+                            next.status,
+                            AgentStatus::Completed | AgentStatus::Failed | AgentStatus::NeedsInput
+                        );
+                    if !preserve_waiting {
+                        next.status = item.status;
+                        dirty = true;
+                    }
                 }
 
                 if dirty {
                     next.updated_at = now.clone();
                     self.store.upsert_agent(&next)?;
-                    events::sync_attention_for_agent_status(&self.store, &next)?;
                     report.updated.push(next.id);
                 }
             } else if let Some(idx) = find_matching_interrupted_agent(&interrupted_agents, item) {
@@ -665,7 +662,6 @@ impl DaemonRuntime {
                 next.pending_question = None;
                 next.updated_at = now.clone();
                 self.store.upsert_agent(&next)?;
-                events::sync_attention_for_agent_status(&self.store, &next)?;
                 report.reattached.push(next.id);
             } else if matches_archived_agent(&archived_agents, item) {
                 continue;
@@ -693,6 +689,7 @@ impl DaemonRuntime {
                     model: None,
                     status: item.status,
                     previous_status: None,
+                    attention_since: None,
                     last_summary: None,
                     needs_from_user: None,
                     pending_question: None,
@@ -702,7 +699,6 @@ impl DaemonRuntime {
                     updated_at: now.clone(),
                 };
                 self.store.upsert_agent(&agent)?;
-                events::sync_attention_for_agent_status(&self.store, &agent)?;
                 report.adopted.push(id);
             }
         }
@@ -817,12 +813,13 @@ impl DaemonRuntime {
         }
     }
 
-    pub fn status(&self) -> DaemonStatus {
-        let st = self.state.lock().expect("runtime state mutex poisoned");
-        let focused_agent_id = self.store.get_focus().unwrap_or(None);
-        let agent_count = self.store.list_agents(false).map(|w| w.len()).unwrap_or(0);
-        let attention_count = self.store.list_attention().map(|a| a.len()).unwrap_or(0);
-
+    fn build_status(
+        &self,
+        st: &RuntimeState,
+        focused_agent_id: Option<String>,
+        agent_count: usize,
+        attention_count: usize,
+    ) -> DaemonStatus {
         DaemonStatus {
             pid: std::process::id(),
             socket_path: self.socket_path.clone(),
@@ -840,20 +837,29 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn status(&self) -> DaemonStatus {
+        let snap = self.store.snapshot(0).ok();
+        let st = self.state.lock().expect("runtime state mutex poisoned");
+        let (focused_agent_id, agent_count, attention_count) = match snap {
+            Some(s) => (s.focused_agent_id, s.agents.len(), s.attention.len()),
+            None => (None, 0, 0),
+        };
+        self.build_status(&st, focused_agent_id, agent_count, attention_count)
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
-        let status = self.status();
-        let streaming_messages = self
-            .state
-            .lock()
-            .expect("runtime state mutex poisoned")
-            .streaming_messages
-            .clone();
-        let agents = self.store.list_agents(false).unwrap_or_default();
-        let attention = self.store.list_attention().unwrap_or_default();
-        let messages = self
-            .store
-            .list_orchestrator_messages(LOG_HISTORY_LIMIT)
-            .unwrap_or_default();
+        let store_snap = self.store.snapshot(LOG_HISTORY_LIMIT).ok();
+        let (focused_agent_id, agents, attention, messages) = match store_snap {
+            Some(s) => (s.focused_agent_id, s.agents, s.attention, s.messages),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
+        };
+        let (status, streaming_messages) = {
+            let st = self.state.lock().expect("runtime state mutex poisoned");
+            (
+                self.build_status(&st, focused_agent_id, agents.len(), attention.len()),
+                st.streaming_messages.clone(),
+            )
+        };
         RuntimeSnapshot {
             status,
             agents,

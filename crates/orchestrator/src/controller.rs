@@ -139,14 +139,6 @@ impl RuntimeFrontend for OrchestratorController {
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
-            FrontendCommand::AcknowledgeAttention { agent_id } => {
-                let acknowledged = self
-                    .runtime
-                    .acknowledge_attention(&agent_id)
-                    .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
-                Ok(FrontendOutcome::AttentionAcknowledged { acknowledged })
-            }
             FrontendCommand::SpawnAgent {
                 project,
                 name,

@@ -4,8 +4,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, DispatchMode, PendingQuestion, QuestionOption,
-    Store, Agent, AgentCli, AgentStatus,
+    AppConfig, DispatchMode, PendingQuestion, QuestionOption, Store, Agent, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{
@@ -579,6 +578,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             model: None,
             status: AgentStatus::Completed,
             previous_status: None,
+            attention_since: None,
             last_summary: Some("Beta done".into()),
             needs_from_user: None,
             pending_question: None,
@@ -599,18 +599,12 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-beta"));
 
     // 11. drain_attention_queue
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-1".into(),
-            agent_id: agent_id.clone(),
-            agent_name: "agent-alpha".into(),
-            reason: AttentionReason::Completed,
-            summary: "Alpha finished".into(),
-            needs_from_user: Some("Review".into()),
-            created_at: "2026-12-24T00:00:02Z".into(),
-            updated_at: "2026-12-24T00:00:02Z".into(),
-        })
-        .unwrap();
+    let mut alpha = store.get_agent(&agent_id).unwrap().unwrap();
+    alpha.status = AgentStatus::Completed;
+    alpha.last_summary = Some("Alpha finished".into());
+    alpha.needs_from_user = Some("Review".into());
+    alpha.updated_at = "2026-12-24T00:00:02Z".into();
+    store.upsert_agent(&alpha).unwrap();
     let r = registry
         .execute("drain_attention_queue", json!({}), ToolContext::default())
         .await;
@@ -894,6 +888,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             model: None,
             status: AgentStatus::Idle,
             previous_status: None,
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1072,6 +1067,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
             model: Some("anthropic/claude-sonnet-5-5".into()),
             status: AgentStatus::Running,
             previous_status: None,
+            attention_since: None,
             last_summary: Some("Working".into()),
             needs_from_user: Some("".into()), // empty must be omitted
             pending_question: Some(PendingQuestion {
@@ -1254,6 +1250,7 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
             model: None,
             status: AgentStatus::Running,
             previous_status: None,
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1370,6 +1367,7 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
         model: None,
         status: AgentStatus::NeedsInput,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: Some("Pick DB".into()),
         pending_question: Some(PendingQuestion {
@@ -1553,6 +1551,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         model: Some("anthropic/claude-sonnet-live".into()),
         status: AgentStatus::Completed,
         previous_status: None,
+        attention_since: None,
         last_summary: Some("Alpha done".into()),
         needs_from_user: None,
         pending_question: None,
@@ -1571,23 +1570,6 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
 
     store.upsert_agent(&alpha).unwrap();
     store.upsert_agent(&beta).unwrap();
-    for (id, agent_id, name, summary) in [
-        ("att-alpha", "agent-alpha", "Alpha", "Alpha done"),
-        ("att-beta", "agent-beta", "Beta", "Beta done"),
-    ] {
-        store
-            .upsert_attention(&AttentionItem {
-                id: id.into(),
-                agent_id: agent_id.into(),
-                agent_name: name.into(),
-                reason: AttentionReason::Completed,
-                summary: summary.into(),
-                needs_from_user: None,
-                created_at: "2026-12-25T10:00:00Z".into(),
-                updated_at: "2026-12-25T10:00:00Z".into(),
-            })
-            .unwrap();
-    }
     store.set_focus(Some("agent-alpha")).unwrap();
 
     // 1. read_agent_context targeting Beta shifts Focus + presents Beta, keeps Beta queued.
@@ -1783,6 +1765,7 @@ async fn list_agents_includes_previous_status_for_interrupted_agents() {
         model: None,
         status: AgentStatus::Interrupted,
         previous_status: Some(AgentStatus::Running),
+        attention_since: None,
         last_summary: Some("Working on auth".into()),
         needs_from_user: None,
         pending_question: None,
@@ -1809,6 +1792,7 @@ async fn list_agents_includes_previous_status_for_interrupted_agents() {
         model: None,
         status: AgentStatus::Idle,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -1881,6 +1865,7 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
             model: None,
             status: AgentStatus::Interrupted,
             previous_status: Some(prev),
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -2024,6 +2009,7 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
         model: Some("gemini-pro-orchestrator-neon".into()),
         status: AgentStatus::Idle,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

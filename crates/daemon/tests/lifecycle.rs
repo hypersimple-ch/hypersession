@@ -7,8 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, PendingQuestion, QuestionOption, Store, AgentCli,
-    AgentStatus,
+    AppConfig, AttentionReason, PendingQuestion, QuestionOption, Store, AgentCli, AgentStatus,
 };
 use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use support::FakeAgentBackend;
@@ -100,6 +99,7 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
             model: None,
             status: AgentStatus::Running,
             previous_status: None,
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -216,18 +216,10 @@ async fn create_diff_and_archive_agents_with_automatic_worktree_isolation() {
     // Focus w2, queue attention, then archive w2 normally:
     // worktree MUST be retained on disk in the pool and branch preserved untouched.
     runtime.switch_focus(&w2.id).await.unwrap();
-    store
-        .upsert_attention(&hypersession_core::AttentionItem {
-            id: "att-w2".into(),
-            agent_id: w2.id.clone(),
-            agent_name: w2.name.clone(),
-            reason: hypersession_core::AttentionReason::Completed,
-            summary: "Done".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:00Z".into(),
-            updated_at: "2026-12-24T00:00:00Z".into(),
-        })
-        .unwrap();
+    let mut w2_done = store.get_agent(&w2.id).unwrap().unwrap();
+    w2_done.status = AgentStatus::Completed;
+    w2_done.last_summary = Some("Done".into());
+    store.upsert_agent(&w2_done).unwrap();
 
     runtime.archive_agent(&w2.id, false).await.unwrap();
     assert!(wt2.exists(), "worktree must be retained on normal archive");
@@ -694,6 +686,7 @@ async fn create_agent_auto_name_falls_back_to_numeric_suffix_when_list_exhausted
                 model: None,
                 status: AgentStatus::Idle,
                 previous_status: None,
+                attention_since: None,
                 last_summary: None,
                 needs_from_user: None,
                 pending_question: None,
@@ -764,6 +757,7 @@ async fn create_agent_auto_name_avoids_recently_archived_names() {
                 model: None,
                 status: AgentStatus::Archived,
                 previous_status: None,
+                attention_since: None,
                 last_summary: None,
                 needs_from_user: None,
                 pending_question: None,
@@ -937,6 +931,7 @@ fn interrupted_agent(
         model: Some("anthropic/claude-sonnet-5-5".into()),
         status: AgentStatus::Interrupted,
         previous_status,
+        attention_since: None,
         last_summary: Some("was working on auth".into()),
         needs_from_user: Some("Pick an option".into()),
         pending_question: Some(PendingQuestion {
@@ -1014,24 +1009,6 @@ async fn restore_agent_updates_in_place_syncs_attention_and_handles_focus_and_er
 
     for a in [&a_running, &a_needs, &a_missing, &a_live] {
         store.upsert_agent(a).unwrap();
-    }
-    for (id, name) in [
-        ("omp-run", "Milou"),
-        ("agy-needs", "Paf"),
-        ("omp-miss", "Ghost"),
-    ] {
-        store
-            .upsert_attention(&AttentionItem {
-                id: format!("att-{id}"),
-                agent_id: id.into(),
-                agent_name: name.into(),
-                reason: AttentionReason::Interrupted,
-                summary: "stopped".into(),
-                needs_from_user: None,
-                created_at: "2026-12-25T10:00:00Z".into(),
-                updated_at: "2026-12-25T10:00:00Z".into(),
-            })
-            .unwrap();
     }
     store.set_focus(Some("omp-live")).unwrap();
 

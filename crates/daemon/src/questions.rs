@@ -60,6 +60,7 @@ pub(crate) async fn apply_question_answers(
         .await?;
 
     if result.used_fallback || result.remaining_count == 0 {
+        runtime.bump_turn_generation(&agent.id);
         agent.pending_question = None;
         agent.needs_from_user = None;
         agent.status = AgentStatus::Running;
@@ -91,7 +92,6 @@ pub(crate) async fn apply_question_answers(
     agent.last_turn_source = Some(TurnSource::Voice);
     agent.updated_at = Utc::now().to_rfc3339();
     runtime.store().upsert_agent(agent)?;
-    crate::events::sync_attention_for_agent_status(runtime.store(), agent)?;
     runtime.notify_changed();
 
     Ok(result)

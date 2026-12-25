@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, Store, TurnBoundaryDecision, AgentCli, AgentStatus,
+    AppConfig, AttentionReason, Store, TurnBoundaryDecision, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{DescriptorSource, DiscoveredAgent};
@@ -79,19 +79,20 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
     assert_eq!(w2.name, "AgentTwo");
     assert_eq!(w2.status, AgentStatus::NeedsInput);
 
-    // Queue attention for w1 and shift Focus to w1.
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-1".into(),
-            agent_id: w1.id.clone(),
-            agent_name: w1.name.clone(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Need approval".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:00Z".into(),
-            updated_at: "2026-12-24T00:00:00Z".into(),
-        })
-        .unwrap();
+    // Transition w1 to NeedsInput and shift Focus to w1.
+    let mut w1_waiting = w1.clone();
+    w1_waiting.status = AgentStatus::NeedsInput;
+    w1_waiting.last_summary = Some("Need approval".into());
+    store.upsert_agent(&w1_waiting).unwrap();
+    if let Some(d) = backend
+        .discovered
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.pid == 2001)
+    {
+        d.status = AgentStatus::NeedsInput;
+    }
 
     runtime.switch_focus(&w1.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
@@ -155,20 +156,11 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     let rev_before = *rev_rx.borrow();
 
     // Non-Kitty agent: kitty_socket = None, kitty_window_id = None.
-    let agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    let mut agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    agent.status = AgentStatus::Completed;
+    agent.last_summary = Some("Finished cleanly".into());
+    agent.updated_at = "2026-12-24T00:00:00Z".into();
     store.upsert_agent(&agent).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-nk-1".into(),
-            agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
-            reason: AttentionReason::Completed,
-            summary: "Finished cleanly".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:00Z".into(),
-            updated_at: "2026-12-24T00:00:00Z".into(),
-        })
-        .unwrap();
 
     // switch_focus persists Focus, KEEPS Attention Queue item, notifies subscribers, calls present_agent.
     runtime.switch_focus(&agent.id).await.unwrap();
@@ -181,22 +173,14 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     rev_rx.changed().await.unwrap();
     assert!(*rev_rx.borrow() > rev_before);
 
-    // Clear Focus, re-enqueue attention, and verify Turn Boundary ConfirmNext keeps Focus unchanged
-    // until switch_focus is explicitly called after confirmation.
+    // Clear Focus, transition agent to NeedsInput, and verify Turn Boundary focuses it.
     store.set_focus(None).unwrap();
     backend.presented_agent_ids.lock().unwrap().clear();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-nk-2".into(),
-            agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Needs answer".into(),
-            needs_from_user: Some("Pick option A or B".into()),
-            created_at: "2026-12-24T00:00:01Z".into(),
-            updated_at: "2026-12-24T00:00:01Z".into(),
-        })
-        .unwrap();
+    agent.status = AgentStatus::NeedsInput;
+    agent.last_summary = Some("Needs answer".into());
+    agent.needs_from_user = Some("Pick option A or B".into());
+    agent.updated_at = "2026-12-24T00:00:01Z".into();
+    store.upsert_agent(&agent).unwrap();
 
     let (decision, prompt) = runtime.drain_attention_queue().await.unwrap();
     assert!(matches!(decision, TurnBoundaryDecision::FocusNext { .. }));
@@ -475,20 +459,6 @@ async fn single_agent_runtime_operations_auto_focus_explicit_target() {
     b.status = AgentStatus::Completed;
     store.upsert_agent(&a).unwrap();
     store.upsert_agent(&b).unwrap();
-    for (id, agent) in [("att-a", &a), ("att-b", &b)] {
-        store
-            .upsert_attention(&AttentionItem {
-                id: id.into(),
-                agent_id: agent.id.clone(),
-                agent_name: agent.name.clone(),
-                reason: AttentionReason::Completed,
-                summary: "done".into(),
-                needs_from_user: None,
-                created_at: "2026-12-25T10:00:00Z".into(),
-                updated_at: "2026-12-25T10:00:00Z".into(),
-            })
-            .unwrap();
-    }
     store.set_focus(Some(&a.id)).unwrap();
 
     // read_agent_context targeting non-focused Agent updates Focus + presents it, keeps it queued.
@@ -797,4 +767,170 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
             .iter()
             .any(|i| i.agent_id == a.id)
     );
+}
+
+#[tokio::test]
+async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes_live_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
+
+    let completed_since = "2026-12-25T10:00:00Z";
+    let failed_since = "2026-12-25T10:01:00Z";
+    let needs_input_since = "2026-12-25T10:02:00Z";
+
+    let mut completed = support::sample_agent("a-completed", AgentCli::Omp, 5001);
+    completed.status = AgentStatus::Completed;
+    completed.attention_since = Some(completed_since.into());
+    completed.updated_at = completed_since.into();
+    completed.proc_start_time = Some(5111);
+
+    let mut failed = support::sample_agent("a-failed", AgentCli::Omp, 5002);
+    failed.status = AgentStatus::Failed;
+    failed.attention_since = Some(failed_since.into());
+    failed.updated_at = failed_since.into();
+    failed.proc_start_time = Some(5222);
+
+    let mut needs_input = support::sample_agent("a-needs-input", AgentCli::Agy, 5003);
+    needs_input.status = AgentStatus::NeedsInput;
+    needs_input.attention_since = Some(needs_input_since.into());
+    needs_input.updated_at = needs_input_since.into();
+    needs_input.proc_start_time = Some(5333);
+
+    let mut idle = support::sample_agent("a-idle", AgentCli::Omp, 5004);
+    idle.status = AgentStatus::Idle;
+    idle.attention_since = Some("2026-12-25T10:03:00Z".into());
+    idle.updated_at = "2026-12-25T10:03:00Z".into();
+    idle.proc_start_time = Some(5444);
+
+    store.upsert_agent(&completed).unwrap();
+    store.upsert_agent(&failed).unwrap();
+    store.upsert_agent(&needs_input).unwrap();
+    store.upsert_agent(&idle).unwrap();
+
+    // Generic Idle discovery tick must preserve Completed, Failed, and NeedsInput
+    // along with their attention_since timestamps.
+    *backend.discovered.lock().unwrap() = vec![
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5001,
+            proc_start_time: Some(5111),
+            name: completed.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5002,
+            proc_start_time: Some(5222),
+            name: failed.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
+            pid: 5003,
+            proc_start_time: Some(5333),
+            name: needs_input.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::SessionBridge,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5004,
+            proc_start_time: Some(5444),
+            name: idle.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+    ];
+
+    let rep_idle = runtime.reconcile_agents().await.unwrap();
+    assert!(
+        rep_idle.updated.is_empty(),
+        "generic Idle discovery must not update waiting agents, got {:?}",
+        rep_idle.updated
+    );
+
+    let c_after = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_after.status, AgentStatus::Completed);
+    assert_eq!(c_after.attention_since.as_deref(), Some(completed_since));
+
+    let f_after = store.get_agent("a-failed").unwrap().unwrap();
+    assert_eq!(f_after.status, AgentStatus::Failed);
+    assert_eq!(f_after.attention_since.as_deref(), Some(failed_since));
+
+    let n_after = store.get_agent("a-needs-input").unwrap().unwrap();
+    assert_eq!(n_after.status, AgentStatus::NeedsInput);
+    assert_eq!(n_after.attention_since.as_deref(), Some(needs_input_since));
+
+    // Metadata update alongside generic Idle still applies metadata while preserving status & attention_since.
+    backend.discovered.lock().unwrap()[0].session_name = Some("Completed Task".into());
+    let rep_meta = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep_meta.updated, vec!["a-completed".to_string()]);
+    let c_meta = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_meta.session_name.as_deref(), Some("Completed Task"));
+    assert_eq!(c_meta.status, AgentStatus::Completed);
+    assert_eq!(c_meta.attention_since.as_deref(), Some(completed_since));
+
+    // Live promotions: Completed -> Running, Failed -> NeedsInput, Idle -> Running.
+    {
+        let mut list = backend.discovered.lock().unwrap();
+        list[0].status = AgentStatus::Running;
+        list[1].status = AgentStatus::NeedsInput;
+        list[3].status = AgentStatus::Running;
+    }
+    let rep_promote = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep_promote.updated.len(), 3);
+
+    let c_run = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_run.status, AgentStatus::Running);
+    assert_eq!(c_run.attention_since, None);
+
+    let f_ni = store.get_agent("a-failed").unwrap().unwrap();
+    assert_eq!(f_ni.status, AgentStatus::NeedsInput);
+    assert_ne!(f_ni.attention_since.as_deref(), Some(failed_since));
+
+    let i_run = store.get_agent("a-idle").unwrap().unwrap();
+    assert_eq!(i_run.status, AgentStatus::Running);
+    assert_eq!(i_run.attention_since, None);
 }

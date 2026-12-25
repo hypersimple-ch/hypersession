@@ -375,7 +375,7 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
 #[tokio::test]
 async fn dispatch_to_agent_answers_pending_question_by_option_index_or_free_text_and_handles_interrupt()
 {
-    use hypersession_core::{AttentionItem, AttentionReason, PendingQuestion, QuestionOption};
+    use hypersession_core::{PendingQuestion, QuestionOption};
     use hypersession_terminal::AnswerDeliveryMethod;
 
     let dir = tempfile::tempdir().unwrap();
@@ -422,21 +422,10 @@ async fn dispatch_to_agent_answers_pending_question_by_option_index_or_free_text
     let set_needs_input = |store: &Store, id: &str| {
         let mut w = store.get_agent(id).unwrap().unwrap();
         w.status = AgentStatus::NeedsInput;
+        w.last_summary = Some("Needs DB choice".to_string());
         w.needs_from_user = Some("Which database?".to_string());
         w.pending_question = Some(sample_q());
         store.upsert_agent(&w).unwrap();
-        store
-            .upsert_attention(&AttentionItem {
-                id: "att-db".to_string(),
-                agent_id: id.to_string(),
-                agent_name: w.name,
-                reason: AttentionReason::NeedsInput,
-                summary: "Needs DB choice".to_string(),
-                needs_from_user: Some("Which database?".to_string()),
-                created_at: "2026-12-24T00:00:00Z".to_string(),
-                updated_at: "2026-12-24T00:00:00Z".to_string(),
-            })
-            .unwrap();
     };
 
     let agent = make_agent("agy-q", AgentCli::Agy, 701, None);
@@ -623,20 +612,11 @@ async fn dispatch_to_agent_progresses_multi_question_step_by_step_and_batch() {
 
     let mut agent = make_agent("agy-mq", AgentCli::Agy, 801, None);
     agent.status = AgentStatus::NeedsInput;
+    agent.last_summary = Some("DB?".into());
+    agent.needs_from_user = Some("DB?".into());
     agent.pending_question = Some(make_mq());
+    agent.updated_at = "2026-12-25T00:00:00Z".into();
     store.upsert_agent(&agent).unwrap();
-    store
-        .upsert_attention(&hypersession_core::AttentionItem {
-            id: "att-mq".into(),
-            agent_id: "agy-mq".into(),
-            agent_name: agent.name.clone(),
-            reason: hypersession_core::AttentionReason::NeedsInput,
-            summary: "DB?".into(),
-            needs_from_user: Some("DB?".into()),
-            created_at: "2026-12-25T00:00:00Z".into(),
-            updated_at: "2026-12-25T00:00:00Z".into(),
-        })
-        .unwrap();
     store.set_focus(Some("agy-mq")).unwrap();
 
     // 1. Answer Q1 -> stays NeedsInput, advances to Q2, KEEPS Attention Queue item with original created_at.

@@ -5,8 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, PendingQuestion, QuestionOption, Store, TurnSource,
-    Agent, AgentCli, AgentStatus,
+    AppConfig, PendingQuestion, QuestionOption, Store, TurnSource, Agent, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::AnswerDeliveryMethod;
@@ -68,22 +67,11 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
     let rev_before = *rev_rx.borrow();
 
     let focused = make_agent("w-focused", AgentCli::Omp, 100, None);
-    let blocked = make_agent("w-blocked", AgentCli::Agy, 200, Some(sample_question()));
+    let mut blocked = make_agent("w-blocked", AgentCli::Agy, 200, Some(sample_question()));
+    blocked.last_summary = Some("Needs confirmation".to_string());
     store.upsert_agent(&focused).unwrap();
     store.upsert_agent(&blocked).unwrap();
     store.set_focus(Some("w-focused")).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-1".to_string(),
-            agent_id: "w-blocked".to_string(),
-            agent_name: "w-blocked".to_string(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Needs confirmation".to_string(),
-            needs_from_user: Some("Proceed with schema migration?".to_string()),
-            created_at: "2026-12-24T00:00:00Z".to_string(),
-            updated_at: "2026-12-24T00:00:00Z".to_string(),
-        })
-        .unwrap();
 
     // Passing None defaults to the sole needs_input Agent when focused Agent is not waiting.
     let (updated, result) = rt

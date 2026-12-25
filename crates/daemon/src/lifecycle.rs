@@ -469,6 +469,7 @@ impl DaemonRuntime {
             model,
             status,
             previous_status: None,
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -479,7 +480,6 @@ impl DaemonRuntime {
         };
 
         self.store.upsert_agent(&agent)?;
-        crate::events::sync_attention_for_agent_status(&self.store, &agent)?;
 
         if params.focus {
             self.store.set_focus(Some(&agent.id))?;
@@ -679,7 +679,6 @@ impl DaemonRuntime {
         agent.updated_at = Utc::now().to_rfc3339();
 
         self.store.upsert_agent(&agent)?;
-        crate::events::sync_attention_for_agent_status(&self.store, &agent)?;
 
         if params.focus {
             self.store.set_focus(Some(&agent.id))?;

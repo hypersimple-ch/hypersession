@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, CtlRequest, FrontendCommand, FrontendOutcome,
-    OrchestratorRole, RuntimeFrontend, Store, Agent, AgentCli, AgentStatus,
+    AppConfig, CtlRequest, FrontendCommand, FrontendOutcome, OrchestratorRole, RuntimeFrontend,
+    Store, Agent, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::OrchestratorController;
@@ -53,6 +53,7 @@ fn sample_agent(id: &str, name: &str) -> Agent {
         model: None,
         status: AgentStatus::Running,
         previous_status: None,
+        attention_since: None,
         last_summary: Some("Working".to_string()),
         needs_from_user: None,
         pending_question: None,
@@ -69,20 +70,11 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime.clone(), registry.clone());
 
-    let w = sample_agent("w1", "Auth");
+    let mut w = sample_agent("w1", "Auth");
+    w.status = AgentStatus::NeedsInput;
+    w.last_summary = Some("Need approval".to_string());
+    w.needs_from_user = Some("OK?".to_string());
     store.upsert_agent(&w).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a1".to_string(),
-            agent_id: "w1".to_string(),
-            agent_name: "Auth".to_string(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Need approval".to_string(),
-            needs_from_user: Some("OK?".to_string()),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            updated_at: "2026-01-01T00:00:00Z".to_string(),
-        })
-        .unwrap();
     runtime.append_streaming_delta(OrchestratorRole::Assistant, Some("s1"), "On it");
 
     let snap = controller.snapshot();
@@ -144,25 +136,15 @@ async fn controller_executes_tool_toggles_and_notifies_subscribers() {
 }
 
 #[tokio::test]
-async fn controller_executes_ctl_focus_and_acknowledge_commands() {
+async fn controller_executes_ctl_and_focus_commands() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime, registry);
 
-    let w = sample_agent("w1", "Nav");
+    let mut w = sample_agent("w1", "Nav");
+    w.status = AgentStatus::Completed;
+    w.last_summary = Some("Done".to_string());
     store.upsert_agent(&w).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a1".to_string(),
-            agent_id: "w1".to_string(),
-            agent_name: "Nav".to_string(),
-            reason: AttentionReason::Completed,
-            summary: "Done".to_string(),
-            needs_from_user: None,
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            updated_at: "2026-01-01T00:00:00Z".to_string(),
-        })
-        .unwrap();
 
     let ctl_out = controller
         .execute(FrontendCommand::Ctl {
@@ -185,31 +167,6 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
     );
     // State-derived Attention Queue retains the Agent after SwitchFocus.
     assert_eq!(controller.snapshot().attention.len(), 1);
-
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a2".to_string(),
-            agent_id: "w1".to_string(),
-            agent_name: "Nav".to_string(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Question".to_string(),
-            needs_from_user: Some("Yes or no?".to_string()),
-            created_at: "2026-01-01T00:01:00Z".to_string(),
-            updated_at: "2026-01-01T00:01:00Z".to_string(),
-        })
-        .unwrap();
-
-    let ack = controller
-        .execute(FrontendCommand::AcknowledgeAttention {
-            agent_id: "w1".to_string(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        ack,
-        FrontendOutcome::AttentionAcknowledged { acknowledged: true }
-    );
-    assert!(controller.snapshot().attention.is_empty());
 }
 
 #[tokio::test]
@@ -317,19 +274,9 @@ async fn controller_executes_restore_restore_all_and_archive_commands() {
     i1.status = AgentStatus::Interrupted;
     i1.previous_status = Some(AgentStatus::Running);
     i1.session_id = Some("sess-1".into());
+    i1.last_summary = Some("Stopped unexpectedly".into());
+    i1.needs_from_user = Some("Restore or archive".into());
     store.upsert_agent(&i1).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-i1".into(),
-            agent_id: "w-i1".into(),
-            agent_name: "Alpha".into(),
-            reason: AttentionReason::Interrupted,
-            summary: "Stopped unexpectedly".into(),
-            needs_from_user: Some("Restore or archive".into()),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-        })
-        .unwrap();
 
     let mut i2 = sample_agent("w-i2", "Beta");
     i2.repo_path = existing_repo.clone();
@@ -363,7 +310,15 @@ async fn controller_executes_restore_restore_all_and_archive_commands() {
         controller.snapshot().status.focused_agent_id.as_deref(),
         Some("w-i1")
     );
-    assert!(controller.snapshot().attention.is_empty());
+    let att_ids: Vec<String> = controller
+        .snapshot()
+        .attention
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert!(!att_ids.contains(&"w-i1".to_string()));
+    assert!(att_ids.contains(&"w-i2".to_string()));
+    assert!(att_ids.contains(&"w-i3".to_string()));
 
     // RestoreAllAgents preserves Focus ("w-i1") and reports partial failures.
     let batch_out = controller

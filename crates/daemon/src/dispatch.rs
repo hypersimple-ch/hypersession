@@ -230,11 +230,11 @@ impl DaemonRuntime {
             agent.needs_from_user = None;
         }
 
+        self.bump_turn_generation(&agent.id);
         agent.last_turn_source = Some(TurnSource::Voice);
         agent.status = AgentStatus::Running;
         agent.updated_at = Utc::now().to_rfc3339();
         self.store().upsert_agent(&agent)?;
-        let _ = self.store().remove_attention_for_agent(&agent.id)?;
         self.notify_changed();
         Ok(DispatchResult {
             agent,
@@ -264,11 +264,11 @@ impl DaemonRuntime {
                     .dispatch_slash_command(&agent, &dispatched_text, mode)
                     .await?;
 
+                self.bump_turn_generation(&agent.id);
                 agent.last_turn_source = Some(TurnSource::Voice);
                 agent.status = AgentStatus::Running;
                 agent.updated_at = Utc::now().to_rfc3339();
                 self.store().upsert_agent(&agent)?;
-                let _ = self.store().remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
 
                 Ok(CallSkillResult::Dispatched {

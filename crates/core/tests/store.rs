@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole,
-    PendingQuestion, QuestionOption, Store, StoreError, TurnSource, VoiceProvider, Agent,
-    AgentCli, AgentStatus,
+    Agent, AgentCli, AgentStatus, AppConfig, AttentionReason, OrchestratorMessage,
+    OrchestratorRole, PendingQuestion, QuestionOption, Store, StoreError, TurnSource,
+    VoiceProvider,
 };
 
 fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> Agent {
@@ -25,6 +25,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> A
         model: Some("gpt-5".into()),
         status: AgentStatus::Running,
         previous_status: None,
+        attention_since: None,
         last_summary: Some("Working on auth".into()),
         needs_from_user: None,
         pending_question: None,
@@ -94,8 +95,16 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     let store = Store::open(dir.path().join("state.db")).unwrap();
 
     assert_eq!(store.get_focus().unwrap(), None);
-    let w1 = sample_agent("w1", AgentCli::Omp, 2001, Some(100));
-    let w2 = sample_agent("w2", AgentCli::Agy, 2002, Some(200));
+    // Attention queue is derived from waiting Agents (not Running or Archived).
+    let mut w1 = sample_agent("w1", AgentCli::Omp, 2001, Some(100));
+    w1.status = AgentStatus::Completed;
+    w1.last_summary = Some("Done first".into());
+    w1.updated_at = "2026-12-24T00:00:01Z".into();
+    let mut w2 = sample_agent("w2", AgentCli::Agy, 2002, Some(200));
+    w2.status = AgentStatus::NeedsInput;
+    w2.last_summary = Some("Needs answer".into());
+    w2.needs_from_user = Some("Pick env".into());
+    w2.updated_at = "2026-12-24T00:00:02Z".into();
     store.upsert_agent(&w1).unwrap();
     store.upsert_agent(&w2).unwrap();
 
@@ -104,44 +113,12 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     store.set_focus(None).unwrap();
     assert_eq!(store.get_focus().unwrap(), None);
 
-    // Attention queue keeps insertion order (created_at, rowid) and upserts by agent_id.
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a1".into(),
-            agent_id: "w1".into(),
-            agent_name: "agent-w1".into(),
-            reason: AttentionReason::Completed,
-            summary: "Done first".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:01Z".into(),
-            updated_at: "2026-12-24T00:00:01Z".into(),
-        })
-        .unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a2".into(),
-            agent_id: "w2".into(),
-            agent_name: "agent-w2".into(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Needs answer".into(),
-            needs_from_user: Some("Pick env".into()),
-            created_at: "2026-12-24T00:00:02Z".into(),
-            updated_at: "2026-12-24T00:00:02Z".into(),
-        })
-        .unwrap();
-    // Upserting w1 updates its item instead of duplicating.
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a1-new".into(),
-            agent_id: "w1".into(),
-            agent_name: "agent-w1".into(),
-            reason: AttentionReason::Failed,
-            summary: "Failed after retry".into(),
-            needs_from_user: Some("Retry?".into()),
-            created_at: "2026-12-24T00:00:03Z".into(),
-            updated_at: "2026-12-24T00:00:03Z".into(),
-        })
-        .unwrap();
+    // Updating w1 to Failed changes its urgency tier and attention_since.
+    w1.status = AgentStatus::Failed;
+    w1.last_summary = Some("Failed after retry".into());
+    w1.needs_from_user = Some("Retry?".into());
+    w1.updated_at = "2026-12-24T00:00:03Z".into();
+    store.upsert_agent(&w1).unwrap();
 
     let items = store.list_attention().unwrap();
     assert_eq!(items.len(), 2);
@@ -151,10 +128,15 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     assert_eq!(items[1].agent_id, "w1");
     assert_eq!(items[1].reason, AttentionReason::Failed);
     assert_eq!(items[1].summary, "Failed after retry");
+    assert_eq!(items[1].created_at, "2026-12-24T00:00:03Z");
 
-    assert!(store.remove_attention_for_agent("w2").unwrap());
-    assert!(!store.remove_attention_for_agent("w2").unwrap());
+    // Transitioning w2 back to Running clears attention_since and removes it from the derived queue.
+    w2.status = AgentStatus::Running;
+    w2.updated_at = "2026-12-24T00:00:04Z".into();
+    store.upsert_agent(&w2).unwrap();
+    assert_eq!(store.get_agent("w2").unwrap().unwrap().attention_since, None);
     assert_eq!(store.list_attention().unwrap().len(), 1);
+    assert_eq!(store.list_attention().unwrap()[0].agent_id, "w1");
 
     // Orchestrator message history keeps chronological order and respects limit.
     let m1 = OrchestratorMessage {
@@ -738,41 +720,21 @@ fn attention_queue_supports_idle_orders_by_urgency_then_fifo_and_preserves_same_
     assert_eq!(AttentionReason::Idle.as_str(), "idle");
     assert_eq!(AttentionReason::parse("idle"), Some(AttentionReason::Idle));
 
-    for (id, pid) in [
-        ("a-idle", 3001),
-        ("a-comp-1", 3002),
-        ("a-comp-2", 3003),
-        ("a-fail", 3004),
-        ("a-input-1", 3005),
-        ("a-input-2", 3006),
-    ] {
-        store
-            .upsert_agent(&sample_agent(id, AgentCli::Omp, pid, Some(pid as u64)))
-            .unwrap();
-    }
-
     // Insert intentionally out of urgency order, with oldest timestamps on lower tiers.
     let seed = [
-        ("id1", "a-idle", AttentionReason::Idle, "2026-12-25T00:00:01Z"),
-        ("id2", "a-comp-2", AttentionReason::Completed, "2026-12-25T00:00:03Z"),
-        ("id3", "a-comp-1", AttentionReason::Completed, "2026-12-25T00:00:02Z"),
-        ("id4", "a-fail", AttentionReason::Failed, "2026-12-25T00:00:04Z"),
-        ("id5", "a-input-2", AttentionReason::NeedsInput, "2026-12-25T00:00:06Z"),
-        ("id6", "a-input-1", AttentionReason::NeedsInput, "2026-12-25T00:00:05Z"),
+        ("a-idle", 3001, AgentStatus::Idle, "2026-12-25T00:00:01Z"),
+        ("a-comp-2", 3003, AgentStatus::Completed, "2026-12-25T00:00:03Z"),
+        ("a-comp-1", 3002, AgentStatus::Completed, "2026-12-25T00:00:02Z"),
+        ("a-fail", 3004, AgentStatus::Failed, "2026-12-25T00:00:04Z"),
+        ("a-input-2", 3006, AgentStatus::NeedsInput, "2026-12-25T00:00:06Z"),
+        ("a-input-1", 3005, AgentStatus::NeedsInput, "2026-12-25T00:00:05Z"),
     ];
-    for (id, agent_id, reason, ts) in seed {
-        store
-            .upsert_attention(&AttentionItem {
-                id: id.into(),
-                agent_id: agent_id.into(),
-                agent_name: agent_id.into(),
-                reason,
-                summary: format!("{agent_id} summary"),
-                needs_from_user: None,
-                created_at: ts.into(),
-                updated_at: ts.into(),
-            })
-            .unwrap();
+    for (agent_id, pid, status, ts) in seed {
+        let mut agent = sample_agent(agent_id, AgentCli::Omp, pid, Some(pid as u64));
+        agent.status = status;
+        agent.last_summary = Some(format!("{agent_id} summary"));
+        agent.updated_at = ts.into();
+        store.upsert_agent(&agent).unwrap();
     }
 
     let ordered = store.list_attention().unwrap();
@@ -789,19 +751,12 @@ fn attention_queue_supports_idle_orders_by_urgency_then_fifo_and_preserves_same_
         ]
     );
 
-    // Updating an Agent while staying in the same urgency tier preserves created_at (FIFO stability).
-    store
-        .upsert_attention(&AttentionItem {
-            id: "id6-refresh".into(),
-            agent_id: "a-input-1".into(),
-            agent_name: "a-input-1".into(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Follow-up question 2/2".into(),
-            needs_from_user: Some("Pick option".into()),
-            created_at: "2026-12-25T00:01:00Z".into(),
-            updated_at: "2026-12-25T00:01:00Z".into(),
-        })
-        .unwrap();
+    // Updating an Agent while staying in the same urgency tier preserves attention_since (FIFO stability).
+    let mut input1 = store.get_agent("a-input-1").unwrap().unwrap();
+    input1.last_summary = Some("Follow-up question 2/2".into());
+    input1.needs_from_user = Some("Pick option".into());
+    input1.updated_at = "2026-12-25T00:01:00Z".into();
+    store.upsert_agent(&input1).unwrap();
 
     let after_same_tier = store.list_attention().unwrap();
     let ids_after_same_tier: Vec<&str> =
@@ -812,19 +767,14 @@ fn attention_queue_supports_idle_orders_by_urgency_then_fifo_and_preserves_same_
     assert_eq!(after_same_tier[0].updated_at, "2026-12-25T00:01:00Z");
     assert_eq!(after_same_tier[0].summary, "Follow-up question 2/2");
 
-    // Moving an Agent to a different urgency tier updates created_at to the new tier timestamp.
-    store
-        .upsert_attention(&AttentionItem {
-            id: "id1-escalated".into(),
-            agent_id: "a-idle".into(),
-            agent_name: "a-idle".into(),
-            reason: AttentionReason::Failed,
-            summary: "Crashed".into(),
-            needs_from_user: None,
-            created_at: "2026-12-25T00:02:00Z".into(),
-            updated_at: "2026-12-25T00:02:00Z".into(),
-        })
-        .unwrap();
+    // Moving an Agent to a different urgency tier resets attention_since to the new updated_at,
+    // even if the caller did not manually clear agent.attention_since.
+    let mut idle = store.get_agent("a-idle").unwrap().unwrap();
+    assert_eq!(idle.attention_since.as_deref(), Some("2026-12-25T00:00:01Z"));
+    idle.status = AgentStatus::Failed;
+    idle.last_summary = Some("Crashed".into());
+    idle.updated_at = "2026-12-25T00:02:00Z".into();
+    store.upsert_agent(&idle).unwrap();
 
     let after_tier_change = store.list_attention().unwrap();
     let ids_after_tier_change: Vec<&str> =
@@ -945,25 +895,18 @@ fn store_persists_interrupted_status_previous_status_migration_and_attention_ord
     assert!(non_archived.contains(&"new-1".to_string()));
 
     // ADR-0008 urgency order: needs_input (0), failed (1), interrupted (2), completed (3), idle (4).
-    for (id, reason, ts) in [
-        ("u-idle", AttentionReason::Idle, "2026-12-25T00:00:01Z"),
-        ("u-comp", AttentionReason::Completed, "2026-12-25T00:00:02Z"),
-        ("u-int", AttentionReason::Interrupted, "2026-12-25T00:00:03Z"),
-        ("u-fail", AttentionReason::Failed, "2026-12-25T00:00:04Z"),
-        ("u-in", AttentionReason::NeedsInput, "2026-12-25T00:00:05Z"),
+    for (id, pid, status, ts) in [
+        ("u-idle", 9001, AgentStatus::Idle, "2026-12-25T00:00:01Z"),
+        ("u-comp", 9002, AgentStatus::Completed, "2026-12-25T00:00:02Z"),
+        ("u-int", 9003, AgentStatus::Interrupted, "2026-12-25T00:00:03Z"),
+        ("u-fail", 9004, AgentStatus::Failed, "2026-12-25T00:00:04Z"),
+        ("u-in", 9005, AgentStatus::NeedsInput, "2026-12-25T00:00:05Z"),
     ] {
-        store
-            .upsert_attention(&AttentionItem {
-                id: format!("att-{id}"),
-                agent_id: id.into(),
-                agent_name: id.into(),
-                reason,
-                summary: id.into(),
-                needs_from_user: None,
-                created_at: ts.into(),
-                updated_at: ts.into(),
-            })
-            .unwrap();
+        let mut agent = sample_agent(id, AgentCli::Omp, pid, Some(pid as u64));
+        agent.status = status;
+        agent.last_summary = Some(id.into());
+        agent.updated_at = ts.into();
+        store.upsert_agent(&agent).unwrap();
     }
     let ordered: Vec<String> = store
         .list_attention()
@@ -971,5 +914,153 @@ fn store_persists_interrupted_status_previous_status_migration_and_attention_ord
         .into_iter()
         .map(|i| i.agent_id)
         .collect();
-    assert_eq!(ordered, vec!["u-in", "u-fail", "u-int", "u-comp", "u-idle"]);
+    assert_eq!(
+        ordered,
+        vec!["u-in", "u-fail", "old-1", "u-int", "u-comp", "u-idle"]
+    );
+}
+
+#[test]
+fn store_migrates_legacy_attention_queue_backfills_attention_since_and_drops_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_aq.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                session_name TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                previous_status TEXT,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE attention_queue (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL UNIQUE,
+                agent_name TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                needs_from_user TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO agents (
+                id, cli, name, adopted, pid, repo_path, status, last_summary, created_at, updated_at
+            ) VALUES
+                ('a-backfill', 'omp', 'Backfill', 0, 101, '/tmp/r', 'completed', 'Done', '2026-12-20T00:00:00Z', '2026-12-20T05:00:00Z'),
+                ('a-fallback', 'agy', 'Fallback', 0, 102, '/tmp/r', 'completed', NULL, '2026-12-20T00:00:00Z', '2026-12-20T02:00:00Z'),
+                ('a-running', 'omp', 'Runner', 0, 103, '/tmp/r', 'running', 'Busy', '2026-12-20T00:00:00Z', '2026-12-20T03:00:00Z'),
+                ('a-archived', 'omp', 'Done', 0, 104, '/tmp/r', 'archived', 'Old', '2026-12-20T00:00:00Z', '2026-12-20T04:00:00Z');
+            INSERT INTO attention_queue (
+                id, agent_id, agent_name, reason, summary, created_at, updated_at
+            ) VALUES
+                ('aq-1', 'a-backfill', 'Backfill', 'completed', 'Done', '2026-12-20T01:00:00Z', '2026-12-20T05:00:00Z'),
+                ('aq-stale', 'a-running', 'Runner', 'completed', 'Stale', '2026-12-20T00:30:00Z', '2026-12-20T00:30:00Z');
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Open twice to confirm migration is idempotent.
+    let store = Store::open(&db_path).unwrap();
+    drop(store);
+    let store = Store::open(&db_path).unwrap();
+
+    // Legacy attention_queue table must be dropped.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attention_queue'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_count, 0);
+
+    // Backfilled from attention_queue.created_at when present, else agents.updated_at.
+    assert_eq!(
+        store.get_agent("a-backfill").unwrap().unwrap().attention_since.as_deref(),
+        Some("2026-12-20T01:00:00Z")
+    );
+    assert_eq!(
+        store.get_agent("a-fallback").unwrap().unwrap().attention_since.as_deref(),
+        Some("2026-12-20T02:00:00Z")
+    );
+    assert_eq!(
+        store.get_agent("a-running").unwrap().unwrap().attention_since,
+        None
+    );
+    assert_eq!(
+        store.get_agent("a-archived").unwrap().unwrap().attention_since,
+        None
+    );
+
+    // Queue order follows backfilled attention_since (a-backfill at 01:00 before a-fallback at 02:00),
+    // excludes Running/Archived, and synthesizes fallback summary for blank last_summary.
+    let items = store.list_attention().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].agent_id, "a-backfill");
+    assert_eq!(items[0].summary, "Done");
+    assert_eq!(items[1].agent_id, "a-fallback");
+    assert_eq!(items[1].summary, "Fallback completed its turn.");
+
+    // Store::snapshot reads focus, agents, attention, and messages consistently.
+    store.set_focus(Some("a-backfill")).unwrap();
+    let snap = store.snapshot(10).unwrap();
+    assert_eq!(snap.focused_agent_id.as_deref(), Some("a-backfill"));
+    assert_eq!(snap.agents.len(), 3);
+    assert_eq!(snap.attention.len(), 2);
+    assert_eq!(snap.attention[0].agent_id, "a-backfill");
+}
+
+#[test]
+fn list_attention_final_tie_breaker_matches_cmp_agents_by_attention_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+
+    // Insert in reverse lexicographical id order with identical status, attention_since,
+    // created_at, and updated_at so only the final tie-breaker distinguishes them.
+    let ts = "2026-12-25T01:00:00Z";
+    for (id, pid) in [("w-z", 4001), ("w-a", 4002), ("w-m", 4003)] {
+        let mut agent = sample_agent(id, AgentCli::Omp, pid, Some(pid as u64));
+        agent.status = AgentStatus::Completed;
+        agent.attention_since = Some(ts.into());
+        agent.created_at = ts.into();
+        agent.updated_at = ts.into();
+        agent.last_summary = Some(format!("{id} done"));
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    let mut agents = store.list_agents(false).unwrap();
+    agents.sort_by(hypersession_core::cmp_agents_by_attention_priority);
+    let comparator_order: Vec<String> = agents.into_iter().map(|a| a.id).collect();
+    let store_order: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+
+    assert_eq!(comparator_order, vec!["w-a", "w-m", "w-z"]);
+    assert_eq!(store_order, comparator_order);
 }

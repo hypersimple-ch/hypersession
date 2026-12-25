@@ -106,6 +106,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             model: None,
             status: AgentStatus::Running,
             previous_status: None,
+            attention_since: None,
             last_summary: Some("Working".into()),
             needs_from_user: None,
             pending_question: None,
@@ -160,9 +161,6 @@ fn frontend_types_roundtrip_json() {
             request: CtlRequest::ToggleMute,
         },
         FrontendCommand::SwitchFocus {
-            agent_id: "w-1".into(),
-        },
-        FrontendCommand::AcknowledgeAttention {
             agent_id: "w-1".into(),
         },
         FrontendCommand::SpawnAgent {
@@ -269,7 +267,6 @@ fn frontend_types_roundtrip_json() {
         FrontendOutcome::AgentArchived {
             agent: snap.agents[0].clone(),
         },
-        FrontendOutcome::AttentionAcknowledged { acknowledged: true },
         FrontendOutcome::SettingsLoaded {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
         },
