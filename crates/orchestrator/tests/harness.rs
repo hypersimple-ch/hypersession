@@ -23,6 +23,8 @@ use hypersession_voice::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+#[path = "support/fake_backend.rs"]
+mod fake_backend;
 mod support;
 
 // --- Fake RealtimeModel / RealtimeSession ---
@@ -1768,6 +1770,117 @@ async fn harness_gemini_zero_tools_reconnects_then_updates_in_place() {
     .await;
     assert_eq!(state.lock().unwrap().connect_calls.len(), 2);
     assert!(state.lock().unwrap().update_tools_calls[0].is_empty());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "# alpha\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle".to_string(),
+        name: "create_worker".to_string(),
+        arguments: json!({ "project": "alpha" }),
+    });
+
+    wait_for("create_worker tool output delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, name, _)| id == "c-idle" && name == "create_worker")
+    })
+    .await;
+
+    let output = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-idle")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(output["ok"], true, "{output}");
+    assert_eq!(output["worker"]["status"], "idle", "{output}");
+    let worker_id = output["worker"]["id"].as_str().unwrap().to_string();
+
+    let spawned = backend.spawned.lock().unwrap();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0].prompt, None);
+    drop(spawned);
+
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(worker_id.as_str()));
+    let persisted = store.get_worker(&worker_id).unwrap().expect("worker persisted");
+    assert_eq!(persisted.status, WorkerStatus::Idle);
+    assert_eq!(
+        backend.presented_worker_ids.lock().unwrap().as_slice(),
+        &[worker_id]
+    );
 
     handle.shutdown().await;
 }
