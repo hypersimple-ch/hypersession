@@ -198,14 +198,8 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
         .unwrap();
 
     let (decision, prompt) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(decision, TurnBoundaryDecision::ConfirmNext { .. }));
+    assert!(matches!(decision, TurnBoundaryDecision::FocusNext { .. }));
     assert!(prompt.is_some());
-    assert!(store.get_focus().unwrap().is_none());
-    assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(backend.presented_agent_ids.lock().unwrap().is_empty());
-
-    // After confirmation, switch_focus shifts Focus, keeps the queue item, and presents the agent.
-    runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
     assert_eq!(store.list_attention().unwrap().len(), 1);
     assert_eq!(

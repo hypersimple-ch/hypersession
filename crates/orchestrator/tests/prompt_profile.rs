@@ -137,7 +137,14 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("`dispatch_to_agent` and `call_skill` default to `mode: \"steer\"`"));
     assert!(instructions.contains("Pull-Based Attention Queue"));
     assert!(instructions.contains("Never announce Agent updates unsolicited"));
-    assert!(instructions.contains("only when the user explicitly asks to move on or asks for status"));
+    assert!(instructions.contains("only when the user explicitly asks to move on"));
+    assert!(instructions.contains("call `drain_attention_queue`"));
+    assert!(instructions.contains("On `focus_next` (1 other candidate)"));
+    assert!(instructions.contains("without asking permission"));
+    assert!(instructions.contains("On `briefing` (>1 other candidates)"));
+    assert!(instructions.contains("in priority order"));
+    assert!(instructions.contains("On `none` (0 other candidates)"));
+    assert!(instructions.contains("currently `Running` Agents"));
     assert!(instructions.contains("restate the context"));
     assert!(instructions.contains("call `switch_focus` when answering a question about a specific Agent"));
     assert!(instructions.contains("Current Focus: Auth (w1)"));

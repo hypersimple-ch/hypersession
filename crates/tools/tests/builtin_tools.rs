@@ -594,12 +594,19 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute("drain_attention_queue", json!({}), ToolContext::default())
         .await;
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["decision"]["kind"], "confirm_next");
+    assert_eq!(r["decision"]["kind"], "focus_next", "{r}");
+    assert_eq!(r["decision"]["candidate"]["agent_id"], agent_id);
+    assert_eq!(r["decision"]["candidate"]["agent_name"], "agent-alpha");
+    assert_eq!(r["decision"]["candidate"]["reason"], "completed");
+    assert_eq!(r["decision"]["candidate"]["summary"], "Alpha finished");
+    assert_eq!(r["decision"]["candidate"]["needs_from_user"], "Review");
+    assert!(r["decision"]["candidate"]["project_name"].as_str().is_some());
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(agent_id.as_str()));
     assert!(
         r["prompt"]
             .as_str()
             .unwrap()
-            .contains("[TURN_BOUNDARY:CONFIRM_NEXT]")
+            .contains("[PULL_FOCUS_NEXT]")
     );
 
     // 12. cancel_agent
