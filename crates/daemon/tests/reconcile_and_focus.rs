@@ -95,13 +95,22 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
 
     runtime.switch_focus(&w1.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
-    assert!(store.list_attention().unwrap().is_empty());
+    // Under state-derived Attention Queue membership, switch_focus keeps queued Agents in the queue,
+    // and adopted non-Running w2 is also present.
+    let queued_ids: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert!(queued_ids.contains(&w1.id));
+    assert!(queued_ids.contains(&w2.id));
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec![w1.id.clone()]
     );
 
-    // Reconcile reports w2 dead -> w2 archived; Focus stays on w1.
+    // Reconcile reports w2 dead -> w2 archived and removed from Attention Queue; Focus stays on w1.
     backend.discovered.lock().unwrap().retain(|d| d.pid != 2002);
     *backend.dead_agent_ids.lock().unwrap() = vec![w2.id.clone()];
     let rep2 = runtime.reconcile_agents().await.unwrap();
@@ -111,6 +120,14 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
         AgentStatus::Archived
     );
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
+    let remaining_ids: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert!(!remaining_ids.contains(&w2.id));
+    assert!(remaining_ids.contains(&w1.id));
 }
 
 #[tokio::test]
@@ -152,10 +169,10 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
         })
         .unwrap();
 
-    // switch_focus persists Focus, clears Attention Queue, notifies subscribers, calls present_agent.
+    // switch_focus persists Focus, KEEPS Attention Queue item, notifies subscribers, calls present_agent.
     runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
-    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
@@ -181,16 +198,10 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
         .unwrap();
 
     let (decision, prompt) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(decision, TurnBoundaryDecision::ConfirmNext { .. }));
+    assert!(matches!(decision, TurnBoundaryDecision::FocusNext { .. }));
     assert!(prompt.is_some());
-    assert!(store.get_focus().unwrap().is_none());
-    assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(backend.presented_agent_ids.lock().unwrap().is_empty());
-
-    // After confirmation, switch_focus shifts Focus, clears the queue, and presents the agent.
-    runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
-    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
@@ -430,5 +441,126 @@ async fn reconcile_updates_session_name_on_spawned_and_adopted_agents() {
     assert_eq!(
         store.get_agent(&adopted_id).unwrap().unwrap().session_name.as_deref(),
         Some("Renamed Session")
+    );
+}
+
+#[tokio::test]
+async fn single_agent_runtime_operations_auto_focus_explicit_target() {
+    use hypersession_core::DispatchMode;
+    use hypersession_terminal::CliControlAction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autofocus.db");
+    let sock = dir.path().join("autofocus.sock");
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let mut a = support::sample_agent("a-1", AgentCli::Omp, 7001);
+    a.status = AgentStatus::Completed;
+    let mut b = support::sample_agent("b-2", AgentCli::Omp, 7002);
+    b.status = AgentStatus::Completed;
+    store.upsert_agent(&a).unwrap();
+    store.upsert_agent(&b).unwrap();
+    for (id, agent) in [("att-a", &a), ("att-b", &b)] {
+        store
+            .upsert_attention(&AttentionItem {
+                id: id.into(),
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                reason: AttentionReason::Completed,
+                summary: "done".into(),
+                needs_from_user: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            })
+            .unwrap();
+    }
+    store.set_focus(Some(&a.id)).unwrap();
+
+    // read_agent_context targeting non-focused Agent updates Focus + presents it, keeps it queued.
+    runtime.read_agent_context(Some(&b.id), 5).await.unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(b.id.as_str()));
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec![b.id.clone()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == b.id)
+    );
+
+    // cancel_agent targeting non-focused Agent updates Focus + presents it.
+    backend.presented_agent_ids.lock().unwrap().clear();
+    runtime.cancel_agent(Some(&a.id)).await.unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(a.id.as_str()));
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec![a.id.clone()]
+    );
+
+    // control_agent_cli targeting non-focused Agent updates Focus + presents it.
+    backend.presented_agent_ids.lock().unwrap().clear();
+    runtime
+        .control_agent_cli(Some(&b.id), CliControlAction::Compact)
+        .await
+        .unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(b.id.as_str()));
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec![b.id.clone()]
+    );
+
+    // dispatch_to_agent targeting non-focused Agent updates Focus + presents it and clears queue (Running).
+    backend.presented_agent_ids.lock().unwrap().clear();
+    runtime
+        .dispatch_to_agent(Some(&a.id), "follow up", DispatchMode::Steer)
+        .await
+        .unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(a.id.as_str()));
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec![a.id.clone()]
+    );
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == a.id)
+    );
+
+    // call_skill targeting non-focused Agent updates Focus + presents it even when skill is not found.
+    backend.presented_agent_ids.lock().unwrap().clear();
+    runtime
+        .call_skill(Some(&b.id), "nonexistent-skill", None, DispatchMode::Steer)
+        .await
+        .unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(b.id.as_str()));
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec![b.id.clone()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == b.id)
     );
 }

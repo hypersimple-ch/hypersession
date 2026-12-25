@@ -144,7 +144,9 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
 
     let items = store.list_attention().unwrap();
     assert_eq!(items.len(), 2);
+    // Urgency order: NeedsInput (w2) before Failed (w1).
     assert_eq!(items[0].agent_id, "w2");
+    assert_eq!(items[0].reason, AttentionReason::NeedsInput);
     assert_eq!(items[1].agent_id, "w1");
     assert_eq!(items[1].reason, AttentionReason::Failed);
     assert_eq!(items[1].summary, "Failed after retry");
@@ -724,4 +726,122 @@ fn pending_question_multi_roundtrip_and_legacy_json_deserialization() {
     assert!(rendered.contains("Q1/2 [active]: [DB] Which DB?"));
     assert!(rendered.contains("1. Postgres (Recommended)"));
     assert!(rendered.contains("Q2/2 [multi-select]: [Features] Which features?"));
+}
+
+#[test]
+fn attention_queue_supports_idle_orders_by_urgency_then_fifo_and_preserves_same_tier_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+
+    // AttentionReason::Idle round-trips cleanly.
+    assert_eq!(AttentionReason::Idle.as_str(), "idle");
+    assert_eq!(AttentionReason::parse("idle"), Some(AttentionReason::Idle));
+
+    for (id, pid) in [
+        ("a-idle", 3001),
+        ("a-comp-1", 3002),
+        ("a-comp-2", 3003),
+        ("a-fail", 3004),
+        ("a-input-1", 3005),
+        ("a-input-2", 3006),
+    ] {
+        store
+            .upsert_agent(&sample_agent(id, AgentCli::Omp, pid, Some(pid as u64)))
+            .unwrap();
+    }
+
+    // Insert intentionally out of urgency order, with oldest timestamps on lower tiers.
+    let seed = [
+        ("id1", "a-idle", AttentionReason::Idle, "2026-12-25T00:00:01Z"),
+        ("id2", "a-comp-2", AttentionReason::Completed, "2026-12-25T00:00:03Z"),
+        ("id3", "a-comp-1", AttentionReason::Completed, "2026-12-25T00:00:02Z"),
+        ("id4", "a-fail", AttentionReason::Failed, "2026-12-25T00:00:04Z"),
+        ("id5", "a-input-2", AttentionReason::NeedsInput, "2026-12-25T00:00:06Z"),
+        ("id6", "a-input-1", AttentionReason::NeedsInput, "2026-12-25T00:00:05Z"),
+    ];
+    for (id, agent_id, reason, ts) in seed {
+        store
+            .upsert_attention(&AttentionItem {
+                id: id.into(),
+                agent_id: agent_id.into(),
+                agent_name: agent_id.into(),
+                reason,
+                summary: format!("{agent_id} summary"),
+                needs_from_user: None,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+            })
+            .unwrap();
+    }
+
+    let ordered = store.list_attention().unwrap();
+    let ids: Vec<&str> = ordered.iter().map(|i| i.agent_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "a-input-1",
+            "a-input-2",
+            "a-fail",
+            "a-comp-1",
+            "a-comp-2",
+            "a-idle",
+        ]
+    );
+
+    // Updating an Agent while staying in the same urgency tier preserves created_at (FIFO stability).
+    store
+        .upsert_attention(&AttentionItem {
+            id: "id6-refresh".into(),
+            agent_id: "a-input-1".into(),
+            agent_name: "a-input-1".into(),
+            reason: AttentionReason::NeedsInput,
+            summary: "Follow-up question 2/2".into(),
+            needs_from_user: Some("Pick option".into()),
+            created_at: "2026-12-25T00:01:00Z".into(),
+            updated_at: "2026-12-25T00:01:00Z".into(),
+        })
+        .unwrap();
+
+    let after_same_tier = store.list_attention().unwrap();
+    let ids_after_same_tier: Vec<&str> =
+        after_same_tier.iter().map(|i| i.agent_id.as_str()).collect();
+    assert_eq!(ids_after_same_tier[0], "a-input-1");
+    assert_eq!(ids_after_same_tier[1], "a-input-2");
+    assert_eq!(after_same_tier[0].created_at, "2026-12-25T00:00:05Z");
+    assert_eq!(after_same_tier[0].updated_at, "2026-12-25T00:01:00Z");
+    assert_eq!(after_same_tier[0].summary, "Follow-up question 2/2");
+
+    // Moving an Agent to a different urgency tier updates created_at to the new tier timestamp.
+    store
+        .upsert_attention(&AttentionItem {
+            id: "id1-escalated".into(),
+            agent_id: "a-idle".into(),
+            agent_name: "a-idle".into(),
+            reason: AttentionReason::Failed,
+            summary: "Crashed".into(),
+            needs_from_user: None,
+            created_at: "2026-12-25T00:02:00Z".into(),
+            updated_at: "2026-12-25T00:02:00Z".into(),
+        })
+        .unwrap();
+
+    let after_tier_change = store.list_attention().unwrap();
+    let ids_after_tier_change: Vec<&str> =
+        after_tier_change.iter().map(|i| i.agent_id.as_str()).collect();
+    assert_eq!(
+        ids_after_tier_change,
+        vec![
+            "a-input-1",
+            "a-input-2",
+            "a-fail",
+            "a-idle",
+            "a-comp-1",
+            "a-comp-2",
+        ]
+    );
+    let escalated = after_tier_change
+        .iter()
+        .find(|i| i.agent_id == "a-idle")
+        .unwrap();
+    assert_eq!(escalated.created_at, "2026-12-25T00:02:00Z");
 }

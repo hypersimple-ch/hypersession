@@ -1,21 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole, PromptDialogueTurn,
-    PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, TurnSummarizer,
-    VoiceProvider, VoiceState, AgentStatus,
+    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole,
+    PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnSummarizer,
+    VoiceProvider, VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, IdleActivityTracker,
-    LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, RealtimeModel, RealtimeSession,
-    StandbyQueues, VoiceError, WakeReason, compute_rms, open_default_audio_or_null,
-    pcm16_le_to_f32,
+    LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, REALTIME_SAMPLE_RATE, RealtimeModel,
+    RealtimeSession, StandbyQueues, VoiceError, WakeReason, compute_rms,
+    open_default_audio_or_null, pcm16_le_to_f32,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -511,6 +511,189 @@ impl TranscriptBuffer {
     }
 }
 
+struct AgentRef {
+    id: String,
+    name: String,
+}
+
+/// Scans streaming assistant transcript deltas across chunk boundaries for
+/// active (non-`Archived`) Agent names using case-insensitive word-boundary matching,
+/// deduplicating consecutive mentions of the same Agent.
+#[derive(Debug, Default)]
+struct VisualFocusFollower {
+    rolling: String,
+    prev_was_word_char: bool,
+    last_agent_id: Option<String>,
+}
+
+impl VisualFocusFollower {
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn push_delta(&mut self, delta: &str, active_agents: &[AgentRef]) -> Vec<String> {
+        self.rolling.push_str(delta);
+        self.scan(active_agents, false)
+    }
+
+    fn flush(&mut self, active_agents: &[AgentRef]) -> Vec<String> {
+        let matched = self.scan(active_agents, true);
+        self.reset();
+        matched
+    }
+
+    fn reset(&mut self) {
+        self.rolling.clear();
+        self.prev_was_word_char = false;
+        self.last_agent_id = None;
+    }
+
+    fn scan(&mut self, active_agents: &[AgentRef], flush: bool) -> Vec<String> {
+        if self.rolling.is_empty() {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<(&str, Vec<char>)> = active_agents
+            .iter()
+            .filter_map(|agent| {
+                let trimmed = agent.name.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let chars: Vec<char> = trimmed.to_lowercase().chars().collect();
+                if chars.is_empty() {
+                    None
+                } else {
+                    Some((agent.id.as_str(), chars))
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            if flush {
+                self.rolling.clear();
+                self.prev_was_word_char = false;
+            }
+            return Vec::new();
+        }
+        // Longest name first so e.g. "alpha-api" beats "alpha" at the same offset.
+        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        let max_pat_chars = candidates[0].1.len();
+
+        let mut lower: Vec<(char, usize, usize)> = Vec::with_capacity(self.rolling.len());
+        for (orig_start, c) in self.rolling.char_indices() {
+            let orig_end = orig_start + c.len_utf8();
+            for lc in c.to_lowercase() {
+                lower.push((lc, orig_start, orig_end));
+            }
+        }
+
+        let mut emitted = Vec::new();
+        let mut consumed_byte = 0usize;
+        let mut i = 0usize;
+        let mut pending_end_match_start: Option<usize> = None;
+
+        while i < lower.len() {
+            let start_ok = if i == 0 {
+                !self.prev_was_word_char
+            } else {
+                !Self::is_word_char(lower[i - 1].0)
+            };
+
+            if start_ok {
+                let mut matched_len = None;
+                let mut matched_id = None;
+                for (id, pat) in &candidates {
+                    let plen = pat.len();
+                    if i + plen <= lower.len()
+                        && pat
+                            .iter()
+                            .enumerate()
+                            .all(|(k, &pc)| lower[i + k].0 == pc)
+                    {
+                        if i + plen < lower.len() {
+                            if !Self::is_word_char(lower[i + plen].0) {
+                                matched_len = Some(plen);
+                                matched_id = Some(*id);
+                                break;
+                            }
+                        } else if flush {
+                            matched_len = Some(plen);
+                            matched_id = Some(*id);
+                            break;
+                        } else {
+                            // Touching end of current delta without trailing delimiter;
+                            // retain from here until more text or completion arrives.
+                            pending_end_match_start = Some(lower[i].1);
+                            break;
+                        }
+                    }
+                }
+
+                if let (Some(plen), Some(id)) = (matched_len, matched_id) {
+                    if self.last_agent_id.as_deref() != Some(id) {
+                        self.last_agent_id = Some(id.to_string());
+                        emitted.push(id.to_string());
+                    }
+                    consumed_byte = lower[i + plen - 1].2;
+                    i += plen;
+                    continue;
+                }
+                if pending_end_match_start.is_some() {
+                    break;
+                }
+            }
+            i += 1;
+        }
+
+        if flush {
+            self.rolling.clear();
+            self.prev_was_word_char = false;
+            return emitted;
+        }
+
+        let mut trim_to = consumed_byte;
+        if let Some(pending_start) = pending_end_match_start {
+            trim_to = trim_to.max(pending_start);
+        } else if self.rolling.len().saturating_sub(trim_to) > max_pat_chars.saturating_mul(4) + 64
+        {
+            // Bound rolling buffer while keeping enough suffix for any cross-chunk Agent name.
+            let keep_min = max_pat_chars.saturating_mul(4) + 8;
+            let raw_target = self.rolling.len().saturating_sub(keep_min);
+            if raw_target > trim_to {
+                let safe_target = self
+                    .rolling
+                    .char_indices()
+                    .map(|(idx, _)| idx)
+                    .find(|&idx| idx >= raw_target)
+                    .unwrap_or(self.rolling.len());
+                trim_to = safe_target;
+            }
+        }
+
+        if trim_to > 0 {
+            if let Some(last_trimmed) = self.rolling[..trim_to].chars().next_back() {
+                self.prev_was_word_char = Self::is_word_char(last_trimmed);
+            }
+            self.rolling.drain(..trim_to);
+        }
+
+        emitted
+    }
+}
+
+struct PendingVisualSwitch {
+    due_at: tokio::time::Instant,
+    agent_id: String,
+}
+
+async fn sleep_until_next_visual_switch(queue: &VecDeque<PendingVisualSwitch>) {
+    if let Some(front) = queue.front() {
+        tokio::time::sleep_until(front.due_at).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Consolidated Orchestrator agent loop composing `DaemonRuntime`, `ToolRegistry`,
 /// `RealtimeModel` adapters, `PromptProfile`, and `AudioIo`.
 pub struct OrchestratorHarness {
@@ -535,10 +718,14 @@ pub struct OrchestratorHarness {
     last_ptt: bool,
     pending_tools_sync: bool,
     last_synced_tools: Vec<ToolSpec>,
+    pending_instructions_sync: bool,
+    last_synced_instructions: String,
+    session_resumed: bool,
     compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
-    announced_attention_ids: HashSet<String>,
     transcript_buffer: TranscriptBuffer,
+    visual_focus_follower: VisualFocusFollower,
+    pending_visual_switches: VecDeque<PendingVisualSwitch>,
 }
 
 impl OrchestratorHarness {
@@ -578,10 +765,14 @@ impl OrchestratorHarness {
             last_ptt: initial_status.ptt_active,
             pending_tools_sync: false,
             last_synced_tools: Vec::new(),
+            pending_instructions_sync: false,
+            last_synced_instructions: String::new(),
+            session_resumed: false,
             compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
-            announced_attention_ids: HashSet::new(),
             transcript_buffer: TranscriptBuffer::default(),
+            visual_focus_follower: VisualFocusFollower::default(),
+            pending_visual_switches: VecDeque::new(),
         }
     }
 
@@ -649,15 +840,25 @@ impl OrchestratorHarness {
             .is_some_and(|m| m.has_api_key())
     }
 
-    fn is_voice_idle(&self) -> bool {
+    fn sync_playback_ends_at(&mut self, now_ms: u64) {
+        let buffered_ms = self.playback_ring.buffered_ms();
+        if buffered_ms > 0 {
+            let ring_end = now_ms.saturating_add(buffered_ms);
+            self.activity.playback_ends_at_ms = self.activity.playback_ends_at_ms.max(ring_end);
+        } else if !self.activity.output_audio_playing && self.activity.playback_ends_at_ms <= now_ms
+        {
+            self.activity.playback_ends_at_ms = 0;
+        }
+    }
+
+    fn is_voice_idle(&mut self) -> bool {
+        let now = self.now_ms();
+        self.sync_playback_ends_at(now);
         !self.activity.user_speaking
             && !self.activity.assistant_responding
             && !self.activity.output_audio_playing
             && self.in_flight_tools.is_empty()
-    }
-
-    fn can_announce_by_voice(&self) -> bool {
-        self.session.is_some() || self.has_active_api_key()
+            && self.activity.playback_ends_at_ms <= now
     }
 
     fn sync_voice_state_to_runtime(&self) {
@@ -718,7 +919,10 @@ impl OrchestratorHarness {
             .await
             .map_err(|err| err.to_string())?;
         self.last_synced_tools = cfg.tools;
+        self.last_synced_instructions = cfg.instructions;
         self.pending_tools_sync = false;
+        self.pending_instructions_sync = false;
+        self.session_resumed = resumed;
         self.session = Some(session);
         self.has_ever_connected = true;
         self.mark_active();
@@ -750,19 +954,14 @@ impl OrchestratorHarness {
         self.flush_standby_queues(resumed).await;
     }
 
-    async fn flush_standby_queues(&mut self, resumed: bool) {
+    async fn flush_standby_queues(&mut self, _resumed: bool) {
         self.standby.seed_wake_audio_from_pre_roll();
         let wake_audio = self.standby.wake_audio.drain_all();
-        // When resuming, build_session_config already loaded persisted SQLite history
-        // and live Agent state, so pending silent syncs would duplicate context.
-        let silent_syncs: Vec<String> = if resumed {
-            self.standby.pending_silent_syncs.clear();
-            Vec::new()
-        } else {
-            self.standby.pending_silent_syncs.drain(..).collect()
-        };
+        // Pull-based loop: never replay synthetic silent context syncs or turn boundary prompts
+        // on wake. `build_session_config` already reads live runtime state from SQLite.
+        self.standby.pending_silent_syncs.clear();
+        self.standby.pending_turn_boundary_prompt = None;
         let text_msgs: Vec<String> = self.standby.pending_text_messages.drain(..).collect();
-        let tb_prompt = self.standby.pending_turn_boundary_prompt.take();
 
         if let Some(session) = self.session.as_mut() {
             for chunk in wake_audio {
@@ -771,31 +970,82 @@ impl OrchestratorHarness {
                     break;
                 }
             }
-            for text in silent_syncs {
-                if let Err(err) = session.send_silent_context(&text).await {
-                    debug!(%err, "failed to flush pending silent context sync");
-                }
-            }
             for text in text_msgs {
                 if let Err(err) = session.send_user_text_and_respond(&text).await {
                     debug!(%err, "failed to flush pending user text");
                 }
             }
-            if let Some(prompt) = tb_prompt
-                && let Err(err) = session.send_user_text_and_respond(&prompt).await
+        }
+    }
+
+    fn cancel_pending_visual_switches(&mut self) {
+        self.pending_visual_switches.clear();
+        self.visual_focus_follower.reset();
+    }
+
+    fn active_agents_for_visual_focus(&self) -> Vec<AgentRef> {
+        self.runtime
+            .store()
+            .list_agents(false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.status != AgentStatus::Archived)
+            .map(|a| AgentRef {
+                id: a.id,
+                name: a.name,
+            })
+            .collect()
+    }
+
+    async fn schedule_visual_switches(&mut self, agent_ids: Vec<String>) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.sync_playback_ends_at(now_ms);
+        let delay_ms = self.activity.playback_ends_at_ms.saturating_sub(now_ms);
+        let base_due = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        for agent_id in agent_ids {
+            let due_at = self
+                .pending_visual_switches
+                .back()
+                .map_or(base_due, |prev| prev.due_at.max(base_due));
+            self.pending_visual_switches
+                .push_back(PendingVisualSwitch { due_at, agent_id });
+        }
+        self.flush_due_visual_switches().await;
+    }
+
+    async fn flush_due_visual_switches(&mut self) {
+        let now = tokio::time::Instant::now();
+        while self
+            .pending_visual_switches
+            .front()
+            .is_some_and(|item| item.due_at <= now)
+        {
+            if let Some(item) = self.pending_visual_switches.pop_front()
+                && let Err(err) = self.runtime.present_agent_visual(&item.agent_id).await
             {
-                debug!(%err, "failed to flush pending turn boundary prompt");
+                debug!(
+                    agent_id = %item.agent_id,
+                    %err,
+                    "visual-only agent presentation failed"
+                );
             }
         }
     }
 
     async fn sleep(&mut self) {
         self.cancel_all_in_flight_tools();
+        self.cancel_pending_visual_switches();
         if let Some(mut session) = self.session.take() {
             let _ = session.close().await;
         }
         self.activity.reset();
         self.pending_tools_sync = false;
+        self.pending_instructions_sync = false;
+        self.last_synced_instructions.clear();
+        self.session_resumed = false;
         self.standby.clear_audio();
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
@@ -840,6 +1090,7 @@ impl OrchestratorHarness {
             return false;
         }
         let now = self.now_ms();
+        self.sync_playback_ends_at(now);
         self.activity.in_flight_tool_calls = self.in_flight_tools.len();
         if self.activity.is_busy(now) {
             self.mark_active();
@@ -850,6 +1101,81 @@ impl OrchestratorHarness {
             return true;
         }
         false
+    }
+
+    async fn maybe_flush_pending_instructions_sync(&mut self) {
+        if !self.pending_instructions_sync || self.session.is_none() || !self.is_voice_idle() {
+            return;
+        }
+        self.pending_instructions_sync = false;
+        let tools = self.registry.active_specs();
+        let cfg = build_session_config(
+            &*self.profile,
+            self.runtime.store(),
+            tools.clone(),
+            self.session_resumed,
+        );
+        if cfg.instructions == self.last_synced_instructions {
+            return;
+        }
+        let active_tools = cfg.tools.len();
+        let supports_in_place = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.update_support().supports_in_place());
+
+        if supports_in_place {
+            if let Some(session) = self.session.as_mut() {
+                match session.update_session(&cfg).await {
+                    Ok(()) => {
+                        self.last_synced_instructions = cfg.instructions;
+                        self.last_synced_tools = cfg.tools;
+                        self.emit_event(HarnessEvent::SessionUpdated {
+                            provider: self.provider,
+                            reconnected: false,
+                            active_tools,
+                        });
+                        return;
+                    }
+                    Err(VoiceError::UnsupportedSessionUpdate(_)) => {
+                        debug!("provider requires reconnect for silent instruction refresh");
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to apply silent in-place instruction refresh");
+                        return;
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+
+        self.refresh_voice_config_from_store();
+        let reconnect_cfg = build_session_config(&*self.profile, self.runtime.store(), tools, true);
+        self.cancel_all_in_flight_tools();
+        if let Some(mut old) = self.session.take() {
+            let _ = old.close().await;
+        }
+        if let Some(model) = self.active_model() {
+            match model.connect(&reconnect_cfg, true).await {
+                Ok(new_session) => {
+                    self.last_synced_instructions = reconnect_cfg.instructions;
+                    self.last_synced_tools = reconnect_cfg.tools;
+                    self.session_resumed = true;
+                    self.session = Some(new_session);
+                    self.mark_active();
+                    self.emit_event(HarnessEvent::SessionUpdated {
+                        provider: self.provider,
+                        reconnected: true,
+                        active_tools,
+                    });
+                }
+                Err(err) => {
+                    warn!(%err, "failed to reconnect session for silent instruction refresh");
+                    self.runtime.set_voice_state(VoiceState::Error);
+                }
+            }
+        }
     }
 
     async fn maybe_flush_pending_tools_sync(&mut self) {
@@ -902,6 +1228,9 @@ impl OrchestratorHarness {
             match model.connect(&cfg, true).await {
                 Ok(new_session) => {
                     self.last_synced_tools = tools;
+                    self.last_synced_instructions = cfg.instructions;
+                    self.pending_instructions_sync = false;
+                    self.session_resumed = true;
                     self.session = Some(new_session);
                     self.mark_active();
                     self.emit_event(HarnessEvent::SessionUpdated {
@@ -990,71 +1319,10 @@ impl OrchestratorHarness {
                 self.wake(WakeReason::Ptt).await;
             }
         }
-    }
 
-    async fn drain_and_announce(&mut self) {
-        if !self.can_announce_by_voice() {
-            return;
-        }
-        match self.runtime.drain_attention_queue().await {
-            Ok((TurnBoundaryDecision::None, _)) => {
-                self.announced_attention_ids.clear();
-            }
-            Ok((decision, Some(prompt))) => {
-                let decision_label = match &decision {
-                    TurnBoundaryDecision::None => "none",
-                    TurnBoundaryDecision::ConfirmNext { .. } => "confirm_next",
-                    TurnBoundaryDecision::Briefing { .. } => "briefing",
-                };
-                let items: &[hypersession_core::AttentionItem] = match decision {
-                    TurnBoundaryDecision::None => &[],
-                    TurnBoundaryDecision::ConfirmNext { ref item } => std::slice::from_ref(item),
-                    TurnBoundaryDecision::Briefing { ref items } => items.as_slice(),
-                };
-                let current_ids: HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
-                let has_unannounced = items
-                    .iter()
-                    .any(|it| !self.announced_attention_ids.contains(&it.id));
-                self.announced_attention_ids
-                    .retain(|id| current_ids.contains(id.as_str()));
-                if !has_unannounced {
-                    return;
-                }
-                for it in items {
-                    self.announced_attention_ids.insert(it.id.clone());
-                }
-
-                if let Some(session) = self.session.as_mut() {
-                    if let Err(err) = session.send_user_text_and_respond(&prompt).await {
-                        warn!(%err, "failed to send Turn Boundary prompt to session");
-                        self.runtime.set_voice_state(VoiceState::Error);
-                    } else {
-                        info!(
-                            decision = decision_label,
-                            items = items.len(),
-                            prompt_chars = prompt.chars().count(),
-                            prompt = %prompt,
-                            "sent attention summary to voice orchestrator"
-                        );
-                        self.mark_active();
-                        self.sync_voice_state_to_runtime();
-                    }
-                } else {
-                    info!(
-                        decision = decision_label,
-                        items = items.len(),
-                        prompt_chars = prompt.chars().count(),
-                        prompt = %prompt,
-                        "queued attention summary for voice orchestrator wake"
-                    );
-                    self.standby.pending_turn_boundary_prompt = Some(prompt);
-                    self.wake(WakeReason::PendingAttention).await;
-                }
-            }
-            Ok((_, None)) => {}
-            Err(err) => {
-                warn!(%err, "failed to drain attention queue at Turn Boundary");
-            }
+        if self.session.is_some() {
+            self.pending_instructions_sync = true;
+            self.maybe_flush_pending_instructions_sync().await;
         }
     }
 
@@ -1117,37 +1385,30 @@ impl OrchestratorHarness {
                 }
                 ev = event_rx.recv() => {
                     match ev {
-                        Ok(RuntimeEvent::SilentContextSync { agent_name, text, .. }) => {
-                            if let Some(session) = self.session.as_mut() {
-                                if let Err(err) = session.send_silent_context(&text).await {
-                                    debug!(%err, "failed to inject silent context sync");
-                                } else {
-                                    info!(
-                                        agent = %agent_name,
-                                        text = %text,
-                                        "sent silent context sync to voice orchestrator"
-                                    );
-                                }
-                            } else {
-                                info!(
+                        Ok(RuntimeEvent::SilentContextSync { agent_name, .. }) => {
+                            if self.session.is_some() {
+                                debug!(
                                     agent = %agent_name,
-                                    text = %text,
-                                    "queued silent context sync for voice orchestrator wake"
+                                    "silent context sync recorded; scheduling silent idle instruction refresh"
                                 );
-                                self.standby.pending_silent_syncs.push_back(text);
+                                self.pending_instructions_sync = true;
+                                self.maybe_flush_pending_instructions_sync().await;
                             }
                         }
                         Ok(RuntimeEvent::AttentionEnqueued { item }) => {
-                            if self.is_voice_idle()
-                                && self.last_voice_enabled
-                                && self.can_announce_by_voice()
-                            {
-                                self.drain_and_announce().await;
+                            if self.session.is_some() {
+                                debug!(
+                                    agent = %item.agent_name,
+                                    reason = item.reason.as_str(),
+                                    "attention enqueued; scheduling silent idle instruction refresh"
+                                );
+                                self.pending_instructions_sync = true;
+                                self.maybe_flush_pending_instructions_sync().await;
                             } else {
                                 debug!(
                                     agent = %item.agent_name,
                                     reason = item.reason.as_str(),
-                                    "attention enqueued; waiting for turn boundary"
+                                    "attention enqueued while in standby; not waking"
                                 );
                             }
                         }
@@ -1167,7 +1428,12 @@ impl OrchestratorHarness {
                 Some(pcm16) = mic_rx.recv() => {
                     self.handle_mic_frame(pcm16).await;
                 }
+                _ = sleep_until_next_visual_switch(&self.pending_visual_switches), if !self.pending_visual_switches.is_empty() => {
+                    self.flush_due_visual_switches().await;
+                }
                 _ = idle_tick.tick() => {
+                    self.maybe_flush_pending_tools_sync().await;
+                    self.maybe_flush_pending_instructions_sync().await;
                     let _ = self.maybe_sleep_if_idle().await;
                 }
                 ev_res = next_session_event(&mut self.session), if self.session.is_some() => {
@@ -1177,6 +1443,7 @@ impl OrchestratorHarness {
                         }
                         Ok(None) => {
                             self.session = None;
+                            self.cancel_pending_visual_switches();
                             self.transcript_buffer.clear();
                             self.runtime.clear_all_streaming_messages();
                             self.sync_voice_state_to_runtime();
@@ -1284,6 +1551,7 @@ impl OrchestratorHarness {
             warn!(%err, tool = %done.name, "failed to send tool output to session");
         }
         self.maybe_flush_pending_tools_sync().await;
+        self.maybe_flush_pending_instructions_sync().await;
     }
 
     async fn handle_model_event(
@@ -1306,6 +1574,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.cancel_all_in_flight_tools();
+                self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
                 self.runtime.clear_all_streaming_messages();
                 self.sync_voice_state_to_runtime();
@@ -1313,8 +1582,10 @@ impl OrchestratorHarness {
             ModelEvent::SpeechStarted => {
                 // Barge-in playback flush.
                 self.playback_ring.flush();
+                self.cancel_pending_visual_switches();
                 self.activity.user_speaking = true;
                 self.activity.output_audio_playing = false;
+                self.activity.playback_ends_at_ms = 0;
                 self.mark_active();
                 self.runtime
                     .begin_streaming_message(OrchestratorRole::User, None);
@@ -1325,6 +1596,7 @@ impl OrchestratorHarness {
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
                 self.maybe_flush_pending_tools_sync().await;
+                self.maybe_flush_pending_instructions_sync().await;
             }
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
@@ -1355,6 +1627,12 @@ impl OrchestratorHarness {
             ModelEvent::AssistantAudioDelta { pcm16_24k } => {
                 self.activity.assistant_responding = true;
                 self.activity.output_audio_playing = true;
+                let now = self.now_ms();
+                let chunk_ms = (pcm16_24k.len() as u64 * 1000) / (REALTIME_SAMPLE_RATE as u64 * 2);
+                if chunk_ms > 0 {
+                    let base = self.activity.playback_ends_at_ms.max(now);
+                    self.activity.playback_ends_at_ms = base.saturating_add(chunk_ms);
+                }
                 self.mark_active();
                 let _ = spk_tx.send(pcm16_24k);
                 self.sync_voice_state_to_runtime();
@@ -1369,17 +1647,26 @@ impl OrchestratorHarness {
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
                 self.maybe_flush_pending_tools_sync().await;
+                self.maybe_flush_pending_instructions_sync().await;
             }
             ModelEvent::AssistantTranscriptDelta { delta } => {
                 self.mark_active();
                 self.runtime
                     .append_streaming_delta(OrchestratorRole::Assistant, None, &delta);
+                let active_agents = self.active_agents_for_visual_focus();
+                let matched = self
+                    .visual_focus_follower
+                    .push_delta(&delta, &active_agents);
+                self.schedule_visual_switches(matched).await;
             }
             ModelEvent::AssistantTranscriptCompleted { transcript } => {
                 self.mark_active();
                 self.transcript_buffer.complete_assistant_turn(&transcript);
                 self.runtime
                     .finish_streaming_message(OrchestratorRole::Assistant, None);
+                let active_agents = self.active_agents_for_visual_focus();
+                let matched = self.visual_focus_follower.flush(&active_agents);
+                self.schedule_visual_switches(matched).await;
                 if !transcript.trim().is_empty() {
                     self.persist_message(OrchestratorRole::Assistant, &transcript, None, None);
                 }
@@ -1411,11 +1698,17 @@ impl OrchestratorHarness {
                         Vec::new()
                     };
                 let changes_focus = match name.as_str() {
-                    "switch_focus" => true,
+                    "switch_focus" | "drain_attention_queue" => true,
                     "create_agent" => arguments
                         .get("focus")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    "dispatch_to_agent"
+                    | "call_skill"
+                    | "read_agent_context"
+                    | "cancel_agent"
+                    | "reset_agent_branch"
+                    | "control_agent_cli" => has_non_empty_str_arg(&arguments, "agent"),
                     _ => false,
                 };
                 let transcript_plan = plan_tool_transcript(
@@ -1563,9 +1856,8 @@ impl OrchestratorHarness {
                 self.runtime
                     .clear_empty_streaming_message(OrchestratorRole::User);
                 self.maybe_flush_pending_tools_sync().await;
-                if self.last_voice_enabled {
-                    self.drain_and_announce().await;
-                }
+                self.pending_instructions_sync = true;
+                self.maybe_flush_pending_instructions_sync().await;
                 self.sync_voice_state_to_runtime();
             }
             ModelEvent::UsageUpdated {
@@ -1585,6 +1877,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::Error { message } => {
                 warn!(%message, "RealtimeSession reported error");
+                self.cancel_pending_visual_switches();
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Error);
             }

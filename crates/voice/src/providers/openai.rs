@@ -43,7 +43,10 @@ pub fn build_openai_client_secret_payload(
             "audio": {
                 "input": {
                     "transcription": { "model": "gpt-4o-mini-transcribe" },
-                    "turn_detection": { "type": "semantic_vad" }
+                    "turn_detection": {
+                        "type": "semantic_vad",
+                        "eagerness": "low"
+                    }
                 },
                 "output": {
                     "voice": cfg.voice,
@@ -74,6 +77,7 @@ pub fn build_openai_session_update_event(
                     "transcription": { "model": "gpt-4o-mini-transcribe" },
                     "turn_detection": {
                         "type": "semantic_vad",
+                        "eagerness": "low",
                         "create_response": true,
                         "interrupt_response": true
                     }

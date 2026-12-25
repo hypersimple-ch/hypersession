@@ -359,7 +359,10 @@ impl Store {
                 reason = excluded.reason,
                 summary = excluded.summary,
                 needs_from_user = excluded.needs_from_user,
-                created_at = excluded.created_at,
+                created_at = CASE
+                    WHEN attention_queue.reason = excluded.reason THEN attention_queue.created_at
+                    ELSE excluded.created_at
+                END,
                 updated_at = excluded.updated_at
             "#,
             params![
@@ -382,7 +385,16 @@ impl Store {
             r#"
             SELECT id, agent_id, agent_name, reason, summary, needs_from_user, created_at, updated_at
             FROM attention_queue
-            ORDER BY created_at ASC, rowid ASC
+            ORDER BY
+                CASE reason
+                    WHEN 'needs_input' THEN 0
+                    WHEN 'failed' THEN 1
+                    WHEN 'completed' THEN 2
+                    WHEN 'idle' THEN 3
+                    ELSE 4
+                END ASC,
+                created_at ASC,
+                rowid ASC
             "#,
         )?;
         let rows = stmt.query_map([], |row| {

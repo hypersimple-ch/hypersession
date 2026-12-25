@@ -36,6 +36,6 @@ hypersession-core          (external deps only)
 ## Consequences
 
 - **Deliberately relaxes ADR-0005**: Kitty remains the active `WorkerBackend` implementation for `agy` and `omp`, but Focus becomes purely logical and Worker operations sit behind `WorkerBackend` so non-Kitty backends (Claude Code, Codex, ACP, SSH, headless) can be added later without changing `daemon`, `tools`, or `orchestrator`.
-- **Preserves ADR-0003**: Backend LLM `TurnSummarizer`, Turn-Boundary Attention Queue (`AutoFocus` / `Briefing`), and silent context sync for focused keyboard turns remain intact.
+- **Retains ADR-0003's summarizer; updated by ADR-0008**: Backend LLM `TurnSummarizer` remains intact, while [ADR-0008](0008-pull-based-attention-and-visual-focus.md) supersedes ADR-0003's automatic Turn Boundary drain, keyboard-focused queue exemption, and unchanged-Focus confirmation rules with a pull-based, state-derived Attention Queue and audio-synchronized visual Focus.
 - **Preserves ADR-0006**: Hypersession remains a single-process Rust binary with embedded pure-Rust AEC3, Unix `ctl` socket (`$XDG_RUNTIME_DIR/hypersession.sock`), Command-Center TUI, `--headless` mode, and fast zero-Tokio `hook agy`.
 - `hypersession-cli` contains only argument parsing, fast synchronous `hook agy`, `ctl`, `install`, and top-level wiring of the 7 library crates.

@@ -91,7 +91,7 @@ pub(crate) async fn apply_question_answers(
     agent.last_turn_source = Some(TurnSource::Voice);
     agent.updated_at = Utc::now().to_rfc3339();
     runtime.store().upsert_agent(agent)?;
-    let _ = runtime.store().remove_attention_for_agent(&agent.id)?;
+    crate::events::sync_attention_for_agent_status(runtime.store(), agent)?;
     runtime.notify_changed();
 
     Ok(result)

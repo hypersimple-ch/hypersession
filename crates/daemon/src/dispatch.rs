@@ -76,6 +76,26 @@ impl DaemonRuntime {
             .ok_or(DaemonError::AgentNotFound(target_id))
     }
 
+    /// Updates logical Focus and calls `present_agent` when an explicit Agent ID
+    /// differs from the current logical Focus. Keeps Attention Queue membership
+    /// governed strictly by Agent status.
+    pub(crate) async fn auto_focus_if_explicit(
+        &self,
+        explicit_agent_id: Option<&str>,
+        agent: &Agent,
+    ) -> Result<(), DaemonError> {
+        if explicit_agent_id.is_none() {
+            return Ok(());
+        }
+        if self.store().get_focus()?.as_deref() == Some(agent.id.as_str()) {
+            return Ok(());
+        }
+        self.store().set_focus(Some(&agent.id))?;
+        self.notify_changed();
+        self.backend().present_agent(agent).await?;
+        Ok(())
+    }
+
     /// Resolves a target Agent by optional exact ID, exact live name, unique
     /// live substring, or current Focus when omitted/blank.
     pub fn find_target_agent(&self, agent_id: Option<&str>) -> Option<Agent> {
@@ -177,6 +197,7 @@ impl DaemonRuntime {
                 }]
             };
 
+            self.auto_focus_if_explicit(agent_id, &agent).await?;
             let delivery =
                 apply_question_answers(self, &mut agent, question, &step_inputs).await?;
             return Ok(DispatchResult {
@@ -192,19 +213,20 @@ impl DaemonRuntime {
                 DaemonError::InvalidInput("missing required 'message' for dispatch".to_string())
             })?;
 
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend()
             .dispatch(&agent, trimmed_message, mode)
             .await?;
         if mode == DispatchMode::Interrupt && agent.status == AgentStatus::NeedsInput {
             agent.pending_question = None;
             agent.needs_from_user = None;
-            let _ = self.store().remove_attention_for_agent(&agent.id)?;
         }
 
         agent.last_turn_source = Some(TurnSource::Voice);
         agent.status = AgentStatus::Running;
         agent.updated_at = Utc::now().to_rfc3339();
         self.store().upsert_agent(&agent)?;
+        let _ = self.store().remove_attention_for_agent(&agent.id)?;
         self.notify_changed();
         Ok(DispatchResult {
             agent,
@@ -223,6 +245,7 @@ impl DaemonRuntime {
         mode: DispatchMode,
     ) -> Result<CallSkillResult, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         let skills = self.backend().list_skills(&agent).await?;
 
         match match_skill(skill_query, &skills) {
@@ -236,6 +259,7 @@ impl DaemonRuntime {
                 agent.status = AgentStatus::Running;
                 agent.updated_at = Utc::now().to_rfc3339();
                 self.store().upsert_agent(&agent)?;
+                let _ = self.store().remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
 
                 Ok(CallSkillResult::Dispatched {
@@ -264,6 +288,7 @@ impl DaemonRuntime {
     /// Cancels a running Agent turn (defaults to focused Agent).
     pub async fn cancel_agent(&self, agent_id: Option<&str>) -> Result<Agent, DaemonError> {
         let agent = self.resolve_target_agent(agent_id)?;
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().cancel(&agent).await?;
         Ok(agent)
     }
@@ -275,6 +300,7 @@ impl DaemonRuntime {
         max_turns: usize,
     ) -> Result<AgentContext, DaemonError> {
         let agent = self.resolve_target_agent(agent_id)?;
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         Ok(self.backend().read_context(&agent, max_turns).await?)
     }
 
@@ -286,6 +312,7 @@ impl DaemonRuntime {
         action: CliControlAction,
     ) -> Result<Agent, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().control(&agent, &action).await?;
 
         if let CliControlAction::SetModel(model) = action {
