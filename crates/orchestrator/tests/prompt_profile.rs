@@ -703,6 +703,22 @@ fn ultra_brief_profile_emits_live_clarification_and_shared_prompt_hygiene_rules(
         sup.contains("skip_clarification: true"),
         "supervisor instructions must direct passing skip_clarification: true on direct send requests: {sup}"
     );
+    let sup_rule3 = sup
+        .split("3. Understanding, Pauses & Clarifying Before Dispatching (Supervisor Mode):")
+        .nth(1)
+        .and_then(|s| s.split("4. Faithful Agent Instructions").next())
+        .expect("supervisor rule 3 section");
+    assert!(
+        sup_rule3.contains("dispatch_to_agent")
+            && sup_rule3.contains("call_skill")
+            && sup_rule3.contains("create_agent"),
+        "supervisor rule 3 must cover dispatch_to_agent, call_skill, and create_agent (inline prompt): {sup_rule3}"
+    );
+    assert!(
+        sup_rule3.contains("calling `dispatch_to_agent` or `call_skill` again")
+            || sup_rule3.contains("calling `dispatch_to_agent` (or `call_skill`)"),
+        "supervisor rule 3 must instruct following up with dispatch_to_agent or call_skill after needs_clarification: {sup_rule3}"
+    );
 
     // build_session_config reads mode from SQLite settings; build_session_config_with_mode overrides.
     let store = Store::open_in_memory().unwrap();

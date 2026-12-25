@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use hypersession_core::{
     Agent, AgentStatus, OrchestratorMessage, OrchestratorRole, PromptClarificationMode, Store,
     StoreError, ToolSpec, TurnSummarizer, cmp_agents_by_attention_priority,
@@ -74,29 +76,17 @@ Match the user's spoken language (French or English)."
             .to_string(),
     );
 
-    let rule_3_and_4 = match context.prompt_clarification_mode {
-        PromptClarificationMode::Live => {
-            "3. Understanding, Pauses & Clarifying Before Dispatching (Live Mode):\n\
-   - Separate local exploratory Q&A (status checks, understanding what happened, design exploration) from actionable directives: keep exploratory questions local and do not include prior context discussion in dispatched prompts unless selectively resolving an explicit user back-reference into self-contained prose.\n\
-   - Give the user space to finish explaining: wait through mid-thought pauses, trailing sentences, or open thoughts. If the user sounds mid-explanation, prompt minimally (e.g. \"Je t'écoute.\" / \"Go on.\") or wait rather than dispatching prematurely.\n\
-   - Dispatch clear, self-contained requests, simple commands, short follow-ups, `pending_question` replies, `interrupt` requests, and direct send requests immediately without redundant confirmation.\n\
-   - When a directive is underspecified or ambiguous around user intent, expected behavior, or key constraints, ask concise high-level clarifying questions (at most 1 short spoken question per turn with a concise default suggestion when helpful; never ask about low-level repository details the Agent can inspect directly). Dispatch once the user has clearly finished explaining, cap clarification at two clarification rounds before dispatching automatically, and never ask for a final send confirmation.\n\
-4. Faithful Agent Instructions & Adaptive Prompt Formatting (NO Over-Summarizing):\n\
-   - When calling `dispatch_to_agent` (`message`), `create_agent` (`prompt`), or `call_skill` (`prompt`), write strictly in the user's original language while preserving every relevant technical term, identifier, file/symbol name, nuance, example, and constraint.\n\
-   - Format prompts adaptively: use one clean sentence for simple directives or short follow-ups; use a lightweight structured prompt with goal, expected behavior, and concise bullet constraints for complex or clarified directives.\n\
-   - Exclude unrelated exploratory Q&A; selectively resolve explicit user back-references into self-contained prose. Clean up spoken disfluencies if needed, but NEVER compress into a terse headline or drop details to match spoken brevity."
-        }
-        PromptClarificationMode::Supervisor => {
-            "3. Understanding, Pauses & Clarifying Before Dispatching (Supervisor Mode):\n\
-   - Separate local exploratory Q&A (status checks, understanding what happened, design exploration) from actionable directives: keep exploratory questions local and do not include prior context discussion in dispatched prompts unless selectively resolving an explicit user back-reference into self-contained prose.\n\
-   - Give the user space to finish explaining: wait through mid-thought pauses, trailing sentences, or open thoughts. If the user sounds mid-explanation, prompt minimally (e.g. \"Je t'écoute.\" / \"Go on.\") or wait rather than dispatching prematurely.\n\
-   - Stay passive on clarification: do not ask your own clarifying questions before calling tools. Draft a scoped directive excluding prior Q&A and invoke `dispatch_to_agent` directly so the backend Sufficiency Gate evaluates it. Pass `skip_clarification: true` whenever the user says to send directly or skip questions.\n\
-   - If `dispatch_to_agent` returns `status: \"needs_clarification\"`, immediately ask the returned `question` aloud along with its concise `defaultSuggestion` (when present) by exception to the brevity rule, wait for the user's answer, and then follow up by calling `dispatch_to_agent` again (never ask for a final send confirmation).\n\
-4. Faithful Agent Instructions & Adaptive Prompt Formatting (NO Over-Summarizing):\n\
-   - When calling `dispatch_to_agent` (`message`), `create_agent` (`prompt`), or `call_skill` (`prompt`), write strictly in the user's original language while preserving every relevant technical term, identifier, file/symbol name, nuance, example, and constraint.\n\
-   - Format prompts adaptively: use one clean sentence for simple directives or short follow-ups; use a lightweight structured prompt with goal, expected behavior, and concise bullet constraints for complex or clarified directives.\n\
-   - Exclude unrelated exploratory Q&A; selectively resolve explicit user back-references into self-contained prose. Clean up spoken disfluencies if needed, but NEVER compress into a terse headline or drop details to match spoken brevity."
-        }
+    let (mode_label, mode_specific_rule_3) = match context.prompt_clarification_mode {
+        PromptClarificationMode::Live => (
+            "Live Mode",
+            "   - Dispatch clear, self-contained requests, simple commands, short follow-ups, `pending_question` replies, `interrupt` requests, and direct send requests immediately without redundant confirmation.\n\
+   - When a directive is underspecified or ambiguous around user intent, expected behavior, or key constraints, ask concise high-level clarifying questions (at most 1 short spoken question per turn with a concise default suggestion when helpful; never ask about low-level repository details the Agent can inspect directly). Dispatch once the user has clearly finished explaining, cap clarification at two clarification rounds before dispatching automatically, and never ask for a final send confirmation.",
+        ),
+        PromptClarificationMode::Supervisor => (
+            "Supervisor Mode",
+            "   - Stay passive on clarification: do not ask your own clarifying questions before calling tools. Draft a scoped directive excluding prior Q&A and invoke `dispatch_to_agent`, `call_skill`, or `create_agent` (with an inline `prompt`) directly so the backend Sufficiency Gate evaluates it. Pass `skip_clarification: true` whenever the user says to send directly or skip questions.\n\
+   - If `dispatch_to_agent`, `call_skill`, or `create_agent` (with an inline `prompt`) returns `status: \"needs_clarification\"`, immediately ask the returned `question` aloud along with its concise `defaultSuggestion` (when present) by exception to the brevity rule, wait for the user's answer, and then follow up by calling `dispatch_to_agent` or `call_skill` again (never ask for a final send confirmation).",
+        ),
     };
 
     parts.push(format!(
@@ -107,7 +97,14 @@ Match the user's spoken language (French or English)."
    - Continue routing coordination commands to their tools: switching Focus (`switch_focus`), spawning, restoring, or archiving Agents (`create_agent`, `restore_agent`, `archive_agent`), reading context (`read_agent_context`), cancelling (`cancel_agent`), resetting branches (`reset_agent_branch`), CLI controls (`control_agent_cli`), and listing projects, models, or Agents (`list_projects`, `list_models`, `list_agents`).\n\
    - Targeting an explicit Agent with any single-Agent tool (`dispatch_to_agent`, `call_skill`, `read_agent_context`, `cancel_agent`, `reset_agent_branch`, `control_agent_cli`) automatically shifts logical Focus and terminal view to that Agent; call `switch_focus` when answering a question about a specific Agent if you are not calling another single-Agent tool.\n\
    - When the user dictates a task while no Agent has Focus and does not name a project or existing Agent, ask in one short question which project or existing Agent to use. Once Focus is set, Dispatch immediately without asking the user to repeat the task.\n\
-{rule_3_and_4}\n\
+3. Understanding, Pauses & Clarifying Before Dispatching ({mode_label}):\n\
+   - Separate local exploratory Q&A (status checks, understanding what happened, design exploration) from actionable directives: keep exploratory questions local and do not include prior context discussion in dispatched prompts unless selectively resolving an explicit user back-reference into self-contained prose.\n\
+   - Give the user space to finish explaining: wait through mid-thought pauses, trailing sentences, or open thoughts. If the user sounds mid-explanation, prompt minimally (e.g. \"Je t'écoute.\" / \"Go on.\") or wait rather than dispatching prematurely.\n\
+{mode_specific_rule_3}\n\
+4. Faithful Agent Instructions & Adaptive Prompt Formatting (NO Over-Summarizing):\n\
+   - When calling `dispatch_to_agent` (`message`), `create_agent` (`prompt`), or `call_skill` (`prompt`), write strictly in the user's original language while preserving every relevant technical term, identifier, file/symbol name, nuance, example, and constraint.\n\
+   - Format prompts adaptively: use one clean sentence for simple directives or short follow-ups; use a lightweight structured prompt with goal, expected behavior, and concise bullet constraints for complex or clarified directives.\n\
+   - Exclude unrelated exploratory Q&A; selectively resolve explicit user back-references into self-contained prose. Clean up spoken disfluencies if needed, but NEVER compress into a terse headline or drop details to match spoken brevity.\n\
 5. Running Agents & Immediate Follow-ups:\n\
    - After an initial launch or dispatch, whenever the user gives additional clarifications, details, or corrections, send them to that Agent immediately via `dispatch_to_agent` (do NOT wait until the Agent finishes its current turn).\n\
    - `dispatch_to_agent` and `call_skill` default to `mode: \"steer\"`, delivering mid-turn without cancelling on both CLIs (`omp` steers immediately; `agy` ingests dispatched messages mid-turn after the current step rather than waiting until the end of the task). Pass `mode: \"queue\"` whenever the user wants the message or skill held in the queue and delivered only after the Agent finishes/stops its current turn. Call `cancel_agent` (or pass `mode: \"interrupt\"`) only on explicit user stop/cancel request.\n\
@@ -328,6 +325,16 @@ pub async fn compact_orchestrator_history(
     Ok(true)
 }
 
+/// Parses `prompt_clarification_mode` from persisted SQLite settings entries.
+pub(crate) fn prompt_clarification_mode_from_entries(
+    entries: &HashMap<String, Option<String>>,
+) -> Option<PromptClarificationMode> {
+    entries
+        .get("prompt_clarification_mode")
+        .and_then(|v| v.as_deref())
+        .and_then(PromptClarificationMode::parse)
+}
+
 /// Builds a provider-neutral `SessionConfig` by reading live Agents, Focus,
 /// Attention Queue, rolling history summary, post-cursor recent conversation history,
 /// and active `prompt_clarification_mode` from `store`.
@@ -340,12 +347,7 @@ pub fn build_session_config(
     let prompt_clarification_mode = store
         .load_settings_entries()
         .ok()
-        .and_then(|entries| {
-            entries
-                .get("prompt_clarification_mode")
-                .and_then(|v| v.as_deref())
-                .and_then(PromptClarificationMode::parse)
-        })
+        .and_then(|entries| prompt_clarification_mode_from_entries(&entries))
         .unwrap_or_default();
     build_session_config_with_mode(
         profile,
