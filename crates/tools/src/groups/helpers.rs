@@ -1,6 +1,27 @@
 use hypersession_core::{Worker, WorkerStatus};
 use hypersession_daemon::{DaemonError, DaemonRuntime};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+
+pub(crate) fn compact_worker_json(worker: &Worker) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), json!(worker.id));
+    obj.insert("name".to_string(), json!(worker.name));
+    obj.insert("cli".to_string(), json!(worker.cli.as_str()));
+    obj.insert("status".to_string(), json!(worker.status.as_str()));
+    if let Some(branch) = worker.branch_name.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("branch_name".to_string(), json!(branch));
+    }
+    if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("model".to_string(), json!(model));
+    }
+    if let Some(summary) = worker.last_summary.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("last_summary".to_string(), json!(summary));
+    }
+    if let Some(needs) = worker.needs_from_user.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("needs_from_user".to_string(), json!(needs));
+    }
+    Value::Object(obj)
+}
 
 pub fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
