@@ -90,6 +90,8 @@ pub struct LockedAgentDescriptor {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<PathBuf>,
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kitty_socket: Option<String>,
@@ -145,6 +147,8 @@ struct AgyHookPayload {
     error: Option<String>,
     #[serde(default, rename = "fullyIdle")]
     fully_idle: Option<bool>,
+    #[serde(default, rename = "invocationNum")]
+    invocation_num: Option<u64>,
 }
 
 impl AgyHookPayload {
@@ -628,14 +632,31 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
     let session_id = conv_id
         .clone()
         .or_else(|| existing_same_proc.as_ref().and_then(|d| d.session_id.clone()));
+    let transcript_path = payload
+        .transcript_path()
+        .or_else(|| existing_same_proc.as_ref().and_then(|d| d.transcript_path.clone()));
 
     let mut state = existing_same_proc
         .as_ref()
         .map(|d| d.state.clone())
         .unwrap_or_else(|| "idle".to_string());
     let mut events_to_send: Vec<AgentEvent> = Vec::new();
+    let mut force_register = false;
 
     match event_name {
+        "SessionStart" => {
+            force_register = true;
+        }
+        "PreInvocation" => {
+            if payload.invocation_num == Some(0) {
+                state = "working".to_string();
+                events_to_send.push(AgentEvent::TurnStarted {
+                    cli: AgentCli::Agy,
+                    pid,
+                    source: None,
+                });
+            }
+        }
         "PreToolUse" => {
             if is_ask_question_tool(payload.tool_name()) {
                 state = "waiting".to_string();
@@ -720,6 +741,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
         proc_start_time,
         session_id: session_id.clone(),
         title: resolved_title,
+        transcript_path: transcript_path.clone(),
         cwd: cwd.clone(),
         kitty_socket: kitty_socket.clone(),
         kitty_window_id,
@@ -730,7 +752,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
 
     let _ = write_descriptor_atomic(&desc_path, &descriptor);
 
-    if is_new_or_changed && !events_to_send.is_empty() {
+    if force_register || (is_new_or_changed && !events_to_send.is_empty()) {
         let reg = AgentEvent::Registered {
             cli: AgentCli::Agy,
             pid,
@@ -740,7 +762,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             kitty_window_id,
             session_id,
             title: descriptor.title,
-            transcript_path: payload.transcript_path(),
+            transcript_path,
         };
         post_agent_event_sync(&env.daemon_socket, &reg, env.socket_timeout);
     }
