@@ -31,6 +31,8 @@ mod support;
 struct FakeModelState {
     connect_calls: Vec<(SessionConfig, bool)>,
     update_calls: Vec<SessionConfig>,
+    update_tools_calls: Vec<Vec<ToolSpec>>,
+    fail_update_tools_unsupported: bool,
     sent_audio: Vec<Vec<u8>>,
     sent_silent: Vec<String>,
     sent_user_text: Vec<String>,
@@ -182,6 +184,17 @@ impl RealtimeSession for FakeRealtimeSession {
             ));
         }
         self.state.lock().unwrap().update_calls.push(config.clone());
+        Ok(())
+    }
+
+    async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        let mut st = self.state.lock().unwrap();
+        if !self.update_support.supports_in_place() || st.fail_update_tools_unsupported {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                self.provider.as_str(),
+            ));
+        }
+        st.update_tools_calls.push(tools.to_vec());
         Ok(())
     }
 
@@ -486,17 +499,20 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
 
     registry.set_tool_enabled("list_projects", false).unwrap();
 
-    wait_for("in-place update_session", || {
-        state.lock().unwrap().update_calls.len() == 1
+    wait_for("in-place update_tools", || {
+        state.lock().unwrap().update_tools_calls.len() == 1
     })
     .await;
 
     let st = state.lock().unwrap();
     assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
-    assert_eq!(st.update_calls[0].tools.len(), 14);
     assert!(
-        !st.update_calls[0]
-            .tools
+        st.update_calls.is_empty(),
+        "must prefer tool-only update_tools over full update_session"
+    );
+    assert_eq!(st.update_tools_calls[0].len(), 14);
+    assert!(
+        !st.update_tools_calls[0]
             .iter()
             .any(|t| t.name == "list_projects")
     );
@@ -967,4 +983,167 @@ fn harness_refreshes_voice_config_from_sqlite_live() {
         Some("12345")
     );
     assert_eq!(state.lock().unwrap().close_count, 0);
+}
+
+#[tokio::test]
+async fn harness_defers_tool_registry_update_until_in_flight_tool_completes() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let started = Arc::new(Notify::new());
+    let was_cancelled = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    registry.register(Arc::new(ProgressCancelTool {
+        name: "blocking_tool",
+        started: started.clone(),
+        was_cancelled: was_cancelled.clone(),
+        release: release.clone(),
+    }));
+
+    let (model, state) = FakeRealtimeModel::new(
+        VoiceProvider::Gemini,
+        SessionUpdateSupport::ReconnectRequired,
+    );
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-block".into(),
+        name: "blocking_tool".into(),
+        arguments: json!({}),
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+
+    // Mutate registry while tool is running -> must NOT reconnect or cancel yet.
+    registry.set_tool_enabled("list_projects", false).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.lock().unwrap().connect_calls.len(), 1);
+    assert!(!was_cancelled.load(Ordering::SeqCst));
+
+    // Release tool -> once completed, deferred reconnect flushes.
+    release.notify_one();
+    wait_for("deferred reconnect after tool completion", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    assert!(!was_cancelled.load(Ordering::SeqCst));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_coalesces_tool_bursts_and_skips_noop_updates() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Enter active speech so updates are deferred.
+    model.emit(ModelEvent::SpeechStarted);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Rapid burst that ends back at the original tool set -> no-op, sends 0 updates.
+    registry.set_tool_enabled("list_projects", false).unwrap();
+    registry.set_tool_enabled("list_projects", true).unwrap();
+    model.emit(ModelEvent::SpeechStopped);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.lock().unwrap().update_tools_calls.len(),
+        0,
+        "no-op burst returning to last_synced_tools must send no update"
+    );
+
+    // Burst of two distinct removals while speaking -> coalesces into 1 update on SpeechStopped.
+    model.emit(ModelEvent::SpeechStarted);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    registry.set_tool_enabled("list_projects", false).unwrap();
+    registry.set_tool_enabled("archive_worker", false).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lock().unwrap().update_tools_calls.len(), 0);
+
+    model.emit(ModelEvent::SpeechStopped);
+    wait_for("coalesced update_tools on SpeechStopped", || {
+        state.lock().unwrap().update_tools_calls.len() == 1
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().update_tools_calls[0].len(), 13);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_falls_back_to_reconnect_when_update_tools_unsupported() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    state.lock().unwrap().fail_update_tools_unsupported = true;
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    registry.set_tool_enabled("list_projects", false).unwrap();
+    wait_for("reconnect fallback on UnsupportedSessionUpdate", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().close_count, 1);
+    assert_eq!(state.lock().unwrap().connect_calls[1].0.tools.len(), 14);
+
+    handle.shutdown().await;
 }

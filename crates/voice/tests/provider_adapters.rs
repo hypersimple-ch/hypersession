@@ -899,3 +899,53 @@ fn gemini_setup_includes_custom_vocabulary_only_when_non_empty() {
     cfg.apply_settings_entries(&entries);
     assert_eq!(cfg.custom_vocabulary, vec!["OAuth2", "FastAPI"]);
 }
+
+#[tokio::test]
+async fn openai_and_elevenlabs_update_tools_omit_instructions() {
+    let oai_server = MockRealtimeServer::start().await;
+    let oai = OpenAiRealtimeModel::new(make_cfg(
+        VoiceProvider::Openai,
+        oai_server.http_base_url(),
+        oai_server.ws_url("/v1/realtime?model=gpt-realtime"),
+        true,
+    ));
+    let mut oai_session = oai
+        .connect(
+            &SessionConfig {
+                instructions: "Keep me.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    oai_session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let oai_msgs = wait_for_messages(&oai_server.state, 2).await;
+    assert_eq!(oai_msgs[1]["type"], "session.update");
+    assert!(oai_msgs[1]["session"].get("instructions").is_none());
+    assert_eq!(oai_msgs[1]["session"]["tools"].as_array().unwrap().len(), 1);
+
+    let el_server = MockRealtimeServer::start().await;
+    let el = ElevenLabsRealtimeModel::new(make_cfg(
+        VoiceProvider::Elevenlabs,
+        el_server.http_base_url(),
+        el_server.ws_url("/v1/convai/realtime"),
+        false,
+    ));
+    let mut el_session = el
+        .connect(
+            &SessionConfig {
+                instructions: "Keep EL.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    el_session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let el_msgs = wait_for_messages(&el_server.state, 2).await;
+    assert_eq!(el_msgs[1]["type"], "session.update");
+    assert!(el_msgs[1]["session"].get("instructions").is_none());
+    assert_eq!(el_msgs[1]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(el_msgs[1]["session"]["tools"][0]["response_timeout_secs"], 60);
+}

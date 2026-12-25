@@ -440,6 +440,19 @@ impl RealtimeSession for ElevenLabsRealtimeSession {
         ws.send_json(&update).await
     }
 
+    async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
+        ws.send_json(&json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "tools": serialize_elevenlabs_tools(tools),
+                "tool_choice": "auto"
+            }
+        }))
+        .await
+    }
+
     async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError> {
         loop {
             if let Some(ev) = self.pending.pop_front() {
