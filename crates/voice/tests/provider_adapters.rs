@@ -648,9 +648,9 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     assert!(model.has_api_key());
     assert_eq!(
         model.update_support(),
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     );
-    assert!(!model.update_support().supports_in_place());
+    assert!(model.update_support().supports_in_place());
 
     server.push_event(json!({ "setupComplete": {} }));
     let mut session = model
@@ -666,7 +666,7 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
 
     assert_eq!(
         session.update_support(),
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     );
     assert_eq!(
         session.next_event().await.unwrap(),
@@ -720,29 +720,43 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         assert_eq!(st.ws_connections[0].query.as_deref(), Some("key=gm_test_key"));
     }
 
-    // In-place update_session MUST return an error for Gemini Live.
-    assert!(
-        session
-            .update_session(&SessionConfig {
-                instructions: "New prompt.".into(),
-                tools: vec![],
-            })
-            .await
-            .is_err()
-    );
+    // In-place update_session and update_tools emit contextUpdate (including empty tool array).
+    session
+        .update_session(&SessionConfig {
+            instructions: "New prompt.".into(),
+            tools: vec![],
+        })
+        .await
+        .unwrap();
+    session.update_tools(&sample_tools()[..1]).await.unwrap();
+    session.update_tools(&[]).await.unwrap();
 
     // Audio, silent context, user text + respond.
     session.send_audio_pcm16(&[10, 20, 30, 40]).await.unwrap();
     session.send_silent_context("silent gemini").await.unwrap();
     session.send_user_text_and_respond("status?").await.unwrap();
 
-    let msgs = wait_for_messages(&server.state, 4).await;
+    let msgs = wait_for_messages(&server.state, 7).await;
     assert_eq!(
-        msgs[1]["realtimeInput"]["audio"]["mimeType"],
+        msgs[1]["contextUpdate"]["systemInstruction"]["parts"][0]["text"],
+        "New prompt."
+    );
+    assert_eq!(msgs[1]["contextUpdate"]["tools"]["tools"], json!([]));
+    assert!(msgs[2]["contextUpdate"].get("systemInstruction").is_none());
+    assert_eq!(
+        msgs[2]["contextUpdate"]["tools"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(msgs[3]["contextUpdate"]["tools"]["tools"], json!([]));
+    assert_eq!(
+        msgs[4]["realtimeInput"]["audio"]["mimeType"],
         "audio/pcm;rate=24000"
     );
-    assert_eq!(msgs[2]["clientContent"]["turnComplete"], false);
-    assert_eq!(msgs[3]["clientContent"]["turnComplete"], true);
+    assert_eq!(msgs[5]["clientContent"]["turnComplete"], false);
+    assert_eq!(msgs[6]["clientContent"]["turnComplete"], true);
 
     // Tool call + tool response roundtrip.
     server.push_event(json!({
@@ -766,8 +780,8 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         .send_tool_output("g-fc-1", "ping_worker", &json!({ "ok": true }))
         .await
         .unwrap();
-    let msgs = wait_for_messages(&server.state, 5).await;
-    assert_eq!(msgs[4]["toolResponse"]["functionResponses"][0]["id"], "g-fc-1");
+    let msgs = wait_for_messages(&server.state, 8).await;
+    assert_eq!(msgs[7]["toolResponse"]["functionResponses"][0]["id"], "g-fc-1");
 
     // IN_PROGRESS suppresses TurnBoundary; IDLE emits TurnBoundary.
     server.push_event(json!({
@@ -1125,4 +1139,98 @@ async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_eve
         })
     );
     assert_eq!(session.next_event().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn gemini_zero_tools_non_minimal_thinking_requires_reconnect_to_add_tools() {
+    for level in ["low", "medium", "high"] {
+        let server = MockRealtimeServer::start().await;
+        let mut cfg = make_cfg(
+            VoiceProvider::Gemini,
+            server.http_base_url(),
+            server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+            false,
+        );
+        cfg.thinking_level = Some(level.into());
+        let model = GeminiLiveModel::new(cfg);
+
+        server.push_event(json!({ "setupComplete": {} }));
+        let mut session = model
+            .connect(
+                &SessionConfig {
+                    instructions: "Zero tools non-minimal.".into(),
+                    tools: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.update_support(),
+            SessionUpdateSupport::ReconnectRequired,
+            "level={level} with 0 initial tools must require reconnect"
+        );
+        assert!(matches!(
+            session.update_tools(&sample_tools()[..1]).await,
+            Err(hypersession_voice::VoiceError::UnsupportedSessionUpdate("gemini"))
+        ));
+        assert!(matches!(
+            session
+                .update_session(&SessionConfig {
+                    instructions: "Try adding tool.".into(),
+                    tools: sample_tools()[..1].to_vec(),
+                })
+                .await,
+            Err(hypersession_voice::VoiceError::UnsupportedSessionUpdate("gemini"))
+        ));
+
+        // Clearing tools (empty array) still works in place via contextUpdate.
+        session.update_tools(&[]).await.unwrap();
+        let msgs = wait_for_messages(&server.state, 2).await;
+        assert_eq!(msgs[1]["contextUpdate"]["tools"]["tools"], json!([]));
+
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gemini_zero_tools_minimal_thinking_updates_in_place() {
+    let server = MockRealtimeServer::start().await;
+    let mut cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    cfg.thinking_level = Some("minimal".into());
+    let model = GeminiLiveModel::new(cfg);
+
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Zero tools minimal.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(session.update_support(), SessionUpdateSupport::InPlace);
+    session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let msgs = wait_for_messages(&server.state, 2).await;
+    assert_eq!(
+        msgs[1]["contextUpdate"]["tools"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    session.update_tools(&[]).await.unwrap();
+    let msgs = wait_for_messages(&server.state, 3).await;
+    assert_eq!(msgs[2]["contextUpdate"]["tools"]["tools"], json!([]));
+
+    session.close().await.unwrap();
 }
