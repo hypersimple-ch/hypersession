@@ -335,6 +335,8 @@ fn make_cfg(
         speed: 1.2,
         thinking_level: Some("low".into()),
         custom_vocabulary: Vec::new(),
+        compression_trigger_tokens: 12_000,
+        compression_target_tokens: 6_000,
         openai_direct_bearer: direct_bearer,
     }
 }
@@ -680,6 +682,22 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         msgs[0]["setup"]["systemInstruction"]["parts"][0]["text"],
         "Gemini prompt."
     );
+    assert_eq!(
+        msgs[0]["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "LOW"
+    );
+    assert_eq!(
+        msgs[0]["setup"]["contextWindowCompression"]["triggerTokens"],
+        12_000
+    );
+    assert_eq!(
+        msgs[0]["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
+        6_000
+    );
+    assert!(
+        msgs[0]["setup"].get("sessionResumption").is_none(),
+        "Standby wakes must not enable sessionResumption"
+    );
     let decls = msgs[0]["setup"]["tools"][0]["functionDeclarations"]
         .as_array()
         .unwrap();
@@ -898,4 +916,163 @@ fn gemini_setup_includes_custom_vocabulary_only_when_non_empty() {
     );
     cfg.apply_settings_entries(&entries);
     assert_eq!(cfg.custom_vocabulary, vec!["OAuth2", "FastAPI"]);
+}
+
+#[test]
+fn gemini_setup_compression_clamps_target_and_omits_when_zero() {
+    use hypersession_voice::providers::gemini::build_gemini_setup_event;
+
+    let mut cfg = make_cfg(
+        VoiceProvider::Gemini,
+        "https://generativelanguage.googleapis.com".into(),
+        "ws://127.0.0.1:1/ws".into(),
+        false,
+    );
+    let session_cfg = SessionConfig {
+        instructions: "Test".into(),
+        tools: Vec::new(),
+    };
+
+    // targetTokens is clamped to <= triggerTokens.
+    cfg.compression_trigger_tokens = 5_000;
+    cfg.compression_target_tokens = 9_000;
+    let clamped = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(
+        clamped["setup"]["contextWindowCompression"]["triggerTokens"],
+        5_000
+    );
+    assert_eq!(
+        clamped["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
+        5_000
+    );
+
+    // triggerTokens == 0 omits contextWindowCompression; thinking_level == None omits thinkingConfig.
+    cfg.compression_trigger_tokens = 0;
+    cfg.thinking_level = None;
+    let disabled = build_gemini_setup_event(&cfg, &session_cfg);
+    assert!(disabled["setup"].get("contextWindowCompression").is_none());
+    assert!(disabled["setup"]["generationConfig"].get("thinkingConfig").is_none());
+    assert!(disabled["setup"].get("sessionResumption").is_none());
+
+    // Live settings update updates compression thresholds.
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("gemini_compression_trigger_tokens".into(), Some("20000".into()));
+    entries.insert("gemini_compression_target_tokens".into(), Some("10000".into()));
+    cfg.apply_settings_entries(&entries);
+    assert_eq!(cfg.compression_trigger_tokens, 20_000);
+    assert_eq!(cfg.compression_target_tokens, 10_000);
+}
+
+#[tokio::test]
+async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_events() {
+    use hypersession_voice::providers::gemini::{
+        GeminiUsageMetadata, parse_gemini_usage_metadata,
+    };
+
+    let parsed = parse_gemini_usage_metadata(&json!({
+        "promptTokenCount": "1200",
+        "responseTokenCount": 350,
+        "thoughtsTokenCount": "45",
+        "totalTokenCount": 1595,
+        "promptTokensDetails": [
+            { "modality": "TEXT", "tokenCount": "900" },
+            { "modality": "AUDIO", "tokenCount": 300 }
+        ],
+        "responseTokensDetails": [
+            { "modality": "TEXT", "tokenCount": 50 },
+            { "modality": "AUDIO", "tokenCount": "300" }
+        ]
+    }));
+    assert_eq!(
+        parsed,
+        GeminiUsageMetadata {
+            prompt_tokens: 1200,
+            prompt_text_tokens: 900,
+            prompt_audio_tokens: 300,
+            response_tokens: 350,
+            response_text_tokens: 50,
+            response_audio_tokens: 300,
+            thoughts_tokens: 45,
+            total_tokens: 1595,
+        }
+    );
+
+    let mut total = GeminiUsageMetadata::default();
+    total.add(&parsed);
+    total.add(&parsed);
+    assert_eq!(total.prompt_tokens, 2400);
+    assert_eq!(total.prompt_audio_tokens, 600);
+    assert_eq!(total.response_audio_tokens, 600);
+    assert_eq!(total.thoughts_tokens, 90);
+    assert_eq!(total.total_tokens, 3190);
+
+    // Ensure a live WebSocket usageMetadata frame does not disrupt normal ModelEvent flow.
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    let model = GeminiLiveModel::new(cfg);
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Usage test.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Gemini,
+            resumed: false,
+        })
+    );
+
+    // Standalone usageMetadata frame + turnComplete with embedded usageMetadata.
+    server.push_event(json!({
+        "usageMetadata": {
+            "promptTokenCount": 500,
+            "responseTokenCount": 100,
+            "totalTokenCount": 600,
+            "promptTokensDetails": [{ "modality": "AUDIO", "tokenCount": 500 }],
+            "responseTokensDetails": [{ "modality": "AUDIO", "tokenCount": 100 }]
+        }
+    }));
+    server.push_event(json!({
+        "serverContent": {
+            "turnComplete": true,
+            "interactionStatus": "IDLE"
+        },
+        "usageMetadata": {
+            "promptTokenCount": "600",
+            "responseTokenCount": "150",
+            "thoughtsTokenCount": 25,
+            "totalTokenCount": "775",
+            "promptTokensDetails": [{ "modality": "TEXT", "tokenCount": "600" }],
+            "responseTokensDetails": [{ "modality": "TEXT", "tokenCount": "150" }]
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Gemini,
+            response_id: None,
+        })
+    );
+
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Gemini,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
 }
