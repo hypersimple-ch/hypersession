@@ -143,6 +143,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.tui_focus_shortcut, "super+section");
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_vad_silence_duration_ms, 1_000);
     assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 
@@ -298,6 +299,35 @@ fn config_falls_back_to_provider_with_api_key() {
     let mut bad_env = HashMap::new();
     bad_env.insert("GEMINI_COMPRESSION_TRIGGER_TOKENS".into(), "nope".into());
     assert!(AppConfig::from_map(&bad_env).is_err());
+
+    // GEMINI_VAD_SILENCE_DURATION_MS parses, clamps, and rejects invalid numbers.
+    let mut vad_env = HashMap::new();
+    vad_env.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "750".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_env)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        750
+    );
+    let mut vad_low = HashMap::new();
+    vad_low.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "10".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_low)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        100
+    );
+    let mut vad_high = HashMap::new();
+    vad_high.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "50000".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_high)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        10_000
+    );
+    let mut vad_bad = HashMap::new();
+    vad_bad.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "nope".into());
+    assert!(AppConfig::from_map(&vad_bad).is_err());
 
     assert_eq!(VoiceProvider::Elevenlabs.other(), VoiceProvider::Openai);
     assert_eq!(VoiceProvider::Openai.other(), VoiceProvider::Gemini);

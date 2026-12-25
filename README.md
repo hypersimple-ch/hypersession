@@ -142,6 +142,7 @@ bindsym $mod+Shift+p exec hypersession ctl switch-provider
 | `GEMINI_LIVE_VOICE` | `Kore` | Gemini Live preset voice |
 | `GEMINI_LANGUAGE` | — (optional) | Optional BCP-47 language/locale hint (e.g. `fr-FR`, `en-US`) |
 | `GEMINI_THINKING_LEVEL` | — (optional) | Optional thinking level (`minimal`, `low`, `medium`, `high`) |
+| `GEMINI_VAD_SILENCE_DURATION_MS` | `1000` | Gemini Live VAD end-of-speech silence duration in ms (`100`–`10000`) |
 | `GEMINI_CUSTOM_VOCABULARY` | — (optional) | Optional comma-separated `customVocabulary` terms for Gemini Live `inputAudioTranscription` |
 | `GEMINI_API_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini API base URL override |
 | `SUMMARIZER_API_URL` | `https://api.openai.com/v1/chat/completions` | OpenAI-compatible chat/completions endpoint for Turn Summarizer |
