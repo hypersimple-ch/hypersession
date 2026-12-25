@@ -206,6 +206,7 @@ impl RuntimeFrontend for OrchestratorController {
                     .store()
                     .save_settings(&config)
                     .map_err(|err| FrontendError::new(err.to_string()))?;
+                self.runtime.apply_settings_config(&config);
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }

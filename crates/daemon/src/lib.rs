@@ -180,6 +180,13 @@ impl DaemonRuntime {
         self.events.summarizer()
     }
 
+    /// Applies updated configuration values to the live `TurnSummarizer` and
+    /// notifies subscribers so attached orchestrators refresh settings immediately.
+    pub fn apply_settings_config(&self, config: &AppConfig) {
+        self.events.summarizer().apply_config(config);
+        self.notify_changed();
+    }
+
     /// Reads `project_roots` live from SQLite, falling back to the startup config
     /// when the `project_roots` row is not yet present in the `settings` table.
     pub fn project_roots(&self) -> Vec<PathBuf> {

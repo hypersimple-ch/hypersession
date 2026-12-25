@@ -21,8 +21,11 @@ pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "low";
 pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 12_000;
 pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 6_000;
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
-pub const DEFAULT_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
-pub const DEFAULT_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
+pub const DEFAULT_SUMMARIZER_API_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+pub const DEFAULT_SUMMARIZER_MODEL: &str = "gemini-3.5-flash-lite";
+pub const OPENAI_FALLBACK_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
+pub const OPENAI_FALLBACK_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
 pub const DEFAULT_WORKER_CLI: WorkerCli = WorkerCli::Omp;
 
 #[derive(Debug, Error)]
@@ -183,10 +186,35 @@ impl AppConfig {
             None => DEFAULT_VOICE_IDLE_SLEEP_MS,
         };
 
-        let summarizer_api_key = get("SUMMARIZER_API_KEY").or_else(|| openai_api_key.clone());
-        let summarizer_model = get("SUMMARIZER_MODEL")
-            .or_else(|| get("OPENAI_SUMMARIZER_MODEL"))
-            .unwrap_or_else(|| DEFAULT_SUMMARIZER_MODEL.to_string());
+        let explicit_summarizer_url = get("SUMMARIZER_API_URL");
+        let explicit_summarizer_model = get("SUMMARIZER_MODEL");
+        let legacy_openai_summarizer_model = get("OPENAI_SUMMARIZER_MODEL");
+        let explicit_summarizer_key = get("SUMMARIZER_API_KEY");
+        let use_openai_fallback = explicit_summarizer_url.is_none()
+            && explicit_summarizer_model.is_none()
+            && explicit_summarizer_key.is_none()
+            && gemini_api_key.is_none()
+            && openai_api_key.is_some();
+        let (summarizer_api_url, summarizer_model) = if use_openai_fallback {
+            (
+                OPENAI_FALLBACK_SUMMARIZER_API_URL.to_string(),
+                legacy_openai_summarizer_model
+                    .unwrap_or_else(|| OPENAI_FALLBACK_SUMMARIZER_MODEL.to_string()),
+            )
+        } else {
+            (
+                explicit_summarizer_url.unwrap_or_else(|| DEFAULT_SUMMARIZER_API_URL.to_string()),
+                explicit_summarizer_model
+                    .or(legacy_openai_summarizer_model)
+                    .unwrap_or_else(|| DEFAULT_SUMMARIZER_MODEL.to_string()),
+            )
+        };
+        let summarizer_api_key = resolve_summarizer_key(
+            &summarizer_api_url,
+            explicit_summarizer_key.as_deref(),
+            gemini_api_key.as_deref(),
+            openai_api_key.as_deref(),
+        );
 
         let project_roots = match get("PROJECT_ROOTS") {
             Some(raw) => parse_project_roots(&raw),
@@ -255,8 +283,7 @@ impl AppConfig {
             gemini_compression_target_tokens,
             gemini_api_base_url: get("GEMINI_API_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_GEMINI_API_BASE_URL.to_string()),
-            summarizer_api_url: get("SUMMARIZER_API_URL")
-                .unwrap_or_else(|| DEFAULT_SUMMARIZER_API_URL.to_string()),
+            summarizer_api_url,
             summarizer_api_key,
             summarizer_model,
             project_roots,
@@ -472,14 +499,33 @@ impl AppConfig {
         if let Some(v) = opt("gemini_api_base_url") {
             cfg.gemini_api_base_url = v;
         }
-        if let Some(v) = opt("summarizer_api_url") {
+        let explicit_summarizer_url = opt("summarizer_api_url");
+        let explicit_summarizer_model = opt("summarizer_model");
+        let explicit_summarizer_key = opt("summarizer_api_key");
+        let has_summarizer_override = explicit_summarizer_url.is_some()
+            || explicit_summarizer_model.is_some()
+            || explicit_summarizer_key.is_some();
+
+        if let Some(v) = explicit_summarizer_url {
             cfg.summarizer_api_url = v;
         }
         if entries.contains_key("summarizer_api_key") {
-            cfg.summarizer_api_key = opt("summarizer_api_key");
+            cfg.summarizer_api_key = explicit_summarizer_key;
         }
-        if let Some(v) = opt("summarizer_model") {
+        if let Some(v) = explicit_summarizer_model {
             cfg.summarizer_model = v;
+        }
+        if !has_summarizer_override && cfg.gemini_api_key.is_none() && cfg.openai_api_key.is_some() {
+            cfg.summarizer_api_url = OPENAI_FALLBACK_SUMMARIZER_API_URL.to_string();
+            cfg.summarizer_model = OPENAI_FALLBACK_SUMMARIZER_MODEL.to_string();
+        }
+        if !entries.contains_key("summarizer_api_key") {
+            cfg.summarizer_api_key = resolve_summarizer_key(
+                &cfg.summarizer_api_url,
+                None,
+                cfg.gemini_api_key.as_deref(),
+                cfg.openai_api_key.as_deref(),
+            );
         }
         if let Some(raw_opt) = entries.get("project_roots") {
             cfg.project_roots = raw_opt
@@ -497,6 +543,32 @@ impl AppConfig {
         }
 
         Ok(cfg)
+    }
+
+    /// Returns the effective `(api_url, api_key, model)` tuple for the live
+    /// `TurnSummarizer`, resolving `gemini_api_key` for Gemini endpoints,
+    /// `openai_api_key` for OpenAI endpoints, and `None` for custom endpoints
+    /// when `summarizer_api_key` is omitted.
+    pub fn effective_summarizer_config(&self) -> (String, Option<String>, String) {
+        let url = self.summarizer_api_url.trim();
+        let url = if url.is_empty() {
+            DEFAULT_SUMMARIZER_API_URL
+        } else {
+            url
+        };
+        let model = self.summarizer_model.trim();
+        let model = if model.is_empty() {
+            DEFAULT_SUMMARIZER_MODEL
+        } else {
+            model
+        };
+        let key = resolve_summarizer_key(
+            url,
+            self.summarizer_api_key.as_deref(),
+            self.gemini_api_key.as_deref(),
+            self.openai_api_key.as_deref(),
+        );
+        (url.to_string(), key, model.to_string())
     }
 
     /// Bootstraps configuration from SQLite `store`.
@@ -625,4 +697,39 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 fn parse_u64(key: &'static str, raw: String) -> Result<u64, ConfigError> {
     raw.parse::<u64>()
         .map_err(|_| ConfigError::InvalidNumber { key, value: raw })
+}
+
+fn endpoint_host(url: &str) -> Option<&str> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or("");
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn resolve_summarizer_key(
+    api_url: &str,
+    explicit_key: Option<&str>,
+    gemini_api_key: Option<&str>,
+    openai_api_key: Option<&str>,
+) -> Option<String> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(key) = clean(explicit_key) {
+        return Some(key);
+    }
+    let host = endpoint_host(api_url)?;
+    if host.eq_ignore_ascii_case("generativelanguage.googleapis.com") {
+        clean(gemini_api_key)
+    } else if host.eq_ignore_ascii_case("api.openai.com") {
+        clean(openai_api_key)
+    } else {
+        None
+    }
 }

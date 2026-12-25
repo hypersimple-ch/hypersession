@@ -1775,6 +1775,136 @@ async fn harness_gemini_zero_tools_reconnects_then_updates_in_place() {
 }
 
 #[tokio::test]
+async fn controller_save_settings_refreshes_summarizer_and_harness_live() {
+    use hypersession_core::{
+        AttentionReason, FrontendCommand, RuntimeFrontend, SummaryInput, TranscriptExcerpt,
+    };
+    use hypersession_orchestrator::OrchestratorController;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let captured_clone = captured.clone();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "Refreshed via controller.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            *captured_clone.lock().await = Some(String::from_utf8_lossy(&buf).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime.clone(), registry.clone());
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: false,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/c.db"), PathBuf::from("/tmp/c.sock"));
+    cfg.openai_api_key = Some("sk-oa-live".into());
+    cfg.summarizer_api_url = format!("http://{addr}/v1/chat/completions");
+    cfg.summarizer_api_key = Some("sk-sum-live".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+
+    controller
+        .execute(FrontendCommand::SaveSettings { config: cfg })
+        .await
+        .unwrap();
+
+    // Live TurnSummarizer updates immediately without restarting runtime.
+    let res = runtime
+        .summarizer()
+        .summarize(&SummaryInput {
+            worker_name: "Nav".into(),
+            reason: AttentionReason::Completed,
+            pending_question_text: None,
+            error_message: None,
+            transcript: vec![TranscriptExcerpt {
+                role: "assistant".into(),
+                text: "Done.".into(),
+            }],
+        })
+        .await;
+    server.await.unwrap();
+    assert!(!res.used_fallback);
+    assert_eq!(res.summary, "Refreshed via controller.");
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-sum-live"));
+    assert!(raw_req.contains("\"model\":\"gemini-3.5-flash-lite\""));
+
+    // Runtime revision change wakes harness so it refreshes settings from SQLite.
+    wait_for("harness applies saved settings on runtime revision", || {
+        state.lock().unwrap().applied_settings.iter().any(|m| {
+            m.get("summarizer_model").and_then(|v| v.as_deref()) == Some("gemini-3.5-flash-lite")
+        })
+    })
+    .await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focus() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");

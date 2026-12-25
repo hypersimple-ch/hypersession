@@ -300,6 +300,7 @@ impl OrchestratorHarness {
         for model in self.models.values() {
             model.apply_settings_entries(&entries);
         }
+        self.runtime.summarizer().apply_settings_entries(&entries);
         true
     }
 
@@ -542,6 +543,7 @@ impl OrchestratorHarness {
     }
 
     async fn sync_from_runtime(&mut self) {
+        self.refresh_voice_config_from_store();
         let st = self.runtime.status();
         self.gates.set_muted(st.muted);
         self.gates.set_ptt_active(st.ptt_active);

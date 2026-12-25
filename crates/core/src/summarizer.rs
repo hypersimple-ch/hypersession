@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::AttentionReason;
@@ -60,12 +63,17 @@ struct RawSummaryPayload {
     needs_from_user: Option<String>,
 }
 
-#[derive(Clone)]
-pub struct TurnSummarizer {
-    client: Client,
+#[derive(Debug, Clone)]
+struct SummarizerRuntimeConfig {
     api_url: String,
     api_key: Option<String>,
     model: String,
+}
+
+#[derive(Clone)]
+pub struct TurnSummarizer {
+    client: Client,
+    config: Arc<RwLock<SummarizerRuntimeConfig>>,
 }
 
 impl TurnSummarizer {
@@ -76,20 +84,50 @@ impl TurnSummarizer {
             .unwrap_or_else(|_| Client::new());
         Self {
             client,
-            api_url,
-            api_key: api_key
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty()),
-            model,
+            config: Arc::new(RwLock::new(SummarizerRuntimeConfig {
+                api_url,
+                api_key: normalize_api_key(api_key),
+                model,
+            })),
         }
     }
 
     pub fn from_config(config: &crate::AppConfig) -> Self {
-        Self::new(
-            config.summarizer_api_url.clone(),
-            config.summarizer_api_key.clone(),
-            config.summarizer_model.clone(),
-        )
+        let (api_url, api_key, model) = config.effective_summarizer_config();
+        Self::new(api_url, api_key, model)
+    }
+
+    /// Updates the live endpoint URL, API key, and model across all clones using
+    /// safe key/endpoint pairing from `AppConfig::effective_summarizer_config`.
+    pub fn apply_config(&self, config: &crate::AppConfig) {
+        let (api_url, api_key, model) = config.effective_summarizer_config();
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.api_url = api_url;
+        guard.api_key = normalize_api_key(api_key);
+        guard.model = model;
+    }
+
+    /// Updates the live endpoint URL, API key, and model from persisted SQLite
+    /// `settings` entries. Empty maps and invalid unrelated fields are ignored.
+    pub fn apply_settings_entries(&self, entries: &HashMap<String, Option<String>>) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(cfg) =
+            crate::AppConfig::from_settings_entries(PathBuf::new(), PathBuf::new(), entries)
+        {
+            self.apply_config(&cfg);
+        }
+    }
+
+    fn snapshot_config(&self) -> SummarizerRuntimeConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -101,19 +139,26 @@ impl TurnSummarizer {
     }
 
     pub async fn summarize(&self, input: &SummaryInput) -> SummaryResult {
-        let Some(api_key) = self.api_key.as_deref() else {
+        let cfg = self.snapshot_config();
+        let Some(api_key) = cfg.api_key.as_deref() else {
             return deterministic_fallback_summary(input);
         };
 
-        match self.call_api(api_key, input).await {
+        match self.call_api(&cfg.api_url, api_key, &cfg.model, input).await {
             Ok(res) => res,
             Err(_) => deterministic_fallback_summary(input),
         }
     }
 
-    async fn call_api(&self, api_key: &str, input: &SummaryInput) -> Result<SummaryResult, ()> {
+    async fn call_api(
+        &self,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+        input: &SummaryInput,
+    ) -> Result<SummaryResult, ()> {
         let body = json!({
-            "model": self.model,
+            "model": model,
             "temperature": 0.1,
             "messages": [
                 {
@@ -155,7 +200,7 @@ impl TurnSummarizer {
 
         let resp = self
             .client
-            .post(&self.api_url)
+            .post(api_url)
             .bearer_auth(api_key)
             .json(&body)
             .send()
@@ -206,7 +251,8 @@ impl TurnSummarizer {
                 .unwrap_or_default();
         }
 
-        let Some(api_key) = self.api_key.as_deref() else {
+        let cfg = self.snapshot_config();
+        let Some(api_key) = cfg.api_key.as_deref() else {
             return deterministic_compact_history(
                 previous_summary,
                 messages,
@@ -215,7 +261,7 @@ impl TurnSummarizer {
         };
 
         match self
-            .call_compact_api(api_key, previous_summary, messages)
+            .call_compact_api(&cfg.api_url, api_key, &cfg.model, previous_summary, messages)
             .await
         {
             Ok(summary) if !summary.is_empty() => summary,
@@ -229,7 +275,9 @@ impl TurnSummarizer {
 
     async fn call_compact_api(
         &self,
+        api_url: &str,
         api_key: &str,
+        model: &str,
         previous_summary: Option<&str>,
         messages: &[crate::OrchestratorMessage],
     ) -> Result<String, ()> {
@@ -260,7 +308,7 @@ impl TurnSummarizer {
         user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
 
         let body = json!({
-            "model": self.model,
+            "model": model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": HISTORY_COMPACTION_SYSTEM_PROMPT },
@@ -270,7 +318,7 @@ impl TurnSummarizer {
 
         let resp = self
             .client
-            .post(&self.api_url)
+            .post(api_url)
             .bearer_auth(api_key)
             .json(&body)
             .send()
@@ -289,6 +337,12 @@ impl TurnSummarizer {
             .ok_or(())?;
         Ok(compact_text(content, MAX_COMPACTED_HISTORY_CHARS))
     }
+}
+
+fn normalize_api_key(api_key: Option<String>) -> Option<String> {
+    api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 pub fn build_user_prompt(input: &SummaryInput) -> String {

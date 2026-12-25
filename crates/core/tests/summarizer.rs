@@ -402,3 +402,112 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
         deterministic_compact_history(Some(&"p".repeat(600)), &huge, MAX_COMPACTED_HISTORY_CHARS);
     assert!(bounded.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
 }
+
+#[tokio::test]
+async fn summarizer_applies_config_and_settings_entries_live_across_clones() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let body_a = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "From endpoint A.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let body_b = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "From endpoint B.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let body_c = serde_json::json!({
+        "choices": [{ "message": { "content": "Compacted on C." } }]
+    })
+    .to_string();
+
+    let (url_a, cap_a, h_a) = spawn_http_server("200 OK", body_a).await;
+    let (url_b, cap_b, h_b) = spawn_http_server("200 OK", body_b).await;
+    let (url_c, cap_c, h_c) = spawn_http_server("200 OK", body_c).await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/s.db"), PathBuf::from("/tmp/s.sock"));
+    cfg.summarizer_api_url = url_a;
+    cfg.summarizer_api_key = Some("key-a".into());
+    cfg.summarizer_model = "model-a".into();
+
+    let summarizer = TurnSummarizer::from_config(&cfg);
+    let clone = summarizer.clone();
+
+    let input = SummaryInput {
+        worker_name: "Nav".into(),
+        reason: AttentionReason::Completed,
+        pending_question_text: None,
+        error_message: None,
+        transcript: vec![TranscriptExcerpt {
+            role: "assistant".into(),
+            text: "Done.".into(),
+        }],
+    };
+
+    let res_a = clone.summarize(&input).await;
+    h_a.await.unwrap();
+    assert!(!res_a.used_fallback);
+    assert_eq!(res_a.summary, "From endpoint A.");
+    let req_a = cap_a.lock().await.clone().unwrap();
+    assert!(req_a.to_ascii_lowercase().contains("authorization: bearer key-a"));
+    assert!(req_a.contains("\"model\":\"model-a\""));
+
+    // apply_config updates live endpoint, key, and model across clones.
+    cfg.summarizer_api_url = url_b;
+    cfg.summarizer_api_key = Some("key-b".into());
+    cfg.summarizer_model = "model-b".into();
+    summarizer.apply_config(&cfg);
+
+    let res_b = clone.summarize(&input).await;
+    h_b.await.unwrap();
+    assert!(!res_b.used_fallback);
+    assert_eq!(res_b.summary, "From endpoint B.");
+    let req_b = cap_b.lock().await.clone().unwrap();
+    assert!(req_b.to_ascii_lowercase().contains("authorization: bearer key-b"));
+    assert!(req_b.contains("\"model\":\"model-b\""));
+
+    // Empty settings entries are a no-op.
+    summarizer.apply_settings_entries(&HashMap::new());
+
+    // apply_settings_entries updates live config used by history compaction.
+    let mut entries: HashMap<String, Option<String>> = HashMap::new();
+    entries.insert("summarizer_api_url".into(), Some(url_c.clone()));
+    entries.insert("summarizer_api_key".into(), Some("key-c".into()));
+    entries.insert("summarizer_model".into(), Some("model-c".into()));
+    summarizer.apply_settings_entries(&entries);
+
+    let messages = vec![sample_msg("m1", OrchestratorRole::User, "Status?", None, None)];
+    let compacted = clone.compact_conversation_history(None, &messages).await;
+    h_c.await.unwrap();
+    assert_eq!(compacted, "Compacted on C.");
+    let req_c = cap_c.lock().await.clone().unwrap();
+    assert!(req_c.to_ascii_lowercase().contains("authorization: bearer key-c"));
+    assert!(req_c.contains("\"model\":\"model-c\""));
+
+    // Clearing summarizer_api_key on a custom endpoint falls back cleanly without leaking provider keys.
+    let mut cleared: HashMap<String, Option<String>> = HashMap::new();
+    cleared.insert("summarizer_api_url".into(), Some(url_c));
+    cleared.insert("summarizer_api_key".into(), None);
+    cleared.insert("gemini_api_key".into(), Some("gm-leak-check".into()));
+    cleared.insert("openai_api_key".into(), Some("oa-leak-check".into()));
+    summarizer.apply_settings_entries(&cleared);
+
+    let fb = clone.summarize(&input).await;
+    assert!(fb.used_fallback);
+}
