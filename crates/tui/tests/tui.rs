@@ -2086,3 +2086,199 @@ async fn tui_priority_reordered_actions_enter_r_shift_r_and_x_target_selected_ag
         ]
     );
 }
+
+#[test]
+fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        while s.selected_field() != target {
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+
+    let cfg = AppConfig::defaults(PathBuf::from("/tmp/opt.db"), PathBuf::from("/tmp/opt.sock"));
+    let mut state = SettingsState::new(cfg);
+
+    // VoiceProvider cycles forward and backward with Left/Right and h/l.
+    jump_to(&mut state, SettingsField::VoiceProvider);
+    assert_eq!(state.config.voice_provider, VoiceProvider::Elevenlabs);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Openai);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('l')));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Openai);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('h')));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Elevenlabs);
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
+
+    // VoiceSpeed steps by 0.05 with arrows, h/l, and +/-, and clamps at [0.25, 1.5].
+    jump_to(&mut state, SettingsField::VoiceSpeed);
+    assert!((state.config.voice_speed - 1.15).abs() < 0.001);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert!((state.config.voice_speed - 1.20).abs() < 0.001);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('+')));
+    assert!((state.config.voice_speed - 1.25).abs() < 0.001);
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert!((state.config.voice_speed - 1.20).abs() < 0.001);
+    handle_settings_key_event(&mut state, key(KeyCode::Char('-')));
+    assert!((state.config.voice_speed - 1.15).abs() < 0.001);
+    state.config.voice_speed = 1.48;
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert!((state.config.voice_speed - 1.50).abs() < 0.001);
+    state.config.voice_speed = 0.27;
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert!((state.config.voice_speed - 0.25).abs() < 0.001);
+
+    // Every remaining option-based field cycles forward to a different value and back.
+    let option_fields = [
+        SettingsField::VoiceIdleSleepMs,
+        SettingsField::ElevenlabsRealtimeModel,
+        SettingsField::ElevenlabsRealtimeVoice,
+        SettingsField::ElevenlabsLanguage,
+        SettingsField::ElevenlabsApiBaseUrl,
+        SettingsField::OpenaiRealtimeModel,
+        SettingsField::OpenaiRealtimeVoice,
+        SettingsField::GeminiLiveModel,
+        SettingsField::GeminiLiveVoice,
+        SettingsField::GeminiLanguage,
+        SettingsField::GeminiThinkingLevel,
+        SettingsField::SummarizerApiUrl,
+        SettingsField::SummarizerModel,
+    ];
+    for field in option_fields {
+        assert!(field.has_options(), "expected options on {field:?}");
+        jump_to(&mut state, field);
+        let initial = state.field_raw_value(field);
+        handle_settings_key_event(&mut state, key(KeyCode::Right));
+        let next = state.field_raw_value(field);
+        assert_ne!(next, initial, "Right did not change {field:?}");
+        handle_settings_key_event(&mut state, key(KeyCode::Left));
+        assert_eq!(state.field_raw_value(field), initial, "Left did not restore {field:?}");
+    }
+}
+
+#[test]
+fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        while s.selected_field() != target {
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+
+    let cfg = AppConfig::defaults(PathBuf::from("/tmp/pick.db"), PathBuf::from("/tmp/pick.sock"));
+    let mut state = SettingsState::new(cfg);
+    jump_to(&mut state, SettingsField::GeminiThinkingLevel);
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("low"));
+
+    // Space opens the option picker with the current option pre-selected.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert!(state.is_option_picker_open());
+    assert!(state.is_editing());
+    let picker = state.option_picker.as_ref().unwrap();
+    assert_eq!(picker.field, SettingsField::GeminiThinkingLevel);
+    assert_eq!(picker.selected, 2); // "", "minimal", "low", "medium", "high"
+
+    // Render settings screen + picker modal + footer hints.
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Gemini));
+    let tui_state = TuiState {
+        settings: Some(state.clone()),
+        ..TuiState::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("Select gemini_thinking_level"), "{rendered}");
+    assert!(rendered.contains("low (default)"), "{rendered}");
+    assert!(rendered.contains("Custom value..."), "{rendered}");
+    assert!(rendered.contains("Enter:select"), "{rendered}");
+    assert!(rendered.contains("e:custom"), "{rendered}");
+
+    // Navigate down and Esc cancels without changing value.
+    handle_settings_key_event(&mut state, key(KeyCode::Char('j')));
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+    assert!(!state.is_option_picker_open());
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("low"));
+
+    // Reopen, move down to "medium", press Enter to apply.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    handle_settings_key_event(&mut state, key(KeyCode::Char('j')));
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(!state.is_option_picker_open());
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("medium"));
+
+    // Reopen and navigate to "Custom value..." to enter free-text editing.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    for _ in 0..5 {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert!(!state.is_option_picker_open());
+    assert!(state.editing.is_some());
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+
+    // Reopen and press 'e' to jump straight into custom inline editing.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    assert!(!state.is_option_picker_open());
+    assert!(state.editing.is_some());
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+
+    // Reopen, move down to "high", press Ctrl+S to apply and save directly.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    handle_settings_key_event(&mut state, key(KeyCode::Down));
+    match handle_settings_key_event(&mut state, ctrl('s')) {
+        SettingsKeyOutcome::Save(saved, notice) => {
+            assert_eq!(saved.gemini_thinking_level.as_deref(), Some("high"));
+            assert!(notice.contains("reconnect"), "unexpected notice: {notice}");
+        }
+        other => panic!("expected Save, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_tab_and_backtab_jump_across_all_sections_and_footer_updates() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let cfg = AppConfig::defaults(PathBuf::from("/tmp/sec.db"), PathBuf::from("/tmp/sec.sock"));
+    let mut state = SettingsState::new(cfg);
+
+    assert_eq!(state.selected_field(), SettingsField::DefaultAgentCli);
+
+    let expected_forward = [
+        SettingsField::TuiFocusShortcut,
+        SettingsField::ProjectRoots,
+        SettingsField::VoiceProvider,
+        SettingsField::SummarizerApiUrl,
+        SettingsField::ElevenlabsApiKey,
+        SettingsField::DefaultAgentCli,
+    ];
+    for expected in expected_forward {
+        handle_settings_key_event(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.selected_field(), expected);
+    }
+
+    handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(state.selected_field(), SettingsField::ElevenlabsApiKey);
+    handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(state.selected_field(), SettingsField::SummarizerApiUrl);
+
+    // Main settings footer reflects option cycling and section jumping.
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Elevenlabs));
+    let tui_state = TuiState {
+        settings: Some(state),
+        ..TuiState::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("←/→:cycle"), "{rendered}");
+    assert!(rendered.contains("Space:choose/edit"), "{rendered}");
+    assert!(rendered.contains("Tab:section"), "{rendered}");
+}
