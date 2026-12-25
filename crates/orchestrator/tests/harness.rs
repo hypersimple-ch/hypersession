@@ -4681,3 +4681,376 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
 
     handle.shutdown().await;
 }
+
+fn test_runtime_with_fake_backend() -> (
+    Arc<DaemonRuntime>,
+    Arc<Store>,
+    Arc<fake_backend::FakeAgentBackend>,
+) {
+    let config = AppConfig::from_map(&HashMap::new()).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &config,
+        store.clone(),
+        backend.clone(),
+    ));
+    (runtime, store, backend)
+}
+
+#[tokio::test]
+async fn harness_follows_agent_mentions_visually_across_chunks_without_shifting_logical_focus() {
+    let (runtime, store, backend) = test_runtime_with_fake_backend();
+    let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+    a1.pid = 2001;
+    let mut a2 = sample_agent("a2", "Beta", AgentStatus::NeedsInput);
+    a2.pid = 2002;
+    let mut a3 = sample_agent("a3", "Gamma", AgentStatus::Archived);
+    a3.pid = 2003;
+    store.upsert_agent(&a1).unwrap();
+    store.upsert_agent(&a2).unwrap();
+    store.upsert_agent(&a3).unwrap();
+    store
+        .upsert_attention(&AttentionItem {
+            id: "att-1".to_string(),
+            agent_id: "a1".to_string(),
+            agent_name: "Alpha".to_string(),
+            reason: AttentionReason::Completed,
+            summary: "Alpha done".to_string(),
+            needs_from_user: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+    store
+        .upsert_attention(&AttentionItem {
+            id: "att-2".to_string(),
+            agent_id: "a2".to_string(),
+            agent_name: "Beta".to_string(),
+            reason: AttentionReason::NeedsInput,
+            summary: "Beta needs input".to_string(),
+            needs_from_user: Some("yes or no".to_string()),
+            created_at: "2026-01-01T00:00:01Z".to_string(),
+            updated_at: "2026-01-01T00:00:01Z".to_string(),
+        })
+        .unwrap();
+    assert_eq!(store.get_focus().unwrap(), None);
+
+    // Direct visual-only presentation leaves Focus and Attention Queue untouched.
+    runtime.present_agent_visual("a2").await.unwrap();
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec!["a2".to_string()]
+    );
+    assert_eq!(store.get_focus().unwrap(), None);
+    assert_eq!(store.list_attention().unwrap().len(), 2);
+    backend.presented_agent_ids.lock().unwrap().clear();
+
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "On regarde al".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "pha puis alpha encore, gamma est archive, ensuite BE".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "TA et Alpha.".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "On regarde alpha puis alpha encore, gamma est archive, ensuite BETA et Alpha."
+            .to_string(),
+    });
+
+    wait_for("ordered visual agent switches", || {
+        *backend.presented_agent_ids.lock().unwrap()
+            == vec!["a1".to_string(), "a2".to_string(), "a1".to_string()]
+    })
+    .await;
+
+    assert_eq!(store.get_focus().unwrap(), None);
+    assert_eq!(store.list_attention().unwrap().len(), 2);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_visual_focus_enforces_word_boundaries_longest_match_and_end_flush() {
+    let (runtime, store, backend) = test_runtime_with_fake_backend();
+    let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+    a1.pid = 2101;
+    let mut a2 = sample_agent("a2", "Alpha-API", AgentStatus::NeedsInput);
+    a2.pid = 2102;
+    store.upsert_agent(&a1).unwrap();
+    store.upsert_agent(&a2).unwrap();
+
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // Non-word-boundary mentions ("alpha2", "superalpha") must be ignored;
+    // "alpha-api" must beat "alpha"; trailing "Alpha" with no punctuation flushes on completion.
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "Ignore alpha2 and superalpha, check alpha-api, then ".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "Alpha".to_string(),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        *backend.presented_agent_ids.lock().unwrap(),
+        vec!["a2".to_string()],
+        "trailing Alpha without delimiter must wait for more text or completion"
+    );
+
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Ignore alpha2 and superalpha, check alpha-api, then Alpha".to_string(),
+    });
+    wait_for("trailing Alpha flushed on completion", || {
+        *backend.presented_agent_ids.lock().unwrap() == vec!["a2".to_string(), "a1".to_string()]
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap(), None);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_delays_visual_focus_switch_by_remaining_playback_buffer() {
+    let (runtime, store, backend) = test_runtime_with_fake_backend();
+    let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+    a1.pid = 2201;
+    store.upsert_agent(&a1).unwrap();
+
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let ring = harness.playback_ring().clone();
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // 250ms of 48kHz audio sitting in local playback buffer.
+    ring.push(&vec![0.1_f32; 48_000 / 4]);
+    assert!(ring.buffered_ms() >= 240);
+
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "Alpha est pret. ".to_string(),
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        backend.presented_agent_ids.lock().unwrap().is_empty(),
+        "visual switch must wait for remaining playback buffer duration"
+    );
+
+    wait_for("delayed visual switch fires after buffer duration", || {
+        *backend.presented_agent_ids.lock().unwrap() == vec!["a1".to_string()]
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap(), None);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_cancels_pending_visual_focus_on_barge_in_disconnect_and_sleep() {
+    // 1) Barge-in (SpeechStarted)
+    {
+        let (runtime, store, backend) = test_runtime_with_fake_backend();
+        let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+        a1.pid = 2301;
+        store.upsert_agent(&a1).unwrap();
+        let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+        let (model, state) =
+            FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+        let harness = OrchestratorHarness::new(
+            runtime.clone(),
+            registry,
+            make_models(model.clone()),
+            Arc::new(UltraBriefBilingualProfile),
+            HarnessConfig {
+                initial_provider: VoiceProvider::Openai,
+                idle_sleep_ms: 60_000,
+                idle_check_interval: Duration::from_millis(50),
+                auto_connect: true,
+                enable_audio_io: false,
+            },
+        );
+        let ring = harness.playback_ring().clone();
+        let handle = harness.spawn_with_audio(None, false);
+        wait_for("connect", || {
+            !state.lock().unwrap().connect_calls.is_empty()
+        })
+        .await;
+
+        ring.push(&vec![0.1_f32; 48_000 / 4]); // 250ms
+        model.emit(ModelEvent::AssistantTranscriptDelta {
+            delta: "Alpha est pret. ".to_string(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        model.emit(ModelEvent::SpeechStarted);
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            backend.presented_agent_ids.lock().unwrap().is_empty(),
+            "SpeechStarted must cancel pending visual focus switch"
+        );
+        assert_eq!(store.get_focus().unwrap(), None);
+        handle.shutdown().await;
+    }
+
+    // 2) Disconnect
+    {
+        let (runtime, store, backend) = test_runtime_with_fake_backend();
+        let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+        a1.pid = 2302;
+        store.upsert_agent(&a1).unwrap();
+        let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+        let (model, state) =
+            FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+        let harness = OrchestratorHarness::new(
+            runtime.clone(),
+            registry,
+            make_models(model.clone()),
+            Arc::new(UltraBriefBilingualProfile),
+            HarnessConfig {
+                initial_provider: VoiceProvider::Openai,
+                idle_sleep_ms: 60_000,
+                idle_check_interval: Duration::from_millis(50),
+                auto_connect: true,
+                enable_audio_io: false,
+            },
+        );
+        let ring = harness.playback_ring().clone();
+        let handle = harness.spawn_with_audio(None, false);
+        wait_for("connect", || {
+            !state.lock().unwrap().connect_calls.is_empty()
+        })
+        .await;
+
+        ring.push(&vec![0.1_f32; 48_000 / 4]); // 250ms
+        model.emit(ModelEvent::AssistantTranscriptDelta {
+            delta: "Alpha est pret. ".to_string(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        model.emit(ModelEvent::Disconnected {
+            provider: VoiceProvider::Openai,
+            reason: "dropped".to_string(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            backend.presented_agent_ids.lock().unwrap().is_empty(),
+            "Disconnected must cancel pending visual focus switch"
+        );
+        handle.shutdown().await;
+    }
+
+    // 3) Standby sleep
+    {
+        let (runtime, store, backend) = test_runtime_with_fake_backend();
+        let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+        a1.pid = 2303;
+        store.upsert_agent(&a1).unwrap();
+        let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+        let (model, state) =
+            FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+        let harness = OrchestratorHarness::new(
+            runtime.clone(),
+            registry,
+            make_models(model.clone()),
+            Arc::new(UltraBriefBilingualProfile),
+            HarnessConfig {
+                initial_provider: VoiceProvider::Openai,
+                idle_sleep_ms: 80,
+                idle_check_interval: Duration::from_millis(20),
+                auto_connect: true,
+                enable_audio_io: false,
+            },
+        );
+        let mut events = harness.subscribe_events();
+        let ring = harness.playback_ring().clone();
+        let handle = harness.spawn_with_audio(None, false);
+        wait_for("connect", || {
+            !state.lock().unwrap().connect_calls.is_empty()
+        })
+        .await;
+
+        ring.push(&vec![0.1_f32; 48_000 / 4]); // 250ms
+        model.emit(ModelEvent::AssistantTranscriptDelta {
+            delta: "Alpha est pret. ".to_string(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Disabling voice enters standby via `sleep()`, which must cancel pending visual switches.
+        let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+        wait_for("entered standby sleep", || {
+            matches!(
+                events.try_recv(),
+                Ok(HarnessEvent::Slept { .. })
+            )
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            backend.presented_agent_ids.lock().unwrap().is_empty(),
+            "standby sleep must cancel pending visual focus switch"
+        );
+        handle.shutdown().await;
+    }
+}
