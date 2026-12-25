@@ -123,6 +123,22 @@ fn is_window_not_found_output(output: &str) -> bool {
     lower.contains("window not found") || lower.contains("no such window")
 }
 
+pub fn check_dispatch_response(stdout: &str) -> Result<(), CompositorError> {
+    let trimmed = stdout.trim();
+    if trimmed.eq_ignore_ascii_case("ok") {
+        return Ok(());
+    }
+    if trimmed.is_empty() {
+        return Err(CompositorError::CommandFailed(
+            "empty dispatch response".to_string(),
+        ));
+    }
+    if is_window_not_found_output(trimmed) {
+        return Err(CompositorError::WindowNotFound(trimmed.to_string()));
+    }
+    Err(CompositorError::CommandFailed(trimmed.to_string()))
+}
+
 /// Real `CompositorControl` implementation backed by `hyprctl` with timeouts.
 #[derive(Debug, Clone)]
 pub struct HyprlandCompositor {
@@ -181,14 +197,7 @@ impl HyprlandCompositor {
 
     async fn dispatch_focus(&self, target: &str) -> Result<(), CompositorError> {
         let stdout = self.run_hyprctl(&["dispatch", "focuswindow", target]).await?;
-        if is_window_not_found_output(&stdout) {
-            return Err(CompositorError::WindowNotFound(stdout));
-        }
-        let lower = stdout.to_ascii_lowercase();
-        if lower.starts_with("err:") || lower.starts_with("error:") {
-            return Err(CompositorError::CommandFailed(stdout));
-        }
-        Ok(())
+        check_dispatch_response(&stdout)
     }
 }
 
@@ -219,10 +228,6 @@ impl CompositorControl for HyprlandCompositor {
     async fn switch_workspace(&self, workspace_id: i64) -> Result<(), CompositorError> {
         let id = workspace_id.to_string();
         let stdout = self.run_hyprctl(&["dispatch", "workspace", &id]).await?;
-        let lower = stdout.to_ascii_lowercase();
-        if lower.starts_with("err:") || lower.starts_with("error:") {
-            return Err(CompositorError::CommandFailed(stdout));
-        }
-        Ok(())
+        check_dispatch_response(&stdout)
     }
 }

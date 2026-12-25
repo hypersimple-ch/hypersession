@@ -26,7 +26,8 @@ pub use backend::{
 };
 pub use compositor::{
     ActiveWindow, ActiveWorkspace, CompositorControl, CompositorError, DEFAULT_HYPRCTL_TIMEOUT,
-    HyprlandCompositor, parse_active_window_json, parse_active_workspace_json,
+    HyprlandCompositor, check_dispatch_response, parse_active_window_json,
+    parse_active_workspace_json,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,

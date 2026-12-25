@@ -126,6 +126,19 @@ pub struct TuiWindowTarget {
     pub kitty_pid: Option<u32>,
 }
 
+fn find_focused_non_tui_window<'a>(
+    windows: &'a [KittyWindowInfo],
+    tui_socket: &str,
+    tui_window_id: u64,
+) -> Option<&'a KittyWindowInfo> {
+    let is_non_tui =
+        |w: &&KittyWindowInfo| !(w.socket == tui_socket && w.window_id == tui_window_id);
+    windows
+        .iter()
+        .find(|w| w.tab_focused && w.window_focused && is_non_tui(w))
+        .or_else(|| windows.iter().find(|w| w.is_focused && is_non_tui(w)))
+}
+
 fn parse_kitty_pid_from_socket(socket: &str) -> Option<u32> {
     let (_, tail) = socket.rsplit_once("kitty-")?;
     let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -508,19 +521,33 @@ impl KittyAgentBackend {
             let Ok(windows) = self.transport.list_windows(&sock).await else {
                 continue;
             };
-            if let Some(win) = windows
-                .iter()
-                .find(|w| {
-                    w.tab_focused
-                        && w.window_focused
-                        && !(w.socket == tui_socket && w.window_id == tui_window_id)
-                })
-                .or_else(|| {
-                    windows
-                        .iter()
-                        .find(|w| w.is_focused && !(w.socket == tui_socket && w.window_id == tui_window_id))
-                })
-            {
+            if let Some(win) = find_focused_non_tui_window(&windows, tui_socket, tui_window_id) {
+                return Some((win.socket.clone(), win.window_id));
+            }
+        }
+        None
+    }
+
+    async fn find_focused_kitty_window_across_sockets(
+        &self,
+        tui_socket: &str,
+        tui_window_id: u64,
+        cached_tui_windows: Option<&[KittyWindowInfo]>,
+    ) -> Option<(String, u64)> {
+        if let Some(wins) = cached_tui_windows
+            && let Some(win) = find_focused_non_tui_window(wins, tui_socket, tui_window_id)
+        {
+            return Some((win.socket.clone(), win.window_id));
+        }
+        let sockets = self.transport.discover_sockets().await.ok()?;
+        for sock in sockets {
+            if sock == tui_socket && cached_tui_windows.is_some() {
+                continue;
+            }
+            let Ok(windows) = self.transport.list_windows(&sock).await else {
+                continue;
+            };
+            if let Some(win) = find_focused_non_tui_window(&windows, tui_socket, tui_window_id) {
                 return Some((win.socket.clone(), win.window_id));
             }
         }
@@ -1055,12 +1082,12 @@ impl AgentBackend for KittyAgentBackend {
         let previous = if use_compositor {
             match active_window {
                 Some(win) if kitty_pid == Some(win.pid) => cached_windows.as_ref().and_then(|wins| {
-                    wins.iter()
-                        .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
-                        .map(|w| PreviousFocusTarget::KittyWindow {
+                    find_focused_non_tui_window(wins, &socket, window_id).map(|w| {
+                        PreviousFocusTarget::KittyWindow {
                             socket: w.socket.clone(),
                             window_id: w.window_id,
-                        })
+                        }
+                    })
                 }),
                 Some(win) => {
                     let kitty_target = self
@@ -1082,13 +1109,15 @@ impl AgentBackend for KittyAgentBackend {
                     }),
             }
         } else {
-            cached_windows.as_ref().and_then(|wins| {
-                wins.iter()
-                    .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
-                    .map(|w| PreviousFocusTarget::KittyWindow {
-                        socket: w.socket.clone(),
-                        window_id: w.window_id,
-                    })
+            self.find_focused_kitty_window_across_sockets(
+                &socket,
+                window_id,
+                cached_windows.as_deref(),
+            )
+            .await
+            .map(|(sock, wid)| PreviousFocusTarget::KittyWindow {
+                socket: sock,
+                window_id: wid,
             })
         };
 
