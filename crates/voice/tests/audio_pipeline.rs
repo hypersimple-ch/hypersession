@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use hypersession_voice::{
     Aec3Processor, AudioError, AudioGates, AudioIo, AudioPipeline, AudioResampler,
-    FRAME_48K_SAMPLES, INTERNAL_SAMPLE_RATE, IdleActivityTracker, LocalSpeechDetector,
-    PlaybackRingBuffer, REALTIME_SAMPLE_RATE, compute_rms, f32_to_pcm16_le,
+    DEFAULT_IDLE_SLEEP_MS, FRAME_48K_SAMPLES, INTERNAL_SAMPLE_RATE, IdleActivityTracker,
+    LocalSpeechDetector, PlaybackRingBuffer, REALTIME_SAMPLE_RATE, compute_rms, f32_to_pcm16_le,
     open_audio_with_fallback, pcm16_le_to_f32,
 };
 
@@ -266,14 +266,27 @@ fn local_speech_detector_and_idle_tracker() {
     assert!(!vad.push_frame(&speech));
     assert!(vad.push_frame(&speech));
 
+    // Adaptive threshold starts at min_rms_threshold and rises when noise floor climbs.
+    assert!((vad.current_threshold() - vad.min_rms_threshold).abs() < f32::EPSILON);
+
+    assert_eq!(DEFAULT_IDLE_SLEEP_MS, 15_000);
     let mut tracker = IdleActivityTracker::default();
-    assert_eq!(tracker.next_sleep_delay_ms(1_000, 30_000), Some(30_000));
+    assert_eq!(
+        tracker.next_sleep_delay_ms(1_000, DEFAULT_IDLE_SLEEP_MS),
+        Some(15_000)
+    );
     assert_eq!(tracker.next_sleep_delay_ms(1_000, 0), None);
     tracker.in_flight_tool_calls = 1;
     assert!(tracker.is_busy(1_000));
-    assert_eq!(tracker.next_sleep_delay_ms(1_000, 30_000), None);
+    assert_eq!(
+        tracker.next_sleep_delay_ms(1_000, DEFAULT_IDLE_SLEEP_MS),
+        None
+    );
     tracker.in_flight_tool_calls = 0;
     tracker.playback_ends_at_ms = 5_000;
-    assert_eq!(tracker.next_sleep_delay_ms(1_000, 30_000), Some(34_000));
+    assert_eq!(
+        tracker.next_sleep_delay_ms(1_000, DEFAULT_IDLE_SLEEP_MS),
+        Some(19_000)
+    );
 }
 
