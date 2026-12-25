@@ -28,6 +28,8 @@ use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
 const HARNESS_EVENT_CAPACITY: usize = 128;
+const AWAITING_TOOL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const DISPATCH_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
@@ -114,10 +116,44 @@ struct ToolCompletion {
     call_id: String,
     name: String,
     arguments: Value,
+    dispatched_message: Option<String>,
     output: Value,
     cancelled: bool,
     transcript_watermark: Option<TranscriptWatermark>,
     clear_transcript_on_error: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RecentDispatch {
+    agent_id: String,
+    mode: String,
+    raw_message_norm: String,
+    dispatched_message_norm: String,
+    output: Value,
+    recorded_at: Instant,
+}
+
+fn normalize_dispatch_message(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '…'))
+        .trim()
+        .to_lowercase()
+}
+
+fn has_structured_question_args(args: &Value) -> bool {
+    args.get("option").is_some_and(|v| !v.is_null())
+        || args.get("options").is_some_and(|v| !v.is_null())
+        || args.get("answers").is_some_and(|v| !v.is_null())
+}
+
+fn dispatch_mode_str(args: &Value) -> &str {
+    args.get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("steer")
 }
 
 enum ToolTranscriptPlan {
@@ -184,6 +220,7 @@ fn send_cancelled_completion(
         call_id,
         name,
         arguments,
+        dispatched_message: None,
         output: Value::Null,
         cancelled: true,
         transcript_watermark: None,
@@ -723,6 +760,8 @@ pub struct OrchestratorHarness {
     session_resumed: bool,
     compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
+    awaiting_tool_response_since: Option<Instant>,
+    last_dispatch: Option<RecentDispatch>,
     transcript_buffer: TranscriptBuffer,
     visual_focus_follower: VisualFocusFollower,
     pending_visual_switches: VecDeque<PendingVisualSwitch>,
@@ -770,6 +809,8 @@ impl OrchestratorHarness {
             session_resumed: false,
             compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
+            awaiting_tool_response_since: None,
+            last_dispatch: None,
             transcript_buffer: TranscriptBuffer::default(),
             visual_focus_follower: VisualFocusFollower::default(),
             pending_visual_switches: VecDeque::new(),
@@ -851,6 +892,18 @@ impl OrchestratorHarness {
         }
     }
 
+    fn is_awaiting_tool_response(&mut self) -> bool {
+        let Some(since) = self.awaiting_tool_response_since else {
+            return false;
+        };
+        if since.elapsed() >= AWAITING_TOOL_RESPONSE_TIMEOUT {
+            self.awaiting_tool_response_since = None;
+            false
+        } else {
+            true
+        }
+    }
+
     fn is_voice_idle(&mut self) -> bool {
         let now = self.now_ms();
         self.sync_playback_ends_at(now);
@@ -858,7 +911,41 @@ impl OrchestratorHarness {
             && !self.activity.assistant_responding
             && !self.activity.output_audio_playing
             && self.in_flight_tools.is_empty()
+            && !self.is_awaiting_tool_response()
             && self.activity.playback_ends_at_ms <= now
+    }
+
+    fn match_duplicate_dispatch(&mut self, arguments: &Value) -> Option<(String, Value)> {
+        if self.transcript_buffer.has_user_speech() || has_structured_question_args(arguments) {
+            return None;
+        }
+        let raw_message = arguments.get("message").and_then(Value::as_str)?;
+        let norm = normalize_dispatch_message(raw_message);
+        if norm.is_empty() {
+            return None;
+        }
+        let recent = self.last_dispatch.as_ref()?;
+        if recent.recorded_at.elapsed() > DISPATCH_DEDUP_WINDOW {
+            self.last_dispatch = None;
+            return None;
+        }
+        let mode = dispatch_mode_str(arguments);
+        if mode != recent.mode {
+            return None;
+        }
+        let agent_arg = arguments.get("agent").and_then(Value::as_str);
+        let resolved_id = self.runtime.find_target_agent(agent_arg).map(|a| a.id);
+        if resolved_id.as_deref() != Some(recent.agent_id.as_str()) {
+            return None;
+        }
+        if norm != recent.raw_message_norm && norm != recent.dispatched_message_norm {
+            return None;
+        }
+        let mut output = recent.output.clone();
+        if let Some(obj) = output.as_object_mut() {
+            obj.insert("already_dispatched".to_string(), Value::Bool(true));
+        }
+        Some((recent.agent_id.clone(), output))
     }
 
     fn sync_voice_state_to_runtime(&self) {
@@ -922,6 +1009,7 @@ impl OrchestratorHarness {
         self.last_synced_instructions = cfg.instructions;
         self.pending_tools_sync = false;
         self.pending_instructions_sync = false;
+        self.awaiting_tool_response_since = None;
         self.session_resumed = resumed;
         self.session = Some(session);
         self.has_ever_connected = true;
@@ -1048,6 +1136,8 @@ impl OrchestratorHarness {
         self.last_synced_instructions.clear();
         self.session_resumed = false;
         self.standby.clear_audio();
+        self.awaiting_tool_response_since = None;
+        self.last_dispatch = None;
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
@@ -1296,6 +1386,8 @@ impl OrchestratorHarness {
             self.last_runtime_provider = st.provider;
             let next = st.provider;
             self.provider = next;
+            self.awaiting_tool_response_since = None;
+            self.last_dispatch = None;
             self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
@@ -1511,6 +1603,9 @@ impl OrchestratorHarness {
         self.mark_active();
 
         if was_cancelled {
+            if done.name == "dispatch_to_agent" {
+                self.last_dispatch = None;
+            }
             self.emit_event(HarnessEvent::ToolCancelled {
                 call_id: done.call_id,
                 name: done.name,
@@ -1519,6 +1614,34 @@ impl OrchestratorHarness {
         }
 
         let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
+        if done.name == "dispatch_to_agent" {
+            if ok
+                && !has_structured_question_args(&done.arguments)
+                && let Some(raw_msg) = done.arguments.get("message").and_then(Value::as_str)
+                && let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str)
+            {
+                let raw_message_norm = normalize_dispatch_message(raw_msg);
+                let dispatched_message_norm = done
+                    .dispatched_message
+                    .as_deref()
+                    .map(normalize_dispatch_message)
+                    .unwrap_or_else(|| raw_message_norm.clone());
+                if !raw_message_norm.is_empty() || !dispatched_message_norm.is_empty() {
+                    self.last_dispatch = Some(RecentDispatch {
+                        agent_id: agent_id.to_string(),
+                        mode: dispatch_mode_str(&done.arguments).to_string(),
+                        raw_message_norm,
+                        dispatched_message_norm,
+                        output: done.output.clone(),
+                        recorded_at: Instant::now(),
+                    });
+                } else {
+                    self.last_dispatch = None;
+                }
+            } else {
+                self.last_dispatch = None;
+            }
+        }
         if (ok || done.clear_transcript_on_error)
             && let Some(wm) = done.transcript_watermark
         {
@@ -1544,12 +1667,18 @@ impl OrchestratorHarness {
             ok,
         });
 
-        if let Some(session) = self.session.as_mut()
-            && let Err(err) = session
+        if let Some(session) = self.session.as_mut() {
+            match session
                 .send_tool_output(&done.call_id, &done.name, &done.output)
                 .await
-        {
-            warn!(%err, tool = %done.name, "failed to send tool output to session");
+            {
+                Ok(()) => {
+                    self.awaiting_tool_response_since = Some(Instant::now());
+                }
+                Err(err) => {
+                    warn!(%err, tool = %done.name, "failed to send tool output to session");
+                }
+            }
         }
         self.maybe_flush_pending_tools_sync().await;
         self.maybe_flush_pending_instructions_sync().await;
@@ -1574,6 +1703,8 @@ impl OrchestratorHarness {
             ModelEvent::Disconnected { .. } => {
                 self.session = None;
                 self.pending_tools_sync = false;
+                self.awaiting_tool_response_since = None;
+                self.last_dispatch = None;
                 self.cancel_all_in_flight_tools();
                 self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
@@ -1584,6 +1715,8 @@ impl OrchestratorHarness {
                 // Barge-in playback flush.
                 self.playback_ring.flush();
                 self.cancel_pending_visual_switches();
+                self.awaiting_tool_response_since = None;
+                self.last_dispatch = None;
                 self.activity.user_speaking = true;
                 self.activity.output_audio_playing = false;
                 self.activity.playback_ends_at_ms = 0;
@@ -1601,6 +1734,9 @@ impl OrchestratorHarness {
             }
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
+                if !delta.trim().is_empty() {
+                    self.last_dispatch = None;
+                }
                 self.transcript_buffer.push_user_delta(&delta);
                 self.runtime.append_streaming_delta(
                     OrchestratorRole::User,
@@ -1613,6 +1749,9 @@ impl OrchestratorHarness {
                 transcript,
             } => {
                 self.mark_active();
+                if !transcript.trim().is_empty() {
+                    self.last_dispatch = None;
+                }
                 self.transcript_buffer.complete_user_turn(&transcript);
                 self.runtime
                     .finish_streaming_message(OrchestratorRole::User, item_id.as_deref());
@@ -1621,11 +1760,13 @@ impl OrchestratorHarness {
                 }
             }
             ModelEvent::AssistantResponseStarted => {
+                self.awaiting_tool_response_since = None;
                 self.activity.assistant_responding = true;
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
             }
             ModelEvent::AssistantAudioDelta { pcm16_24k } => {
+                self.awaiting_tool_response_since = None;
                 self.activity.assistant_responding = true;
                 self.activity.output_audio_playing = true;
                 let now = self.now_ms();
@@ -1682,6 +1823,36 @@ impl OrchestratorHarness {
                 self.mark_active();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
+                if name == "dispatch_to_agent"
+                    && let Some((agent_id, dedup_output)) =
+                        self.match_duplicate_dispatch(&arguments)
+                {
+                    info!(
+                        call_id = %call_id,
+                        tool = %name,
+                        agent_id = %agent_id,
+                        "deduplicated duplicate dispatch_to_agent tool call without new user speech"
+                    );
+                    self.emit_event(HarnessEvent::ToolCompleted {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        ok: true,
+                    });
+                    if let Some(session) = self.session.as_mut() {
+                        match session
+                            .send_tool_output(&call_id, &name, &dedup_output)
+                            .await
+                        {
+                            Ok(()) => {
+                                self.awaiting_tool_response_since = Some(Instant::now());
+                            }
+                            Err(err) => {
+                                warn!(%err, tool = %name, "failed to send deduplicated tool output to session");
+                            }
+                        }
+                    }
+                    return;
+                }
                 if name == "call_skill"
                     && !has_non_empty_str_arg(&arguments, "prompt")
                     && let Some(obj) = arguments.as_object_mut()
@@ -1815,6 +1986,14 @@ impl OrchestratorHarness {
                             (Some(watermark), false)
                         }
                     };
+                    let dispatched_message = if name_task == "dispatch_to_agent" {
+                        arguments
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
                     let output = registry.execute(&name_task, arguments, ctx).await;
                     let _ = done_tx.send(true);
                     let cancelled = *cancel_rx_check.borrow();
@@ -1822,6 +2001,7 @@ impl OrchestratorHarness {
                         call_id: call_id_task,
                         name: name_task,
                         arguments: args_for_log,
+                        dispatched_message,
                         output,
                         cancelled,
                         transcript_watermark,
@@ -1849,6 +2029,7 @@ impl OrchestratorHarness {
                 }
             }
             ModelEvent::TurnBoundary { .. } => {
+                self.awaiting_tool_response_since = None;
                 self.activity.assistant_responding = false;
                 self.activity.output_audio_playing = false;
                 self.mark_active();
@@ -1878,6 +2059,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::Error { message } => {
                 warn!(%message, "RealtimeSession reported error");
+                self.awaiting_tool_response_since = None;
                 self.cancel_pending_visual_switches();
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Error);

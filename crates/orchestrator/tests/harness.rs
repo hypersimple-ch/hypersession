@@ -1176,8 +1176,25 @@ async fn harness_defers_tool_registry_update_until_in_flight_tool_completes() {
     assert_eq!(state.lock().unwrap().connect_calls.len(), 1);
     assert!(!was_cancelled.load(Ordering::SeqCst));
 
-    // Release tool -> once completed, deferred reconnect flushes.
+    // Release tool -> output is sent, but reconnect stays deferred until post-tool TurnBoundary.
     release.notify_one();
+    wait_for("tool output sent for blocking tool", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-block")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.lock().unwrap().connect_calls.len(), 1);
+    assert!(!was_cancelled.load(Ordering::SeqCst));
+
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Gemini,
+        response_id: None,
+    });
     wait_for("deferred reconnect after tool completion", || {
         state.lock().unwrap().connect_calls.len() == 2
     })
@@ -5169,6 +5186,189 @@ async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
     );
     assert!(runtime.status().voice_enabled);
     assert!(!runtime.status().muted);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_defers_instruction_refresh_until_turn_boundary_after_tool_output() {
+    let (url, _captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body("Tu peux regarder dans les logs."),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Dis-lui de regarder dans les logs.".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let updates_before = state.lock().unwrap().update_calls.len();
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-defer-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Tu peux aussi regarder dans les logs." }),
+    });
+
+    wait_for("tool output sent", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-defer-1")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 1);
+
+    // Without TurnBoundary or assistant audio, no mid-turn instruction refresh should fire.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.lock().unwrap().update_calls.len(),
+        updates_before,
+        "must not send contextUpdate/update_session while awaiting post-tool model reply"
+    );
+
+    // Once TurnBoundary arrives, the deferred instruction refresh flushes cleanly.
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r-defer-1".into()),
+    });
+    wait_for("deferred instruction refresh after turn boundary", || {
+        state.lock().unwrap().update_calls.len() == updates_before + 1
+    })
+    .await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_deduplicates_repeated_dispatch_without_new_user_speech_and_allows_repeat_after_speech() {
+    let refined = "Tu peux regarder dans les logs.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+    ])
+    .await;
+
+    let (_runtime, store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Dis-lui aussi que tu peux regarder dans les logs.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dup-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Tu peux aussi regarder dans les logs." }),
+    });
+
+    wait_for("first dispatch output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dup-1")
+    })
+    .await;
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].message, refined);
+    }
+
+    // Duplicate call without any new user speech must be deduplicated idempotently.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dup-2".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Tu peux aussi regarder dans les logs." }),
+    });
+
+    wait_for("deduplicated second dispatch output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dup-2")
+    })
+    .await;
+    {
+        let outputs = state.lock().unwrap().sent_tool_outputs.clone();
+        let (_, tool_name, second_out) = outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-dup-2")
+            .expect("second tool output present");
+        assert_eq!(tool_name, "dispatch_to_agent");
+        assert_eq!(second_out.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            second_out
+                .get("already_dispatched")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+    assert_eq!(
+        backend.dispatches.lock().unwrap().len(),
+        1,
+        "duplicate dispatch without new user speech must not reach the agent terminal"
+    );
+    let tool_logs: Vec<String> = store
+        .list_orchestrator_messages(20)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == OrchestratorRole::Tool)
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(
+        tool_logs,
+        vec!["dispatch_to_agent(Nav): ok".to_string()],
+        "deduplicated dispatch must not persist a duplicate tool log row"
+    );
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // New user speech clears deduplication and allows repeating the same dispatch.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Redemande-lui de regarder dans les logs.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dup-3".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Tu peux aussi regarder dans les logs." }),
+    });
+
+    wait_for("third dispatch output after new speech", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dup-3")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().len(),
+        2,
+        "new user speech must clear dedup and allow dispatching again"
+    );
 
     handle.shutdown().await;
 }

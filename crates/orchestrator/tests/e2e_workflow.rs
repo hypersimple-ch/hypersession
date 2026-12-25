@@ -621,6 +621,10 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
             >= 11
     })
     .await;
+    backend.send_ws_event(json!({
+        "type": "response.done",
+        "response": { "id": "resp-c12" }
+    }));
 
     // Pull-based silent context sync: focused keyboard-initiated completion refreshes
     // session.update instructions silently WITHOUT injecting synthetic user prompts
