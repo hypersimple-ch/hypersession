@@ -32,6 +32,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 pub mod dispatch;
+mod identity;
 pub mod questions;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
@@ -583,27 +584,40 @@ impl DaemonRuntime {
     /// - reattaches `Interrupted` Agents in place when relaunched with the same `(cli, session_id)`
     /// - NEVER alters Orchestrator Focus when external window focus changes manually
     pub async fn reconcile_agents(&self) -> Result<ReconcileReport, DaemonError> {
-        let all_agents = self.store.list_agents(true)?;
-        let mut existing = Vec::new();
-        let mut interrupted_agents = Vec::new();
-        let mut archived_agents = Vec::new();
-        for w in all_agents {
-            match w.status {
-                AgentStatus::Archived => archived_agents.push(w),
-                AgentStatus::Interrupted => interrupted_agents.push(w),
-                _ => existing.push(w),
-            }
-        }
+        let existing: Vec<Agent> = self
+            .store
+            .list_agents(false)?
+            .into_iter()
+            .filter(|w| w.status.is_live())
+            .collect();
+        let pre_liveness_handles: std::collections::HashMap<String, identity::LiveHandleSnapshot> =
+            existing
+                .iter()
+                .map(|w| (w.id.clone(), identity::LiveHandleSnapshot::from_agent(w)))
+                .collect();
         let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
         let mut report = ReconcileReport::default();
 
+        // Re-read fresh state after the async discovery call so concurrent mutations
+        // (e.g. `archive_agent`, `create_agent`, `Registered`, `TurnCompleted`) are preserved.
+        let fresh_all = self.store.list_agents(true)?;
+        let (mut fresh_existing, mut fresh_interrupted, fresh_archived) =
+            identity::partition_agents_by_lifecycle(fresh_all);
+        let mut matched_live_ids = std::collections::HashSet::new();
+
         // Adopt, reattach, or update discovered agents.
         for item in &liveness.discovered {
-            if let Some(current) = find_matching_live_agent(&existing, item) {
-                let mut next = current.clone();
-                let mut dirty = false;
-
+            let id = identity::AgentIdentity::from_discovered(item);
+            if let Some(idx) = identity::find_matching_live_idx(&fresh_existing, &id) {
+                matched_live_ids.insert(fresh_existing[idx].id.clone());
+                let mut next = fresh_existing[idx].clone();
+                let mut dirty = identity::promote_live_identity(
+                    &mut next,
+                    item.pid,
+                    item.proc_start_time,
+                    &self.events,
+                );
                 if next.kitty_socket != item.kitty_socket {
                     next.kitty_socket = item.kitty_socket.clone();
                     dirty = true;
@@ -620,11 +634,7 @@ impl DaemonRuntime {
                     next.session_name = item.session_name.clone();
                     dirty = true;
                 }
-                if next.proc_start_time.is_none() && item.proc_start_time.is_some() {
-                    next.proc_start_time = item.proc_start_time;
-                    dirty = true;
-                }
-                if next.name != item.name && current.adopted {
+                if next.name != item.name && next.adopted {
                     next.name = item.name.clone();
                     dirty = true;
                 }
@@ -642,11 +652,13 @@ impl DaemonRuntime {
 
                 if dirty {
                     next.updated_at = now.clone();
-                    self.store.upsert_agent(&next)?;
-                    report.updated.push(next.id);
+                    if self.store.transition_live_agent(&next)? {
+                        fresh_existing[idx] = next.clone();
+                        report.updated.push(next.id);
+                    }
                 }
-            } else if let Some(idx) = find_matching_interrupted_agent(&interrupted_agents, item) {
-                let mut next = interrupted_agents.remove(idx);
+            } else if let Some(idx) = find_matching_interrupted_agent(&fresh_interrupted, item) {
+                let mut next = fresh_interrupted.remove(idx);
                 next.pid = item.pid;
                 next.proc_start_time = item.proc_start_time;
                 next.kitty_socket = item.kitty_socket.clone();
@@ -661,9 +673,13 @@ impl DaemonRuntime {
                 next.previous_status = None;
                 next.pending_question = None;
                 next.updated_at = now.clone();
-                self.store.upsert_agent(&next)?;
+                if !self.store.reattach_interrupted_agent(&next)? {
+                    continue;
+                }
+                matched_live_ids.insert(next.id.clone());
+                fresh_existing.push(next.clone());
                 report.reattached.push(next.id);
-            } else if matches_archived_agent(&archived_agents, item) {
+            } else if identity::matches_archived(&fresh_archived, &id) {
                 continue;
             } else {
                 let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
@@ -699,6 +715,8 @@ impl DaemonRuntime {
                     updated_at: now.clone(),
                 };
                 self.store.upsert_agent(&agent)?;
+                matched_live_ids.insert(id.clone());
+                fresh_existing.push(agent);
                 report.adopted.push(id);
             }
         }
@@ -715,14 +733,36 @@ impl DaemonRuntime {
             .map(String::as_str)
             .collect();
         for current in &existing {
-            if clean_set.contains(current.id.as_str()) {
-                let mut archived = current.clone();
-                events::mark_agent_archived(&self.store, &mut archived, &now)?;
-                report.archived.push(archived.id);
-            } else if dead_set.contains(current.id.as_str()) {
-                let mut interrupted = current.clone();
-                events::mark_agent_interrupted(&self.store, &mut interrupted, &now)?;
-                report.interrupted.push(interrupted.id);
+            if matched_live_ids.contains(&current.id) {
+                continue;
+            }
+            let is_clean = clean_set.contains(current.id.as_str());
+            let is_dead = dead_set.contains(current.id.as_str());
+            if !is_clean && !is_dead {
+                continue;
+            }
+            let Some(mut fresh) = self.store.get_agent(&current.id)? else {
+                continue;
+            };
+            if !fresh.status.is_live() {
+                continue;
+            }
+            if pre_liveness_handles.get(&current.id)
+                != Some(&identity::LiveHandleSnapshot::from_agent(&fresh))
+            {
+                continue;
+            }
+            if is_clean {
+                self.bump_turn_generation(&fresh.id);
+                self.events.take_turn_source(fresh.cli, fresh.pid, None);
+                events::mark_agent_archived(&self.store, &mut fresh, &now)?;
+                report.archived.push(fresh.id);
+            } else {
+                self.bump_turn_generation(&fresh.id);
+                self.events.take_turn_source(fresh.cli, fresh.pid, None);
+                if events::mark_agent_interrupted(&self.store, &mut fresh, &now)? {
+                    report.interrupted.push(fresh.id);
+                }
             }
         }
 
@@ -870,19 +910,6 @@ impl DaemonRuntime {
     }
 }
 
-fn find_matching_live_agent<'a>(
-    existing: &'a [Agent],
-    discovered: &DiscoveredAgent,
-) -> Option<&'a Agent> {
-    existing.iter().find(|w| {
-        w.cli == discovered.cli
-            && w.pid == discovered.pid
-            && (w.proc_start_time == discovered.proc_start_time
-                || w.proc_start_time.is_none()
-                || discovered.proc_start_time.is_none())
-    })
-}
-
 fn find_matching_interrupted_agent(
     interrupted: &[Agent],
     discovered: &DiscoveredAgent,
@@ -893,23 +920,6 @@ fn find_matching_interrupted_agent(
         .filter(|s| !s.is_empty())?;
     interrupted.iter().position(|w| {
         w.cli == discovered.cli && w.session_id.as_deref() == Some(session_id)
-    })
-}
-
-fn matches_archived_agent(archived: &[Agent], discovered: &DiscoveredAgent) -> bool {
-    archived.iter().any(|w| {
-        w.cli == discovered.cli
-            && w.pid == discovered.pid
-            && match (w.proc_start_time, discovered.proc_start_time) {
-                (Some(a), Some(b)) => a == b,
-                _ => {
-                    (w.session_id.is_some() && w.session_id == discovered.session_id)
-                        || (w.kitty_socket.is_some()
-                            && w.kitty_socket == discovered.kitty_socket
-                            && w.kitty_window_id.is_some()
-                            && w.kitty_window_id == discovered.kitty_window_id)
-                }
-            }
     })
 }
 

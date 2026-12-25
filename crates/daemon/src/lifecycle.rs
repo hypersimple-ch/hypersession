@@ -516,19 +516,39 @@ impl DaemonRuntime {
     /// and retaining its git worktree on disk in the reusable pool.
     /// Never auto-deletes worktrees, auto-merges branches, or deletes branches.
     pub async fn archive_agent(&self, agent_id: &str, _force: bool) -> Result<Agent, DaemonError> {
-        let agent = self
+        let mut archived = self
             .store
             .get_agent(agent_id)?
             .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
 
-        if let Err(err) = self.backend.close_agent(&agent).await {
-            warn!(agent_id = %agent.id, %err, "failed to close agent surface during archive");
+        if archived.status == AgentStatus::Archived {
+            return Ok(archived);
         }
 
-        let mut archived = agent;
         let now = Utc::now().to_rfc3339();
+        self.bump_turn_generation(&archived.id);
+        self.events.take_turn_source(archived.cli, archived.pid, None);
         crate::events::mark_agent_archived(&self.store, &mut archived, &now)?;
+
+        // Also archive any pre-existing live sibling sharing the exact same (cli, kitty_socket, kitty_window_id)
+        // so closing the Kitty window cannot flip a duplicate row into `Interrupted`.
+        for mut sibling in self.store.list_agents(false)? {
+            if sibling.id != archived.id
+                && sibling.status.is_live()
+                && crate::identity::shares_live_surface(&sibling, &archived)
+            {
+                self.bump_turn_generation(&sibling.id);
+                self.events.take_turn_source(sibling.cli, sibling.pid, None);
+                crate::events::mark_agent_archived(&self.store, &mut sibling, &now)?;
+            }
+        }
+
         self.notify_changed();
+
+        if let Err(err) = self.backend.close_agent(&archived).await {
+            warn!(agent_id = %archived.id, %err, "failed to close agent surface during archive");
+        }
+
         Ok(archived)
     }
 

@@ -231,25 +231,10 @@ impl Store {
 
     pub fn upsert_agent(&self, agent: &Agent) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let pending_json = agent
-            .pending_question
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let initial_attention_since: Option<&str> =
-            if attention_reason_for_status(agent.status).is_some() {
-                Some(
-                    agent
-                        .attention_since
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&agent.updated_at),
-                )
-            } else {
-                None
-            };
-        let res = conn.execute(
+        let encoded = EncodedAgent::from_agent(agent)?;
+        let attention_since_case =
+            attention_since_case_sql("excluded.status", "agents.", "excluded.updated_at");
+        let sql = format!(
             r#"
             INSERT INTO agents (
                 id, cli, name, adopted, pid, proc_start_time,
@@ -281,21 +266,17 @@ impl Store {
                 model = excluded.model,
                 status = excluded.status,
                 previous_status = excluded.previous_status,
-                attention_since = CASE
-                    WHEN excluded.status IN ('running', 'archived') THEN NULL
-                    WHEN agents.status = excluded.status
-                         AND agents.attention_since IS NOT NULL
-                         AND TRIM(agents.attention_since) != ''
-                    THEN agents.attention_since
-                    ELSE excluded.updated_at
-                END,
+                attention_since = {attention_since_case},
                 last_summary = excluded.last_summary,
                 needs_from_user = excluded.needs_from_user,
                 pending_question_json = excluded.pending_question_json,
                 last_turn_source = excluded.last_turn_source,
                 last_cursor = excluded.last_cursor,
                 updated_at = excluded.updated_at
-            "#,
+            "#
+        );
+        conn.execute(
+            &sql,
             params![
                 agent.id,
                 agent.cli.as_str(),
@@ -307,41 +288,109 @@ impl Store {
                 agent.kitty_window_id.map(|v| v as i64),
                 agent.session_id,
                 agent.session_name,
-                agent
-                    .transcript_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                agent.repo_path.to_string_lossy().into_owned(),
-                agent
-                    .worktree_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
+                encoded.transcript_path,
+                encoded.repo_path,
+                encoded.worktree_path,
                 agent.branch_name,
                 agent.model,
                 agent.status.as_str(),
                 agent.previous_status.map(|s| s.as_str()),
-                initial_attention_since,
+                encoded.initial_attention_since,
                 agent.last_summary,
                 agent.needs_from_user,
-                pending_json,
+                encoded.pending_json,
                 agent.last_turn_source.map(|s| s.as_str()),
                 agent.last_cursor,
                 agent.created_at,
                 agent.updated_at,
             ],
+        )
+        .map(|_| ())
+        .map_err(map_agent_write_error)
+    }
+
+    /// Atomically updates an existing agent only if its current persisted status is neither
+    /// `archived` nor `interrupted`. Returns `Ok(true)` if the row was updated, or `Ok(false)`
+    /// if the row is missing or already `archived`/`interrupted`.
+    pub fn transition_live_agent(&self, agent: &Agent) -> Result<bool, StoreError> {
+        self.update_agent_where(agent, "status NOT IN ('archived', 'interrupted')")
+    }
+
+    /// Atomically reattaches an `interrupted` agent only if its current persisted status is still
+    /// `interrupted`. Returns `Ok(true)` if the row was updated, or `Ok(false)` if the row is
+    /// missing or no longer `interrupted` (e.g. concurrently archived or already reattached).
+    pub fn reattach_interrupted_agent(&self, agent: &Agent) -> Result<bool, StoreError> {
+        self.update_agent_where(agent, "status = 'interrupted'")
+    }
+
+    fn update_agent_where(
+        &self,
+        agent: &Agent,
+        status_predicate: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let encoded = EncodedAgent::from_agent(agent)?;
+        let attention_since_case = attention_since_case_sql("?16", "", "?23");
+        let sql = format!(
+            r#"
+            UPDATE agents SET
+                cli = ?2,
+                name = ?3,
+                adopted = ?4,
+                pid = ?5,
+                proc_start_time = ?6,
+                kitty_socket = ?7,
+                kitty_window_id = ?8,
+                session_id = ?9,
+                session_name = ?10,
+                transcript_path = ?11,
+                repo_path = ?12,
+                worktree_path = ?13,
+                branch_name = ?14,
+                model = ?15,
+                status = ?16,
+                previous_status = ?17,
+                attention_since = {attention_since_case},
+                last_summary = ?18,
+                needs_from_user = ?19,
+                pending_question_json = ?20,
+                last_turn_source = ?21,
+                last_cursor = ?22,
+                updated_at = ?23
+            WHERE id = ?1
+              AND {status_predicate}
+            "#
         );
-        match res {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, msg))
-                if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-                    && msg
-                        .as_deref()
-                        .is_some_and(|m| m.contains("agents.cli") || m.contains("idx_agents_live_unique")) =>
-            {
-                Err(StoreError::DuplicateLiveAgent)
-            }
-            Err(err) => Err(StoreError::Sqlite(err)),
-        }
+        conn.execute(
+            &sql,
+            params![
+                agent.id,
+                agent.cli.as_str(),
+                agent.name,
+                i64::from(agent.adopted),
+                i64::from(agent.pid),
+                agent.proc_start_time.map(|v| v as i64),
+                agent.kitty_socket,
+                agent.kitty_window_id.map(|v| v as i64),
+                agent.session_id,
+                agent.session_name,
+                encoded.transcript_path,
+                encoded.repo_path,
+                encoded.worktree_path,
+                agent.branch_name,
+                agent.model,
+                agent.status.as_str(),
+                agent.previous_status.map(|s| s.as_str()),
+                agent.last_summary,
+                agent.needs_from_user,
+                encoded.pending_json,
+                agent.last_turn_source.map(|s| s.as_str()),
+                agent.last_cursor,
+                agent.updated_at,
+            ],
+        )
+        .map(|changed| changed > 0)
+        .map_err(map_agent_write_error)
     }
 
     pub fn get_agent(&self, id: &str) -> Result<Option<Agent>, StoreError> {
@@ -944,4 +993,78 @@ fn collect_orchestrator_messages(
         });
     }
     Ok(out)
+}
+
+struct EncodedAgent<'a> {
+    transcript_path: Option<String>,
+    repo_path: String,
+    worktree_path: Option<String>,
+    initial_attention_since: Option<&'a str>,
+    pending_json: Option<String>,
+}
+
+impl<'a> EncodedAgent<'a> {
+    fn from_agent(agent: &'a Agent) -> Result<Self, StoreError> {
+        let pending_json = agent
+            .pending_question
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let initial_attention_since = if attention_reason_for_status(agent.status).is_some() {
+            Some(
+                agent
+                    .attention_since
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&agent.updated_at),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            transcript_path: agent
+                .transcript_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            repo_path: agent.repo_path.to_string_lossy().into_owned(),
+            worktree_path: agent
+                .worktree_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            initial_attention_since,
+            pending_json,
+        })
+    }
+}
+
+fn attention_since_case_sql(
+    new_status: &str,
+    existing_prefix: &str,
+    new_updated_at: &str,
+) -> String {
+    format!(
+        "CASE
+            WHEN {new_status} IN ('running', 'archived') THEN NULL
+            WHEN {existing_prefix}status = {new_status}
+                 AND {existing_prefix}attention_since IS NOT NULL
+                 AND TRIM({existing_prefix}attention_since) != ''
+            THEN {existing_prefix}attention_since
+            ELSE {new_updated_at}
+        END"
+    )
+}
+
+fn map_agent_write_error(err: rusqlite::Error) -> StoreError {
+    match err {
+        rusqlite::Error::SqliteFailure(sqlite_err, msg)
+            if sqlite_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg
+                    .as_deref()
+                    .is_some_and(|m| m.contains("agents.cli") || m.contains("idx_agents_live_unique")) =>
+        {
+            StoreError::DuplicateLiveAgent
+        }
+        other => StoreError::Sqlite(other),
+    }
 }

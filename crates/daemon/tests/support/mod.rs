@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use hypersession_core::{DispatchMode, PendingQuestion, Agent};
 use hypersession_terminal::{
@@ -30,6 +32,9 @@ pub struct AnswerCall {
     pub answer: String,
 }
 
+pub type CloseHook =
+    Arc<dyn Fn(Agent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 #[derive(Default)]
 pub struct FakeAgentBackend {
     pub discovered: Mutex<Vec<DiscoveredAgent>>,
@@ -52,6 +57,9 @@ pub struct FakeAgentBackend {
     pub screens: Mutex<VecDeque<String>>,
     pub fallback_answer_mode: Mutex<bool>,
     pub answer_results: Mutex<VecDeque<AnswerQuestionResult>>,
+    pub on_close: Mutex<Option<CloseHook>>,
+    pub reconcile_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub reconcile_release: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 #[allow(dead_code)]
@@ -83,6 +91,14 @@ impl AgentBackend for FakeAgentBackend {
         &self,
         _existing: &[Agent],
     ) -> Result<AgentLivenessReport, TransportError> {
+        let entered = self.reconcile_entered.lock().unwrap().clone();
+        let release = self.reconcile_release.lock().unwrap().clone();
+        if let Some(entered) = entered {
+            entered.notify_one();
+        }
+        if let Some(release) = release {
+            release.notified().await;
+        }
         Ok(AgentLivenessReport {
             discovered: self.discovered.lock().unwrap().clone(),
             dead_agent_ids: self.dead_agent_ids.lock().unwrap().clone(),
@@ -280,6 +296,10 @@ impl AgentBackend for FakeAgentBackend {
             .lock()
             .unwrap()
             .push(agent.id.clone());
+        let hook = self.on_close.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(agent.clone()).await;
+        }
         Ok(())
     }
 

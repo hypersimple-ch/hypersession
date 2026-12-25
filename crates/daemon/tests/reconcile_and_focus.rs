@@ -934,3 +934,543 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
     assert_eq!(i_run.status, AgentStatus::Running);
     assert_eq!(i_run.attention_since, None);
 }
+
+#[tokio::test]
+async fn registered_event_promotes_spawned_wrapper_pid_by_kitty_window_without_duplicating() {
+    use hypersession_core::{AgentEvent, TurnSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let mut spawned = support::sample_agent("agy-milou", AgentCli::Agy, 5100);
+    spawned.name = "Milou".into();
+    spawned.adopted = false;
+    spawned.proc_start_time = Some(1111);
+    spawned.kitty_socket = Some("unix:/tmp/k1".into());
+    spawned.kitty_window_id = Some(53);
+    spawned.status = AgentStatus::Running;
+    store.upsert_agent(&spawned).unwrap();
+    runtime.record_turn_source(AgentCli::Agy, 5100, TurnSource::Voice);
+
+    // Child agy process registers on the same Kitty window with its real PID, replacing wrapper proc_start_time.
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
+            pid: 5199,
+            proc_start_time: Some(9001),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(53),
+            session_id: Some("sess-milou".into()),
+            title: Some("Debug interrupted agent TUI status".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let live = store.list_agents(false).unwrap();
+    assert_eq!(live.len(), 1);
+    let promoted = &live[0];
+    assert_eq!(promoted.id, "agy-milou");
+    assert!(!promoted.adopted);
+    assert_eq!(promoted.name, "Milou");
+    assert_eq!(promoted.pid, 5199);
+    assert_eq!(promoted.proc_start_time, Some(9001));
+    assert_eq!(
+        promoted.session_name.as_deref(),
+        Some("Debug interrupted agent TUI status")
+    );
+
+    // Window fallback matching the same PID with a new proc_start_time replaces the stale Some(...) value.
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
+            pid: 5199,
+            proc_start_time: Some(9555),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(53),
+            session_id: Some("sess-milou".into()),
+            title: Some("Debug interrupted agent TUI status".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+    let refreshed = store.get_agent("agy-milou").unwrap().unwrap();
+    assert_eq!(refreshed.pid, 5199);
+    assert_eq!(refreshed.proc_start_time, Some(9555));
+
+    // Promoting to a child PID with proc_start_time: None clears the old Some(...) value.
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
+            pid: 5201,
+            proc_start_time: None,
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(53),
+            session_id: Some("sess-milou".into()),
+            title: Some("Debug interrupted agent TUI status".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+    let cleared = store.get_agent("agy-milou").unwrap().unwrap();
+    assert_eq!(cleared.pid, 5201);
+    assert_eq!(cleared.proc_start_time, None);
+
+    // Turn source was rekeyed from 5100 -> 5199 -> 5201 so TurnCompleted preserves TurnSource::Voice.
+    runtime
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Agy,
+            pid: 5201,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+            session_id: Some("sess-milou".into()),
+        })
+        .await
+        .unwrap();
+    let after_turn = store.get_agent("agy-milou").unwrap().unwrap();
+    assert_eq!(after_turn.last_turn_source, Some(TurnSource::Voice));
+
+    // Clean shutdown of child PID archives the single row with 0 remaining agents.
+    runtime
+        .process_agent_event(AgentEvent::Shutdown {
+            cli: AgentCli::Agy,
+            pid: 5201,
+            clean: true,
+        })
+        .await
+        .unwrap();
+    assert!(store.list_agents(false).unwrap().is_empty());
+    assert_eq!(
+        store.get_agent("agy-milou").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+}
+
+#[tokio::test]
+async fn reconcile_promotes_wrapper_pid_by_kitty_window_and_skips_stale_dead_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let mut spawned = support::sample_agent("agy-dumbo", AgentCli::Agy, 5200);
+    spawned.name = "Dumbo".into();
+    spawned.adopted = false;
+    spawned.proc_start_time = Some(1111);
+    spawned.kitty_socket = Some("unix:/tmp/k1".into());
+    spawned.kitty_window_id = Some(54);
+    spawned.status = AgentStatus::Running;
+    store.upsert_agent(&spawned).unwrap();
+
+    // Discovery reports the real child PID on the same Kitty window, while liveness reports
+    // the stale wrapper PID as dead.
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        source: DescriptorSource::Hypersession,
+        cli: AgentCli::Agy,
+        pid: 5299,
+        proc_start_time: Some(9002),
+        name: "Child Title".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k1".into()),
+        kitty_window_id: Some(54),
+        kitty_focused: Some(false),
+        session_id: Some("sess-dumbo".into()),
+        session_name: Some("Child Title".into()),
+        status: AgentStatus::Running,
+        ipc_socket: None,
+    }];
+    *backend.dead_agent_ids.lock().unwrap() = vec!["agy-dumbo".into()];
+
+    let rep = runtime.reconcile_agents().await.unwrap();
+    assert!(rep.adopted.is_empty());
+    assert!(rep.interrupted.is_empty());
+    assert_eq!(rep.updated, vec!["agy-dumbo".to_string()]);
+
+    let live = store.list_agents(false).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, "agy-dumbo");
+    assert_eq!(live[0].pid, 5299);
+    assert_eq!(live[0].proc_start_time, Some(9002));
+    assert!(!live[0].adopted);
+    assert_eq!(live[0].name, "Dumbo");
+    assert_eq!(live[0].status, AgentStatus::Running);
+
+    // Window fallback matching the same PID with a new proc_start_time replaces the stale Some(...) value.
+    backend.dead_agent_ids.lock().unwrap().clear();
+    backend.discovered.lock().unwrap()[0].proc_start_time = Some(9555);
+    let rep_same_pid = runtime.reconcile_agents().await.unwrap();
+    assert!(rep_same_pid.adopted.is_empty());
+    assert_eq!(rep_same_pid.updated, vec!["agy-dumbo".to_string()]);
+    assert_eq!(
+        store.get_agent("agy-dumbo").unwrap().unwrap().proc_start_time,
+        Some(9555)
+    );
+
+    // Promoting to a new child PID with proc_start_time: None clears the old Some(...) value.
+    {
+        let mut list = backend.discovered.lock().unwrap();
+        list[0].pid = 5300;
+        list[0].proc_start_time = None;
+    }
+    let rep_cleared = runtime.reconcile_agents().await.unwrap();
+    assert!(rep_cleared.adopted.is_empty());
+    assert_eq!(rep_cleared.updated, vec!["agy-dumbo".to_string()]);
+    let after_clear = store.get_agent("agy-dumbo").unwrap().unwrap();
+    assert_eq!(after_clear.pid, 5300);
+    assert_eq!(after_clear.proc_start_time, None);
+}
+
+#[tokio::test]
+async fn archive_agent_marks_archived_before_closing_and_ignores_sighup_shutdown() {
+    use hypersession_core::AgentEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let saw_archived_before_close = Arc::new(std::sync::Mutex::new(None));
+    let saw_clone = saw_archived_before_close.clone();
+    let store_clone = store.clone();
+    let rt_weak = Arc::downgrade(&runtime);
+    *backend.on_close.lock().unwrap() = Some(Arc::new(move |agent| {
+        let saw_clone = saw_clone.clone();
+        let store_clone = store_clone.clone();
+        let rt_weak = rt_weak.clone();
+        Box::pin(async move {
+            let status = store_clone.get_agent(&agent.id).unwrap().unwrap().status;
+            *saw_clone.lock().unwrap() = Some(status == AgentStatus::Archived);
+
+            // Simulate SIGHUP unclean shutdown emitted by run-agent when Kitty closes the tab.
+            if let Some(rt) = rt_weak.upgrade() {
+                rt.process_agent_event(AgentEvent::Shutdown {
+                    cli: agent.cli,
+                    pid: agent.pid,
+                    clean: false,
+                })
+                .await
+                .unwrap();
+                rt.process_agent_event(AgentEvent::Shutdown {
+                    cli: AgentCli::Agy,
+                    pid: 6099,
+                    clean: false,
+                })
+                .await
+                .unwrap();
+            }
+        })
+    }));
+
+    let mut wrapper = support::sample_agent("agy-jack", AgentCli::Agy, 6000);
+    wrapper.name = "Jack".into();
+    wrapper.kitty_socket = Some("unix:/tmp/k1".into());
+    wrapper.kitty_window_id = Some(60);
+    wrapper.status = AgentStatus::Running;
+    store.upsert_agent(&wrapper).unwrap();
+
+    // Simulate a pre-existing duplicate sibling row from an older DB on the same Kitty window.
+    let mut sibling = support::sample_agent("agy-jack-dup", AgentCli::Agy, 6099);
+    sibling.adopted = true;
+    sibling.kitty_socket = Some("unix:/tmp/k1".into());
+    sibling.kitty_window_id = Some(60);
+    sibling.status = AgentStatus::Idle;
+    store.upsert_agent(&sibling).unwrap();
+
+    runtime.archive_agent("agy-jack", false).await.unwrap();
+
+    assert_eq!(*saw_archived_before_close.lock().unwrap(), Some(true));
+    assert_eq!(
+        store.get_agent("agy-jack").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+    assert_eq!(
+        store.get_agent("agy-jack-dup").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+    assert!(store.list_agents(false).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_does_not_overwrite_concurrently_archived_agent_to_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(FakeAgentBackend::default());
+    *backend.dead_agent_ids.lock().unwrap() = vec!["agy-dobby".into()];
+    *backend.reconcile_entered.lock().unwrap() = Some(entered.clone());
+    *backend.reconcile_release.lock().unwrap() = Some(release.clone());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+
+    let mut dobby = support::sample_agent("agy-dobby", AgentCli::Agy, 7000);
+    dobby.name = "Dobby".into();
+    dobby.kitty_socket = Some("unix:/tmp/k1".into());
+    dobby.kitty_window_id = Some(70);
+    dobby.status = AgentStatus::Running;
+    store.upsert_agent(&dobby).unwrap();
+
+    let rt_rec = runtime.clone();
+    let reconcile_task = tokio::spawn(async move { rt_rec.reconcile_agents().await.unwrap() });
+
+    entered.notified().await;
+    runtime.archive_agent("agy-dobby", false).await.unwrap();
+    release.notify_one();
+
+    let rep = reconcile_task.await.unwrap();
+    assert!(rep.interrupted.is_empty());
+    assert_eq!(
+        store.get_agent("agy-dobby").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+}
+
+#[tokio::test]
+async fn fresh_agy_in_same_kitty_window_after_clean_exit_is_adopted() {
+    use hypersession_core::AgentEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let mut old = support::sample_agent("agy-old", AgentCli::Agy, 8001);
+    old.proc_start_time = Some(1001);
+    old.kitty_socket = Some("unix:/tmp/k1".into());
+    old.kitty_window_id = Some(81);
+    old.status = AgentStatus::Running;
+    store.upsert_agent(&old).unwrap();
+
+    // Clean /exit archives the row while keeping (kitty_socket, kitty_window_id).
+    runtime
+        .process_agent_event(AgentEvent::Shutdown {
+            cli: AgentCli::Agy,
+            pid: 8001,
+            clean: true,
+        })
+        .await
+        .unwrap();
+    let old_after = store.get_agent("agy-old").unwrap().unwrap();
+    assert_eq!(old_after.status, AgentStatus::Archived);
+    assert_eq!(old_after.kitty_socket.as_deref(), Some("unix:/tmp/k1"));
+    assert_eq!(old_after.kitty_window_id, Some(81));
+
+    // Fresh agy process with a new PID in the same Kitty window is adopted via Registered.
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
+            pid: 8002,
+            proc_start_time: Some(2002),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(81),
+            session_id: Some("sess-fresh-reg".into()),
+            title: Some("Fresh Registered".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+    let live_after_reg = store.list_agents(false).unwrap();
+    assert_eq!(live_after_reg.len(), 1);
+    assert_ne!(live_after_reg[0].id, "agy-old");
+    assert_eq!(live_after_reg[0].pid, 8002);
+    assert_eq!(live_after_reg[0].proc_start_time, Some(2002));
+
+    // Cleanly exit the second agy so only archived rows remain in that Kitty window.
+    runtime
+        .process_agent_event(AgentEvent::Shutdown {
+            cli: AgentCli::Agy,
+            pid: 8002,
+            clean: true,
+        })
+        .await
+        .unwrap();
+    assert!(store.list_agents(false).unwrap().is_empty());
+
+    // Another fresh agy process with a new PID in the same Kitty window is adopted via reconcile_agents.
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
+        pid: 8003,
+        proc_start_time: Some(3003),
+        name: "Fresh Reconciled".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k1".into()),
+        kitty_window_id: Some(81),
+        kitty_focused: Some(true),
+        ipc_socket: None,
+        session_id: Some("sess-fresh-rec".into()),
+        session_name: Some("Fresh Reconciled".into()),
+        status: AgentStatus::Idle,
+        source: DescriptorSource::SessionBridge,
+    }];
+    let rep = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep.adopted.len(), 1);
+    let live_after_rec = store.list_agents(false).unwrap();
+    assert_eq!(live_after_rec.len(), 1);
+    assert_ne!(live_after_rec[0].id, "agy-old");
+    assert_eq!(live_after_rec[0].pid, 8003);
+    assert_eq!(live_after_rec[0].proc_start_time, Some(3003));
+}
+
+#[tokio::test]
+async fn archive_agent_on_already_archived_row_is_noop_and_preserves_live_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    let mut archived = support::sample_agent("agy-old", AgentCli::Agy, 8101);
+    archived.kitty_socket = Some("unix:/tmp/k1".into());
+    archived.kitty_window_id = Some(82);
+    archived.status = AgentStatus::Archived;
+    store.upsert_agent(&archived).unwrap();
+
+    let mut live_sibling = support::sample_agent("agy-new", AgentCli::Agy, 8102);
+    live_sibling.kitty_socket = Some("unix:/tmp/k1".into());
+    live_sibling.kitty_window_id = Some(82);
+    live_sibling.status = AgentStatus::Running;
+    store.upsert_agent(&live_sibling).unwrap();
+
+    let res = runtime.archive_agent("agy-old", false).await.unwrap();
+    assert_eq!(res.id, "agy-old");
+    assert_eq!(res.status, AgentStatus::Archived);
+    assert_eq!(
+        store.get_agent("agy-new").unwrap().unwrap().status,
+        AgentStatus::Running
+    );
+    assert!(backend.closed_agent_ids.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_does_not_reattach_concurrently_archived_interrupted_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(FakeAgentBackend::default());
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
+        pid: 8299,
+        proc_start_time: Some(9299),
+        name: "Resumed".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k2".into()),
+        kitty_window_id: Some(83),
+        kitty_focused: Some(true),
+        ipc_socket: None,
+        session_id: Some("sess-int".into()),
+        session_name: Some("Resumed".into()),
+        status: AgentStatus::Running,
+        source: DescriptorSource::Hypersession,
+    }];
+    *backend.reconcile_entered.lock().unwrap() = Some(entered.clone());
+    *backend.reconcile_release.lock().unwrap() = Some(release.clone());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+
+    let mut interrupted = support::sample_agent("agy-int", AgentCli::Agy, 8201);
+    interrupted.session_id = Some("sess-int".into());
+    interrupted.status = AgentStatus::Interrupted;
+    store.upsert_agent(&interrupted).unwrap();
+
+    let rt_rec = runtime.clone();
+    let reconcile_task = tokio::spawn(async move { rt_rec.reconcile_agents().await.unwrap() });
+
+    entered.notified().await;
+    runtime.archive_agent("agy-int", false).await.unwrap();
+    release.notify_one();
+
+    let rep = reconcile_task.await.unwrap();
+    assert!(rep.reattached.is_empty());
+    assert_eq!(
+        store.get_agent("agy-int").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+}

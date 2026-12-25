@@ -88,11 +88,7 @@ fn default_agent_name(title: Option<&str>, cwd: &Path, cli: AgentCli, pid: u32) 
 fn find_agent_for_event(agents: &[Agent], cli: AgentCli, pid: u32) -> Option<Agent> {
     agents
         .iter()
-        .find(|w| {
-            w.cli == cli
-                && w.pid == pid
-                && !matches!(w.status, AgentStatus::Archived | AgentStatus::Interrupted)
-        })
+        .find(|w| w.cli == cli && w.pid == pid && w.status.is_live())
         .cloned()
 }
 
@@ -137,7 +133,25 @@ impl EventProcessor {
             .insert((cli, pid), source);
     }
 
-    fn take_turn_source(&self, cli: AgentCli, pid: u32, fallback: Option<TurnSource>) -> TurnSource {
+    pub fn rekey_turn_source(&self, cli: AgentCli, old_pid: u32, new_pid: u32) {
+        if old_pid == new_pid {
+            return;
+        }
+        let mut map = self
+            .active_turn_sources
+            .lock()
+            .expect("turn source mutex poisoned");
+        if let Some(source) = map.remove(&(cli, old_pid)) {
+            map.entry((cli, new_pid)).or_insert(source);
+        }
+    }
+
+    pub(crate) fn take_turn_source(
+        &self,
+        cli: AgentCli,
+        pid: u32,
+        fallback: Option<TurnSource>,
+    ) -> TurnSource {
         let recorded = self
             .active_turn_sources
             .lock()
@@ -173,6 +187,9 @@ impl DaemonRuntime {
                 title,
                 transcript_path,
             } => {
+                let all_agents = self.store.list_agents(true)?;
+                let (live_agents, _interrupted_agents, archived_agents) =
+                    crate::identity::partition_agents_by_lifecycle(all_agents);
                 let cleaned_session_name = title
                     .as_deref()
                     .map(str::trim)
@@ -181,7 +198,19 @@ impl DaemonRuntime {
                     .map(ToOwned::to_owned);
                 let name = default_agent_name(title.as_deref(), &cwd, cli, pid);
                 let git_meta = resolve_git_metadata(&cwd);
-                let existing = find_agent_for_event(&agents, cli, pid);
+                let id = crate::identity::AgentIdentity::from_registered(
+                    cli,
+                    pid,
+                    proc_start_time,
+                    session_id.as_deref(),
+                    kitty_socket.as_deref(),
+                    kitty_window_id,
+                );
+                let existing = crate::identity::find_matching_live_idx(&live_agents, &id)
+                    .map(|idx| live_agents[idx].clone());
+                if existing.is_none() && crate::identity::matches_archived(&archived_agents, &id) {
+                    return Ok(None);
+                }
                 let is_existing = existing.is_some();
                 let mut agent = existing.unwrap_or_else(|| {
                     let (repo_path, worktree_path, branch_name) = match &git_meta {
@@ -221,7 +250,14 @@ impl DaemonRuntime {
                     }
                 });
 
-                agent.proc_start_time = proc_start_time.or(agent.proc_start_time);
+                if is_existing {
+                    crate::identity::promote_live_identity(
+                        &mut agent,
+                        pid,
+                        proc_start_time,
+                        &self.events,
+                    );
+                }
                 if let Some(meta) = git_meta {
                     agent.repo_path = meta.repo_path;
                     agent.worktree_path = meta.worktree_path;
@@ -240,7 +276,13 @@ impl DaemonRuntime {
                     agent.name = name;
                 }
                 agent.updated_at = now;
-                self.store.upsert_agent(&agent)?;
+                if is_existing {
+                    if !self.store.transition_live_agent(&agent)? {
+                        return Ok(None);
+                    }
+                } else {
+                    self.store.upsert_agent(&agent)?;
+                }
                 self.notify_changed();
                 Ok(None)
             }
@@ -459,13 +501,16 @@ impl DaemonRuntime {
                     return Ok(None);
                 };
                 self.events.bump_turn_generation(&agent.id);
-                if clean {
+                let changed = if clean {
                     mark_agent_archived(&self.store, &mut agent, &now)?;
+                    true
                 } else {
-                    mark_agent_interrupted(&self.store, &mut agent, &now)?;
-                }
+                    mark_agent_interrupted(&self.store, &mut agent, &now)?
+                };
                 self.events.take_turn_source(cli, pid, None);
-                self.notify_changed();
+                if changed {
+                    self.notify_changed();
+                }
                 Ok(None)
             }
         }
@@ -684,13 +729,14 @@ pub(crate) fn mark_agent_archived(
     Ok(())
 }
 
-/// Transitions an Agent to `Interrupted`, preserving its prior status and clearing
-/// pending question and live terminal handles.
+/// Transitions a live Agent to `Interrupted`, preserving its prior status and clearing
+/// pending question and live terminal handles. Returns `Ok(false)` if the row is missing
+/// or already `Archived`/`Interrupted`.
 pub(crate) fn mark_agent_interrupted(
     store: &hypersession_core::Store,
     agent: &mut Agent,
     now: &str,
-) -> Result<(), DaemonError> {
+) -> Result<bool, DaemonError> {
     agent.previous_status = Some(agent.status);
     agent.status = AgentStatus::Interrupted;
     agent.pending_question = None;
@@ -698,8 +744,7 @@ pub(crate) fn mark_agent_interrupted(
     agent.kitty_window_id = None;
     agent.proc_start_time = None;
     agent.updated_at = now.to_string();
-    store.upsert_agent(agent)?;
-    Ok(())
+    store.transition_live_agent(agent).map_err(Into::into)
 }
 
 pub fn pending_question_text(q: &PendingQuestion) -> String {

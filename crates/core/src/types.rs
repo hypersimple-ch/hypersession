@@ -63,6 +63,10 @@ impl AgentStatus {
             _ => None,
         }
     }
+
+    pub fn is_live(self) -> bool {
+        !matches!(self, Self::Archived | Self::Interrupted)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

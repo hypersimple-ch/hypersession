@@ -1064,3 +1064,128 @@ fn list_attention_final_tie_breaker_matches_cmp_agents_by_attention_priority() {
     assert_eq!(comparator_order, vec!["w-a", "w-m", "w-z"]);
     assert_eq!(store_order, comparator_order);
 }
+
+#[test]
+fn transition_live_agent_updates_live_rows_and_refuses_archived_or_interrupted() {
+    let store = Store::open_in_memory().unwrap();
+
+    // Missing row returns false.
+    let missing = sample_agent("missing", AgentCli::Agy, 1001, Some(10));
+    assert!(!store.transition_live_agent(&missing).unwrap());
+
+    // Live Running -> Interrupted succeeds and populates attention_since.
+    let mut live = sample_agent("live-1", AgentCli::Agy, 1002, Some(20));
+    live.status = AgentStatus::Running;
+    live.updated_at = "2026-12-25T10:00:00Z".into();
+    store.upsert_agent(&live).unwrap();
+
+    let mut interrupted = live.clone();
+    interrupted.previous_status = Some(AgentStatus::Running);
+    interrupted.status = AgentStatus::Interrupted;
+    interrupted.updated_at = "2026-12-25T10:01:00Z".into();
+    assert!(store.transition_live_agent(&interrupted).unwrap());
+
+    let persisted = store.get_agent("live-1").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Interrupted);
+    assert_eq!(persisted.previous_status, Some(AgentStatus::Running));
+    assert_eq!(
+        persisted.attention_since.as_deref(),
+        Some("2026-12-25T10:01:00Z")
+    );
+
+    // Already Interrupted row cannot be overwritten by transition_live_agent.
+    let mut retry = interrupted.clone();
+    retry.status = AgentStatus::Completed;
+    retry.updated_at = "2026-12-25T10:02:00Z".into();
+    assert!(!store.transition_live_agent(&retry).unwrap());
+    assert_eq!(
+        store.get_agent("live-1").unwrap().unwrap().status,
+        AgentStatus::Interrupted
+    );
+
+    // Archived row cannot be overwritten back to Interrupted.
+    let mut arch = sample_agent("arch-1", AgentCli::Agy, 1003, Some(30));
+    arch.status = AgentStatus::Archived;
+    arch.updated_at = "2026-12-25T10:03:00Z".into();
+    store.upsert_agent(&arch).unwrap();
+
+    let mut stale_int = arch.clone();
+    stale_int.status = AgentStatus::Interrupted;
+    stale_int.previous_status = Some(AgentStatus::Running);
+    stale_int.updated_at = "2026-12-25T10:04:00Z".into();
+    assert!(!store.transition_live_agent(&stale_int).unwrap());
+
+    let persisted_arch = store.get_agent("arch-1").unwrap().unwrap();
+    assert_eq!(persisted_arch.status, AgentStatus::Archived);
+    assert_eq!(persisted_arch.previous_status, None);
+    assert_eq!(persisted_arch.attention_since, None);
+}
+
+#[test]
+fn agent_status_is_live_excludes_archived_and_interrupted() {
+    assert!(AgentStatus::Idle.is_live());
+    assert!(AgentStatus::Running.is_live());
+    assert!(AgentStatus::NeedsInput.is_live());
+    assert!(AgentStatus::Completed.is_live());
+    assert!(AgentStatus::Failed.is_live());
+    assert!(!AgentStatus::Interrupted.is_live());
+    assert!(!AgentStatus::Archived.is_live());
+}
+
+#[test]
+fn reattach_interrupted_agent_only_updates_interrupted_rows() {
+    let store = Store::open_in_memory().unwrap();
+
+    // Missing row returns false.
+    let missing = sample_agent("missing", AgentCli::Agy, 2001, Some(10));
+    assert!(!store.reattach_interrupted_agent(&missing).unwrap());
+
+    // Interrupted -> Running succeeds and clears attention_since.
+    let mut interrupted = sample_agent("int-1", AgentCli::Agy, 2002, Some(20));
+    interrupted.status = AgentStatus::Interrupted;
+    interrupted.previous_status = Some(AgentStatus::Running);
+    interrupted.attention_since = Some("2026-12-25T10:00:00Z".into());
+    interrupted.updated_at = "2026-12-25T10:00:00Z".into();
+    store.upsert_agent(&interrupted).unwrap();
+
+    let mut reattached = interrupted.clone();
+    reattached.status = AgentStatus::Running;
+    reattached.previous_status = None;
+    reattached.updated_at = "2026-12-25T10:05:00Z".into();
+    assert!(store.reattach_interrupted_agent(&reattached).unwrap());
+
+    let persisted = store.get_agent("int-1").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Running);
+    assert_eq!(persisted.previous_status, None);
+    assert_eq!(persisted.attention_since, None);
+    assert_eq!(persisted.updated_at, "2026-12-25T10:05:00Z");
+
+    // Already-live row returns false without mutating it.
+    let mut second_attempt = reattached.clone();
+    second_attempt.status = AgentStatus::Idle;
+    second_attempt.last_summary = Some("Should not overwrite".into());
+    second_attempt.updated_at = "2026-12-25T10:06:00Z".into();
+    assert!(!store.reattach_interrupted_agent(&second_attempt).unwrap());
+
+    let still_live = store.get_agent("int-1").unwrap().unwrap();
+    assert_eq!(still_live.status, AgentStatus::Running);
+    assert_eq!(still_live.last_summary, reattached.last_summary);
+    assert_eq!(still_live.updated_at, "2026-12-25T10:05:00Z");
+
+    // Archived row returns false without mutating it.
+    let mut archived = sample_agent("arch-1", AgentCli::Agy, 2003, Some(30));
+    archived.status = AgentStatus::Archived;
+    archived.updated_at = "2026-12-25T10:07:00Z".into();
+    store.upsert_agent(&archived).unwrap();
+
+    let mut revive = archived.clone();
+    revive.status = AgentStatus::Running;
+    revive.last_summary = Some("Should not revive".into());
+    revive.updated_at = "2026-12-25T10:08:00Z".into();
+    assert!(!store.reattach_interrupted_agent(&revive).unwrap());
+
+    let still_archived = store.get_agent("arch-1").unwrap().unwrap();
+    assert_eq!(still_archived.status, AgentStatus::Archived);
+    assert_eq!(still_archived.last_summary, archived.last_summary);
+    assert_eq!(still_archived.updated_at, "2026-12-25T10:07:00Z");
+}
