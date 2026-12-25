@@ -290,3 +290,27 @@ fn local_speech_detector_and_idle_tracker() {
     );
 }
 
+#[test]
+fn playback_ring_buffer_reports_buffered_duration_ms() {
+    let ring = PlaybackRingBuffer::new(INTERNAL_SAMPLE_RATE as usize * 2);
+    assert_eq!(ring.buffered_ms(), 0);
+
+    // 480 samples at 48kHz = 10ms
+    let ten_ms = vec![0.25_f32; FRAME_48K_SAMPLES];
+    ring.push(&ten_ms);
+    assert_eq!(ring.buffered_ms(), 10);
+
+    // 24,000 samples at 48kHz = 500ms total (+ 10ms = 510ms)
+    ring.push(&vec![0.1_f32; (INTERNAL_SAMPLE_RATE as usize) / 2]);
+    assert_eq!(ring.buffered_ms(), 510);
+
+    // Popping 10ms leaves 500ms.
+    let mut out = vec![0.0_f32; FRAME_48K_SAMPLES];
+    assert_eq!(ring.pop_into(&mut out), FRAME_48K_SAMPLES);
+    assert_eq!(ring.buffered_ms(), 500);
+
+    // Flushing clears buffered duration back to 0.
+    ring.flush();
+    assert_eq!(ring.buffered_ms(), 0);
+}
+

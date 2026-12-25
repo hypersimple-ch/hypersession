@@ -135,9 +135,9 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("agy` ingests dispatched messages mid-turn"));
     assert!(instructions.contains("mode: \"queue\""));
     assert!(instructions.contains("`dispatch_to_agent` and `call_skill` default to `mode: \"steer\"`"));
-    assert!(instructions.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
-    assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
-    assert!(instructions.contains("Never auto-chain"));
+    assert!(instructions.contains("Pull-Based Attention Queue"));
+    assert!(instructions.contains("Never announce Agent updates unsolicited"));
+    assert!(instructions.contains("only when the user explicitly asks to move on or asks for status"));
     assert!(instructions.contains("restate the context"));
     assert!(instructions.contains("Current Focus: Auth (w1)"));
     assert!(instructions.contains("Auth [FOCUS]"));
