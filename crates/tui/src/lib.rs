@@ -1,7 +1,8 @@
 pub mod settings;
 pub use crate::settings::{
-    SettingsField, SettingsKeyOutcome, SettingsSection, SettingsState, VocabEditMode,
-    VocabEditorState, handle_settings_key_event, render_settings_screen,
+    OptionChoice, OptionPickerState, SettingsField, SettingsKeyOutcome, SettingsSection,
+    SettingsState, VocabEditMode, VocabEditorState, handle_settings_key_event,
+    render_settings_screen,
 };
 
 use std::io;
@@ -810,6 +811,19 @@ fn render_footer(
                 hint_key("Esc"),
                 hint_desc(":cancel"),
             ])
+        } else if settings.is_option_picker_open() {
+            Line::from(vec![
+                hint_key(" j/k"),
+                hint_desc(":nav "),
+                hint_key("Enter"),
+                hint_desc(":select "),
+                hint_key("e"),
+                hint_desc(":custom "),
+                hint_key("Ctrl+S"),
+                hint_desc(":save "),
+                hint_key("Esc"),
+                hint_desc(":cancel"),
+            ])
         } else if settings.is_editing() {
             Line::from(vec![
                 hint_key(" Enter"),
@@ -825,10 +839,14 @@ fn render_footer(
             Line::from(vec![
                 hint_key(" j/k"),
                 hint_desc(":nav "),
+                hint_key("←/→"),
+                hint_desc(":cycle "),
                 hint_key("Space"),
-                hint_desc(":toggle/edit "),
+                hint_desc(":choose/edit "),
                 hint_key("e"),
-                hint_desc(":edit "),
+                hint_desc(":type "),
+                hint_key("Tab"),
+                hint_desc(":section "),
                 hint_key("Enter/Ctrl+S"),
                 hint_desc(":save "),
                 hint_key("Esc"),
