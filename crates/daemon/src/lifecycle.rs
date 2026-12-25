@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use hypersession_core::{
-    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_WORKER_CLI, DiscoveredProject, Worker, WorkerCli,
-    WorkerStatus, discover_projects, resolve_project,
+    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_AGENT_CLI, DiscoveredProject, Agent, AgentCli,
+    AgentStatus, discover_projects, resolve_project,
 };
 use hypersession_terminal::{
-    CliControlAction, DEFAULT_DIFF_MAX_BYTES, SpawnWorkerRequest, acquire_worktree_from_pool,
+    CliControlAction, DEFAULT_DIFF_MAX_BYTES, SpawnAgentRequest, acquire_worktree_from_pool,
     branch_exists, checkout_existing_branch, checkout_new_branch, get_uncommitted_diff,
     remove_worktree, reset_worktree_branch, resolve_base_branch, resolve_git_metadata,
     slugify_branch_name, validate_branch_name,
@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::{DaemonError, DaemonRuntime};
 
-/// Curated list of short, memorable non-human fictional character names for auto-named Workers.
-pub const DEFAULT_WORKER_NAMES: &[&str] = &[
+/// Curated list of short, memorable non-human fictional character names for auto-named Agents.
+pub const DEFAULT_AGENT_NAMES: &[&str] = &[
     "Milou",
     "Paf",
     "Jack",
@@ -73,15 +73,15 @@ const KNOWN_MODELS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone)]
-pub struct CreatedWorker {
-    pub worker: Worker,
+pub struct CreatedAgent {
+    pub agent: Agent,
     pub base_branch: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateWorkerParams {
+pub struct CreateAgentParams {
     pub project: String,
-    pub cli: Option<WorkerCli>,
+    pub cli: Option<AgentCli>,
     pub name: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
@@ -91,7 +91,7 @@ pub struct CreateWorkerParams {
     pub focus: bool,
 }
 
-impl Default for CreateWorkerParams {
+impl Default for CreateAgentParams {
     fn default() -> Self {
         Self {
             project: String::new(),
@@ -107,19 +107,19 @@ impl Default for CreateWorkerParams {
     }
 }
 
-fn pick_auto_worker_name(existing_workers: &[Worker]) -> String {
-    let used: HashSet<String> = existing_workers
+fn pick_auto_agent_name(existing_agents: &[Agent]) -> String {
+    let used: HashSet<String> = existing_agents
         .iter()
         .map(|w| w.name.trim().to_lowercase())
         .collect();
-    for candidate in DEFAULT_WORKER_NAMES {
+    for candidate in DEFAULT_AGENT_NAMES {
         if !used.contains(&candidate.to_lowercase()) {
             return (*candidate).to_string();
         }
     }
     let mut suffix: usize = 2;
     loop {
-        for base in DEFAULT_WORKER_NAMES {
+        for base in DEFAULT_AGENT_NAMES {
             let candidate = format!("{base}-{suffix}");
             if !used.contains(&candidate.to_lowercase()) {
                 return candidate;
@@ -129,9 +129,9 @@ fn pick_auto_worker_name(existing_workers: &[Worker]) -> String {
     }
 }
 
-fn resolve_default_branch_name(repo_path: &Path, worker_name: &str) -> Result<String, DaemonError> {
-    let slug = slugify_branch_name(worker_name);
-    let base = format!("worker/{slug}");
+fn resolve_default_branch_name(repo_path: &Path, agent_name: &str) -> Result<String, DaemonError> {
+    let slug = slugify_branch_name(agent_name);
+    let base = format!("agent/{slug}");
     if !branch_exists(repo_path, &base)? {
         return Ok(base);
     }
@@ -176,13 +176,13 @@ impl DaemonRuntime {
             .collect())
     }
 
-    /// Combines live model discovery from `WorkerBackend` with the known
+    /// Combines live model discovery from `AgentBackend` with the known
     /// `agy`/`omp` model catalog, deduplicated and optionally filtered by `query`.
     pub async fn list_models(&self, query: Option<&str>) -> Vec<String> {
         let mut combined = BTreeSet::new();
 
-        if let Ok(workers) = self.store.list_workers(false)
-            && let Ok(live_models) = self.backend.list_models(&workers).await
+        if let Ok(agents) = self.store.list_agents(false)
+            && let Ok(live_models) = self.backend.list_models(&agents).await
         {
             for model in live_models {
                 let trimmed = model.trim();
@@ -213,24 +213,24 @@ impl DaemonRuntime {
     /// Resolves `params.project`, acquires a reusable worktree from the sibling pool
     /// (clean unoccupied linked sibling -> clean unoccupied main checkout -> new `<base>-N` slot)
     /// unless `use_worktree == Some(false)`, launches a Kitty tab running `agy` or `omp`,
-    /// inserts the Worker in SQLite, and shifts Focus when `params.focus` is true.
-    pub async fn create_worker(&self, params: CreateWorkerParams) -> Result<Worker, DaemonError> {
-        self.create_worker_detailed(params).await.map(|c| c.worker)
+    /// inserts the Agent in SQLite, and shifts Focus when `params.focus` is true.
+    pub async fn create_agent(&self, params: CreateAgentParams) -> Result<Agent, DaemonError> {
+        self.create_agent_detailed(params).await.map(|c| c.agent)
     }
 
-    /// Same as [`create_worker`](Self::create_worker), returning the resolved `base_branch`
-    /// alongside the persisted `Worker`.
-    pub async fn create_worker_detailed(
+    /// Same as [`create_agent`](Self::create_agent), returning the resolved `base_branch`
+    /// alongside the persisted `Agent`.
+    pub async fn create_agent_detailed(
         &self,
-        params: CreateWorkerParams,
-    ) -> Result<CreatedWorker, DaemonError> {
+        params: CreateAgentParams,
+    ) -> Result<CreatedAgent, DaemonError> {
         let roots = self.project_roots();
         let projects = discover_projects(&roots, DEFAULT_PROJECT_SCAN_DEPTH);
         let project = resolve_project(&params.project, &projects)?;
         let repo_path = canonical_or_raw(&project.path);
 
-        let existing_workers = self.store.list_workers(false)?;
-        let occupied_paths: HashSet<PathBuf> = existing_workers
+        let existing_agents = self.store.list_agents(false)?;
+        let occupied_paths: HashSet<PathBuf> = existing_agents
             .iter()
             .map(|w| canonical_or_raw(w.worktree_path.as_deref().unwrap_or(&w.repo_path)))
             .collect();
@@ -242,21 +242,21 @@ impl DaemonRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let (default_cli, default_model) = if params.cli.is_none() || explicit_model.is_none() {
-            self.store.load_default_worker_settings()?
+            self.store.load_default_agent_settings()?
         } else {
             (None, None)
         };
-        let cli = params.cli.or(default_cli).unwrap_or(DEFAULT_WORKER_CLI);
+        let cli = params.cli.or(default_cli).unwrap_or(DEFAULT_AGENT_CLI);
         let model = explicit_model.or(default_model);
 
         let use_pool = params.use_worktree.unwrap_or(true);
-        let worker_name = params
+        let agent_name = params
             .name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| pick_auto_worker_name(&existing_workers));
+            .unwrap_or_else(|| pick_auto_agent_name(&existing_agents));
 
         let (worktree_path, branch_name, base_ref, created_new_worktree) = if use_pool {
             let branch = match params
@@ -269,7 +269,7 @@ impl DaemonRuntime {
                     validate_branch_name(explicit)?;
                     explicit.to_string()
                 }
-                None => resolve_default_branch_name(&repo_path, &worker_name)?,
+                None => resolve_default_branch_name(&repo_path, &agent_name)?,
             };
             let acquired = acquire_worktree_from_pool(
                 &repo_path,
@@ -331,14 +331,14 @@ impl DaemonRuntime {
         let base_branch = format_base_branch(&base_ref);
 
         let launch_cwd = worktree_path.as_deref().unwrap_or(&repo_path);
-        let spawn_req = SpawnWorkerRequest {
+        let spawn_req = SpawnAgentRequest {
             cli,
             cwd: launch_cwd.to_path_buf(),
-            name: Some(worker_name.clone()),
+            name: Some(agent_name.clone()),
             model: model.clone(),
             prompt: params.prompt.clone(),
         };
-        let handle = match self.backend.spawn_worker(&spawn_req).await {
+        let handle = match self.backend.spawn_agent(&spawn_req).await {
             Ok(h) => h,
             Err(err) => {
                 // Only clean up a brand-new empty slot on launch failure; never delete pooled worktrees.
@@ -357,15 +357,15 @@ impl DaemonRuntime {
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty())
         {
-            WorkerStatus::Running
+            AgentStatus::Running
         } else {
-            WorkerStatus::Idle
+            AgentStatus::Idle
         };
 
-        let worker = Worker {
+        let agent = Agent {
             id: id.clone(),
             cli,
-            name: worker_name,
+            name: agent_name,
             adopted: false,
             pid: handle.pid,
             proc_start_time: handle.proc_start_time,
@@ -387,32 +387,32 @@ impl DaemonRuntime {
             updated_at: now,
         };
 
-        self.store.upsert_worker(&worker)?;
+        self.store.upsert_agent(&agent)?;
 
         if params.focus {
-            self.store.set_focus(Some(&worker.id))?;
-            let _ = self.store.remove_attention_for_worker(&worker.id)?;
-            self.backend.present_worker(&worker).await?;
+            self.store.set_focus(Some(&agent.id))?;
+            let _ = self.store.remove_attention_for_agent(&agent.id)?;
+            self.backend.present_agent(&agent).await?;
         }
 
         self.notify_changed();
-        Ok(CreatedWorker {
-            worker,
+        Ok(CreatedAgent {
+            agent,
             base_branch,
         })
     }
 
-    /// Returns concise git status and truncated uncommitted diff for a Worker's worktree/repo.
-    pub fn get_worker_diff(
+    /// Returns concise git status and truncated uncommitted diff for an Agent's worktree/repo.
+    pub fn get_agent_diff(
         &self,
-        worker_id: &str,
+        agent_id: &str,
         max_bytes: usize,
     ) -> Result<String, DaemonError> {
-        let worker = self
+        let agent = self
             .store
-            .get_worker(worker_id)?
-            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
-        let target = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+            .get_agent(agent_id)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
+        let target = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
         let budget = if max_bytes == 0 {
             DEFAULT_DIFF_MAX_BYTES
         } else {
@@ -421,25 +421,25 @@ impl DaemonRuntime {
         Ok(get_uncommitted_diff(target, budget)?)
     }
 
-    /// Archives a Worker while closing its underlying terminal surface (best effort)
+    /// Archives an Agent while closing its underlying terminal surface (best effort)
     /// and retaining its git worktree on disk in the reusable pool.
     /// Never auto-deletes worktrees, auto-merges branches, or deletes branches.
-    pub async fn archive_worker(&self, worker_id: &str, _force: bool) -> Result<Worker, DaemonError> {
-        let worker = self
+    pub async fn archive_agent(&self, agent_id: &str, _force: bool) -> Result<Agent, DaemonError> {
+        let agent = self
             .store
-            .get_worker(worker_id)?
-            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+            .get_agent(agent_id)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
 
-        if let Err(err) = self.backend.close_worker(&worker).await {
-            warn!(worker_id = %worker.id, %err, "failed to close worker surface during archive");
+        if let Err(err) = self.backend.close_agent(&agent).await {
+            warn!(agent_id = %agent.id, %err, "failed to close agent surface during archive");
         }
 
-        let mut archived = worker;
-        archived.status = WorkerStatus::Archived;
+        let mut archived = agent;
+        archived.status = AgentStatus::Archived;
         archived.pending_question = None;
         archived.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_worker(&archived)?;
-        let _ = self.store.remove_attention_for_worker(&archived.id)?;
+        self.store.upsert_agent(&archived)?;
+        let _ = self.store.remove_attention_for_agent(&archived.id)?;
         if self.store.get_focus()?.as_deref() == Some(archived.id.as_str()) {
             self.store.set_focus(None)?;
         }
@@ -447,43 +447,43 @@ impl DaemonRuntime {
         Ok(archived)
     }
 
-    /// Recreates a Worker's branch on its existing worktree from a different local base branch
+    /// Recreates an Agent's branch on its existing worktree from a different local base branch
     /// via `git checkout [-f] -B <branch> <base_branch>`, updates `branch_name` in SQLite,
     /// dispatches `/clear` (`CliControlAction::Clear`), and notifies runtime subscribers.
     /// Refuses dirty worktrees unless `force` is true without modifying git state or clearing.
-    pub async fn reset_worker_branch(
+    pub async fn reset_agent_branch(
         &self,
-        worker_id: Option<&str>,
+        agent_id: Option<&str>,
         base_branch: &str,
         branch_name: Option<&str>,
         force: bool,
-    ) -> Result<Worker, DaemonError> {
-        let mut worker = self.resolve_target_worker(worker_id)?;
-        let target_path = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+    ) -> Result<Agent, DaemonError> {
+        let mut agent = self.resolve_target_agent(agent_id)?;
+        let target_path = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
         let branch = branch_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                worker
+                agent
                     .branch_name
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| format!("worker/{}", slugify_branch_name(&worker.name)));
+            .unwrap_or_else(|| format!("agent/{}", slugify_branch_name(&agent.name)));
 
         reset_worktree_branch(target_path, &branch, base_branch, force)?;
 
-        worker.branch_name = Some(branch);
-        worker.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_worker(&worker)?;
+        agent.branch_name = Some(branch);
+        agent.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_agent(&agent)?;
         self.notify_changed();
 
-        self.control_worker_cli(Some(&worker.id), CliControlAction::Clear)
+        self.control_agent_cli(Some(&agent.id), CliControlAction::Clear)
             .await?;
 
-        Ok(worker)
+        Ok(agent)
     }
 }

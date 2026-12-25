@@ -3,11 +3,11 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-type WorkerCli = "omp";
+type AgentCli = "omp";
 type DeliverAs = "steer" | "followUp";
 
-interface WorkerDescriptor {
-  cli: WorkerCli;
+interface AgentDescriptor {
+  cli: AgentCli;
   pid: number;
   proc_start_time?: number;
   session_id?: string;
@@ -159,11 +159,11 @@ function ompIpcSocketPath(pid: number): string {
 }
 
 function descriptorPath(pid: number): string {
-  return join(hypersessionStateDir(), "workers", `${pid}.json`);
+  return join(hypersessionStateDir(), "agents", `${pid}.json`);
 }
 
-function writeDescriptor(desc: WorkerDescriptor): void {
-  const dir = join(hypersessionStateDir(), "workers");
+function writeDescriptor(desc: AgentDescriptor): void {
+  const dir = join(hypersessionStateDir(), "agents");
   mkdirSync(dir, { recursive: true });
   const target = descriptorPath(desc.pid);
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
@@ -187,9 +187,9 @@ function removeSocket(path: string): void {
   }
 }
 
-function emitWorkerEvent(event: Record<string, unknown>): void {
+function emitAgentEvent(event: Record<string, unknown>): void {
   const sockPath = hypersessionControlSocket();
-  const payload = JSON.stringify({ type: "worker_event", event }) + "\n";
+  const payload = JSON.stringify({ type: "agent_event", event }) + "\n";
   try {
     const client: Socket = createConnection(sockPath);
     client.setTimeout(500);
@@ -310,7 +310,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
   };
 
   const emitRegistered = (): void => {
-    emitWorkerEvent({
+    emitAgentEvent({
       type: "registered",
       cli: "omp",
       pid,
@@ -445,7 +445,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
   const cleanup = (): void => {
     if (cleanedUp) return;
     cleanedUp = true;
-    emitWorkerEvent({ type: "shutdown", cli: "omp", pid });
+    emitAgentEvent({ type: "shutdown", cli: "omp", pid });
     if (ipcServer) {
       try {
         ipcServer.close();
@@ -481,7 +481,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
       publishDescriptor();
     }
     if (source) {
-      emitWorkerEvent({ type: "turn_started", cli: "omp", pid, source });
+      emitAgentEvent({ type: "turn_started", cli: "omp", pid, source });
     }
   });
 
@@ -489,7 +489,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     lastCtx = ctx;
     state = "working";
     publishDescriptor();
-    emitWorkerEvent({ type: "turn_started", cli: "omp", pid, source: undefined });
+    emitAgentEvent({ type: "turn_started", cli: "omp", pid, source: undefined });
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -503,7 +503,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     lastCtx = ctx;
     state = "waiting";
     publishDescriptor();
-    emitWorkerEvent({
+    emitAgentEvent({
       type: "needs_input",
       cli: "omp",
       pid,
@@ -516,7 +516,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     lastCtx = ctx;
     state = "working";
     publishDescriptor();
-    emitWorkerEvent({ type: "question_answered", cli: "omp", pid });
+    emitAgentEvent({ type: "question_answered", cli: "omp", pid });
   });
 
   pi.on("agent_end", (event, ctx) => {
@@ -524,7 +524,7 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     lastCtx = ctx;
     state = "idle";
     publishDescriptor();
-    emitWorkerEvent({
+    emitAgentEvent({
       type: "turn_completed",
       cli: "omp",
       pid,

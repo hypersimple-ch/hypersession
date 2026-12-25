@@ -2,14 +2,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hypersession_core::{DispatchMode, PendingQuestion, Worker, WorkerCli};
+use hypersession_core::{DispatchMode, PendingQuestion, Agent, AgentCli};
 use tracing::{debug, warn};
 
 use crate::adapters::{
-    CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    CliControlAction, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
     dispatch_omp,
 };
-use crate::discovery::{DiscoveredWorker, DiscoveryPaths, discover_workers};
+use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
 use crate::questions::{AnswerQuestionResult, answer_agy_question, answer_omp_question};
@@ -20,9 +20,9 @@ use crate::transcripts::{
 };
 use crate::transport::{KittyWindowInfo, OmpIpcRequest, TerminalTransport, TransportError};
 
-/// Recent Worker context returned by `WorkerBackend::read_context`.
+/// Recent Agent context returned by `AgentBackend::read_context`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkerContext {
+pub enum AgentContext {
     Transcript {
         path: PathBuf,
         entries: Vec<TranscriptEntry>,
@@ -32,19 +32,19 @@ pub enum WorkerContext {
     },
 }
 
-/// Request payload for spawning a new Worker through a `WorkerBackend`.
+/// Request payload for spawning a new Agent through a `AgentBackend`.
 #[derive(Debug, Clone)]
-pub struct SpawnWorkerRequest {
-    pub cli: WorkerCli,
+pub struct SpawnAgentRequest {
+    pub cli: AgentCli,
     pub cwd: PathBuf,
     pub name: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
 }
 
-/// Backend handle metadata produced when spawning a new Worker.
+/// Backend handle metadata produced when spawning a new Agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpawnedWorkerHandle {
+pub struct SpawnedAgentHandle {
     pub pid: u32,
     pub proc_start_time: Option<u64>,
     pub kitty_socket: Option<String>,
@@ -55,92 +55,92 @@ pub struct SpawnedWorkerHandle {
 
 /// Discovery and liveness metadata returned for a single reconciliation pass.
 #[derive(Debug, Clone, Default)]
-pub struct WorkerLivenessReport {
-    pub discovered: Vec<DiscoveredWorker>,
-    /// IDs from the provided `existing` Workers that are confirmed dead
+pub struct AgentLivenessReport {
+    pub discovered: Vec<DiscoveredAgent>,
+    /// IDs from the provided `existing` Agents that are confirmed dead
     /// (e.g., exited process, reused PID, or closed host window).
-    pub dead_worker_ids: Vec<String>,
+    pub dead_agent_ids: Vec<String>,
 }
 
-/// Async seam separating the Worker control plane from Kitty and CLI-specific mechanics.
+/// Async seam separating the Agent control plane from Kitty and CLI-specific mechanics.
 #[async_trait::async_trait]
-pub trait WorkerBackend: Send + Sync {
+pub trait AgentBackend: Send + Sync {
     async fn discover_for_reconcile(
         &self,
-        existing: &[Worker],
-    ) -> Result<WorkerLivenessReport, TransportError>;
+        existing: &[Agent],
+    ) -> Result<AgentLivenessReport, TransportError>;
 
-    async fn spawn_worker(
+    async fn spawn_agent(
         &self,
-        request: &SpawnWorkerRequest,
-    ) -> Result<SpawnedWorkerHandle, TransportError>;
+        request: &SpawnAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError>;
 
     async fn dispatch(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         message: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError>;
 
-    async fn list_skills(&self, _worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+    async fn list_skills(&self, _agent: &Agent) -> Result<Vec<SkillEntry>, TransportError> {
         Ok(Vec::new())
     }
 
     async fn dispatch_slash_command(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         command_text: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
-        self.dispatch(worker, command_text, mode).await
+        self.dispatch(agent, command_text, mode).await
     }
 
     async fn answer_question(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         question: &PendingQuestion,
         answer: &str,
     ) -> Result<AnswerQuestionResult, TransportError>;
 
-    async fn cancel(&self, worker: &Worker) -> Result<(), TransportError>;
+    async fn cancel(&self, agent: &Agent) -> Result<(), TransportError>;
 
     async fn control(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         action: &CliControlAction,
     ) -> Result<(), TransportError>;
 
-    async fn list_models(&self, workers: &[Worker]) -> Result<Vec<String>, TransportError>;
+    async fn list_models(&self, agents: &[Agent]) -> Result<Vec<String>, TransportError>;
 
     async fn read_context(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         max_turns: usize,
-    ) -> Result<WorkerContext, TransportError>;
+    ) -> Result<AgentContext, TransportError>;
 
     /// Optional visual presentation for logical Focus (e.g., focusing a Kitty window).
     /// Implementations without a visual surface succeed as a no-op.
-    async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError>;
+    async fn present_agent(&self, agent: &Agent) -> Result<(), TransportError>;
 
-    /// Optional teardown of the Worker's underlying session/window when archived.
+    /// Optional teardown of the Agent's underlying session/window when archived.
     /// Implementations without a managed surface succeed as a no-op.
-    async fn close_worker(&self, worker: &Worker) -> Result<(), TransportError>;
+    async fn close_agent(&self, agent: &Agent) -> Result<(), TransportError>;
 
-    /// Optional check for whether the Worker's UI surface currently has user focus
+    /// Optional check for whether the Agent's UI surface currently has user focus
     /// (used for ADR-0003 silent keyboard-completion routing).
-    async fn is_worker_focused(&self, worker: &Worker) -> Option<bool>;
+    async fn is_agent_focused(&self, agent: &Agent) -> Option<bool>;
 }
 
-fn worker_target(worker: &Worker) -> WorkerTarget<'_> {
-    WorkerTarget {
-        pid: worker.pid,
-        kitty_socket: worker.kitty_socket.as_deref(),
-        kitty_window_id: worker.kitty_window_id,
+fn agent_target(agent: &Agent) -> AgentTarget<'_> {
+    AgentTarget {
+        pid: agent.pid,
+        kitty_socket: agent.kitty_socket.as_deref(),
+        kitty_window_id: agent.kitty_window_id,
     }
 }
 
-fn build_worker_command(
-    cli: WorkerCli,
+fn build_agent_command(
+    cli: AgentCli,
     model: Option<&str>,
     prompt: Option<&str>,
 ) -> Vec<String> {
@@ -151,11 +151,11 @@ fn build_worker_command(
     }
     if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
         match cli {
-            WorkerCli::Agy => {
+            AgentCli::Agy => {
                 cmd.push("--prompt-interactive".to_string());
                 cmd.push(p.to_string());
             }
-            WorkerCli::Omp => {
+            AgentCli::Omp => {
                 cmd.push(p.to_string());
             }
         }
@@ -163,42 +163,42 @@ fn build_worker_command(
     cmd
 }
 
-/// Resolves the JSONL transcript file path for an `agy` or `omp` Worker if it exists.
-pub fn resolve_transcript_path(worker: &Worker) -> Option<PathBuf> {
-    if let Some(path) = &worker.transcript_path
+/// Resolves the JSONL transcript file path for an `agy` or `omp` Agent if it exists.
+pub fn resolve_transcript_path(agent: &Agent) -> Option<PathBuf> {
+    if let Some(path) = &agent.transcript_path
         && path.is_file()
     {
         return Some(path.clone());
     }
-    match worker.cli {
-        WorkerCli::Agy => {
-            let conv_id = worker.session_id.as_deref()?;
+    match agent.cli {
+        AgentCli::Agy => {
+            let conv_id = agent.session_id.as_deref()?;
             let path = default_agy_transcript_path(conv_id)?;
             path.is_file().then_some(path)
         }
-        WorkerCli::Omp => {
+        AgentCli::Omp => {
             let sessions_dir = default_omp_sessions_dir()?;
-            let cwd = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+            let cwd = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
             let home_dir = std::env::var_os("HOME").map(PathBuf::from);
             resolve_omp_transcript_path(
                 &sessions_dir,
                 cwd,
-                worker.session_id.as_deref(),
+                agent.session_id.as_deref(),
                 home_dir.as_deref(),
             )
         }
     }
 }
 
-/// `WorkerBackend` adapter for Kitty-hosted `omp` and `agy` CLI Workers over `TerminalTransport`.
-pub struct KittyWorkerBackend {
+/// `AgentBackend` adapter for Kitty-hosted `omp` and `agy` CLI Agents over `TerminalTransport`.
+pub struct KittyAgentBackend {
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
     agy_settings_path: Option<PathBuf>,
     skill_paths: SkillSearchPaths,
 }
 
-impl KittyWorkerBackend {
+impl KittyAgentBackend {
     pub fn new(transport: Arc<dyn TerminalTransport>, discovery_paths: DiscoveryPaths) -> Self {
         Self {
             transport,
@@ -208,7 +208,7 @@ impl KittyWorkerBackend {
         }
     }
 
-    /// Overrides the AGY `settings.json` path used to auto-trust new Worker workspaces.
+    /// Overrides the AGY `settings.json` path used to auto-trust new Agent workspaces.
     /// Pass `None` to disable automatic `trustedWorkspaces` updates.
     pub fn with_agy_settings_path(mut self, path: Option<PathBuf>) -> Self {
         self.agy_settings_path = path;
@@ -231,11 +231,11 @@ impl KittyWorkerBackend {
 }
 
 #[async_trait::async_trait]
-impl WorkerBackend for KittyWorkerBackend {
+impl AgentBackend for KittyAgentBackend {
     async fn discover_for_reconcile(
         &self,
-        existing: &[Worker],
-    ) -> Result<WorkerLivenessReport, TransportError> {
+        existing: &[Agent],
+    ) -> Result<AgentLivenessReport, TransportError> {
         let sockets = match self.transport.discover_sockets().await {
             Ok(s) => s,
             Err(err) => {
@@ -268,12 +268,12 @@ impl WorkerBackend for KittyWorkerBackend {
             _ => false,
         };
 
-        let discovered = discover_workers(&self.discovery_paths, &kitty_windows)
+        let discovered = discover_agents(&self.discovery_paths, &kitty_windows)
             .into_iter()
             .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
             .collect();
 
-        let mut dead_worker_ids = Vec::new();
+        let mut dead_agent_ids = Vec::new();
         for current in existing {
             let pid_alive = is_pid_alive_with_start_time(
                 &self.discovery_paths.proc_root,
@@ -282,21 +282,21 @@ impl WorkerBackend for KittyWorkerBackend {
             );
             let window_closed = is_window_closed(&current.kitty_socket, current.kitty_window_id);
             if !pid_alive || window_closed {
-                dead_worker_ids.push(current.id.clone());
+                dead_agent_ids.push(current.id.clone());
             }
         }
 
-        Ok(WorkerLivenessReport {
+        Ok(AgentLivenessReport {
             discovered,
-            dead_worker_ids,
+            dead_agent_ids,
         })
     }
 
-    async fn spawn_worker(
+    async fn spawn_agent(
         &self,
-        request: &SpawnWorkerRequest,
-    ) -> Result<SpawnedWorkerHandle, TransportError> {
-        if request.cli == WorkerCli::Agy
+        request: &SpawnAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        if request.cli == AgentCli::Agy
             && let Some(settings_path) = &self.agy_settings_path
         {
             match ensure_agy_workspace_trusted(settings_path, &request.cwd) {
@@ -324,7 +324,7 @@ impl WorkerBackend for KittyWorkerBackend {
             TransportError::SocketUnavailable("no kitty socket found".to_string())
         })?;
 
-        let cmd = build_worker_command(
+        let cmd = build_agent_command(
             request.cli,
             request.model.as_deref(),
             request.prompt.as_deref(),
@@ -358,7 +358,7 @@ impl WorkerBackend for KittyWorkerBackend {
             })
             .unwrap_or(0);
 
-        Ok(SpawnedWorkerHandle {
+        Ok(SpawnedAgentHandle {
             pid,
             proc_start_time: None,
             kitty_socket: Some(socket),
@@ -370,31 +370,31 @@ impl WorkerBackend for KittyWorkerBackend {
 
     async fn dispatch(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         message: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
-        let target = worker_target(worker);
-        match worker.cli {
-            WorkerCli::Omp => dispatch_omp(self.transport.as_ref(), target, message, mode).await,
-            WorkerCli::Agy => dispatch_agy(self.transport.as_ref(), target, message, mode).await,
+        let target = agent_target(agent);
+        match agent.cli {
+            AgentCli::Omp => dispatch_omp(self.transport.as_ref(), target, message, mode).await,
+            AgentCli::Agy => dispatch_agy(self.transport.as_ref(), target, message, mode).await,
         }
     }
 
-    async fn list_skills(&self, worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
-        let cwd = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
-        Ok(discover_skills(worker.cli, cwd, &self.skill_paths))
+    async fn list_skills(&self, agent: &Agent) -> Result<Vec<SkillEntry>, TransportError> {
+        let cwd = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
+        Ok(discover_skills(agent.cli, cwd, &self.skill_paths))
     }
 
     async fn dispatch_slash_command(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         command_text: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
         crate::adapters::dispatch_slash_command(
             self.transport.as_ref(),
-            worker_target(worker),
+            agent_target(agent),
             command_text,
             mode,
         )
@@ -403,50 +403,50 @@ impl WorkerBackend for KittyWorkerBackend {
 
     async fn answer_question(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         question: &PendingQuestion,
         answer: &str,
     ) -> Result<AnswerQuestionResult, TransportError> {
-        let target = worker_target(worker);
-        match worker.cli {
-            WorkerCli::Agy => {
+        let target = agent_target(agent);
+        match agent.cli {
+            AgentCli::Agy => {
                 answer_agy_question(self.transport.as_ref(), target, question, answer).await
             }
-            WorkerCli::Omp => {
+            AgentCli::Omp => {
                 answer_omp_question(self.transport.as_ref(), target, question, answer).await
             }
         }
     }
 
-    async fn cancel(&self, worker: &Worker) -> Result<(), TransportError> {
-        let target = worker_target(worker);
-        match worker.cli {
-            WorkerCli::Omp => cancel_omp(self.transport.as_ref(), target).await,
-            WorkerCli::Agy => cancel_agy(self.transport.as_ref(), target).await,
+    async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {
+        let target = agent_target(agent);
+        match agent.cli {
+            AgentCli::Omp => cancel_omp(self.transport.as_ref(), target).await,
+            AgentCli::Agy => cancel_agy(self.transport.as_ref(), target).await,
         }
     }
 
     async fn control(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         action: &CliControlAction,
     ) -> Result<(), TransportError> {
-        let target = worker_target(worker);
-        match worker.cli {
-            WorkerCli::Omp => control_omp(self.transport.as_ref(), target, action).await,
-            WorkerCli::Agy => control_agy(self.transport.as_ref(), target, action).await,
+        let target = agent_target(agent);
+        match agent.cli {
+            AgentCli::Omp => control_omp(self.transport.as_ref(), target, action).await,
+            AgentCli::Agy => control_agy(self.transport.as_ref(), target, action).await,
         }
     }
 
-    async fn list_models(&self, workers: &[Worker]) -> Result<Vec<String>, TransportError> {
+    async fn list_models(&self, agents: &[Agent]) -> Result<Vec<String>, TransportError> {
         let mut models = Vec::new();
-        for worker in workers
+        for agent in agents
             .iter()
-            .filter(|w| w.cli == WorkerCli::Omp && w.pid > 0)
+            .filter(|w| w.cli == AgentCli::Omp && w.pid > 0)
         {
             if let Ok(resp) = self
                 .transport
-                .omp_ipc_request(worker.pid, &OmpIpcRequest::ListModels)
+                .omp_ipc_request(agent.pid, &OmpIpcRequest::ListModels)
                 .await
                 && resp.ok
                 && let Some(found) = resp.models
@@ -464,39 +464,39 @@ impl WorkerBackend for KittyWorkerBackend {
 
     async fn read_context(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         max_turns: usize,
-    ) -> Result<WorkerContext, TransportError> {
-        if let Some(path) = resolve_transcript_path(worker) {
-            let entries = read_transcript_tail(worker.cli, &path, max_turns).map_err(|err| {
+    ) -> Result<AgentContext, TransportError> {
+        if let Some(path) = resolve_transcript_path(agent) {
+            let entries = read_transcript_tail(agent.cli, &path, max_turns).map_err(|err| {
                 TransportError::Other(format!(
                     "failed to read transcript {}: {err}",
                     path.display()
                 ))
             })?;
-            return Ok(WorkerContext::Transcript { path, entries });
+            return Ok(AgentContext::Transcript { path, entries });
         }
 
-        let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) else {
+        let (Some(sock), Some(wid)) = (&agent.kitty_socket, agent.kitty_window_id) else {
             return Err(TransportError::SocketUnavailable(format!(
-                "no transcript or kitty target for worker {}",
-                worker.id
+                "no transcript or kitty target for agent {}",
+                agent.id
             )));
         };
         let lines = if max_turns == 0 { 100 } else { max_turns * 6 };
         let text = self.transport.get_text(sock, wid, lines).await?;
-        Ok(WorkerContext::ScreenText { text })
+        Ok(AgentContext::ScreenText { text })
     }
 
-    async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError> {
-        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
+    async fn present_agent(&self, agent: &Agent) -> Result<(), TransportError> {
+        if let (Some(sock), Some(wid)) = (&agent.kitty_socket, agent.kitty_window_id) {
             self.transport.focus_window(sock, wid).await?;
         }
         Ok(())
     }
 
-    async fn close_worker(&self, worker: &Worker) -> Result<(), TransportError> {
-        if let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) {
+    async fn close_agent(&self, agent: &Agent) -> Result<(), TransportError> {
+        if let (Some(sock), Some(wid)) = (&agent.kitty_socket, agent.kitty_window_id) {
             match self.transport.close_window(sock, wid).await {
                 Ok(())
                 | Err(TransportError::WindowClosed { .. })
@@ -507,8 +507,8 @@ impl WorkerBackend for KittyWorkerBackend {
         Ok(())
     }
 
-    async fn is_worker_focused(&self, worker: &Worker) -> Option<bool> {
-        let (Some(sock), Some(wid)) = (&worker.kitty_socket, worker.kitty_window_id) else {
+    async fn is_agent_focused(&self, agent: &Agent) -> Option<bool> {
+        let (Some(sock), Some(wid)) = (&agent.kitty_socket, agent.kitty_window_id) else {
             return None;
         };
         let windows = self.transport.list_windows(sock).await.ok()?;

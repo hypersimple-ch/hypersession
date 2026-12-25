@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, Store, ToolSpec,
-    TurnSummarizer, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    TurnSummarizer, VoiceProvider, Agent, AgentCli, AgentStatus,
 };
 use hypersession_orchestrator::{
     COMPACT_KEEP_RECENT_ENTRIES, COMPACT_MIN_UNCOMPACTED_ENTRIES, PromptContext, PromptProfile,
@@ -11,10 +11,10 @@ use hypersession_orchestrator::{
 };
 use serde_json::json;
 
-fn sample_worker(id: &str, name: &str, status: WorkerStatus, summary: Option<&str>) -> Worker {
-    Worker {
+fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>) -> Agent {
+    Agent {
         id: id.to_string(),
-        cli: WorkerCli::Omp,
+        cli: AgentCli::Omp,
         name: name.to_string(),
         adopted: false,
         pid: 1234,
@@ -38,11 +38,11 @@ fn sample_worker(id: &str, name: &str, status: WorkerStatus, summary: Option<&st
     }
 }
 
-fn sample_attention(worker_id: &str, worker_name: &str) -> AttentionItem {
+fn sample_attention(agent_id: &str, agent_name: &str) -> AttentionItem {
     AttentionItem {
         id: "att-1".to_string(),
-        worker_id: worker_id.to_string(),
-        worker_name: worker_name.to_string(),
+        agent_id: agent_id.to_string(),
+        agent_name: agent_name.to_string(),
         reason: AttentionReason::NeedsInput,
         summary: "Schema migration ready".to_string(),
         needs_from_user: Some("Approve column rename?".to_string()),
@@ -53,10 +53,10 @@ fn sample_attention(worker_id: &str, worker_name: &str) -> AttentionItem {
 
 #[test]
 fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
-    let w1 = sample_worker("w1", "Auth", WorkerStatus::Running, Some("Refactoring JWT"));
-    let mut w2 = sample_worker("w2", "Billing", WorkerStatus::NeedsInput, None);
+    let w1 = sample_agent("w1", "Auth", AgentStatus::Running, Some("Refactoring JWT"));
+    let mut w2 = sample_agent("w2", "Billing", AgentStatus::NeedsInput, None);
     w2.needs_from_user = Some("Approve rename?".to_string());
-    let w_archived = sample_worker("w3", "Old", WorkerStatus::Archived, Some("Done"));
+    let w_archived = sample_agent("w3", "Old", AgentStatus::Archived, Some("Done"));
     let attention = vec![sample_attention("w2", "Billing")];
 
     let profile = UltraBriefBilingualProfile;
@@ -88,8 +88,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(history.contains("[Orchestrator] Dispatched."));
 
     let ctx = PromptContext {
-        workers: vec![w1, w2, w_archived],
-        focused_worker_id: Some("w1".to_string()),
+        agents: vec![w1, w2, w_archived],
+        focused_agent_id: Some("w1".to_string()),
         attention_queue: attention,
         history_summary: None,
         history_text: Some(history),
@@ -98,9 +98,9 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
 
     let instructions = profile.build_instructions(&ctx);
     assert!(instructions.contains("Voice & Brevity (STRICT):"));
-    assert!(instructions.contains("NEVER to prompts or messages sent to Workers"));
+    assert!(instructions.contains("NEVER to prompts or messages sent to Agents"));
     assert!(instructions.contains("quick back-and-forth coordination turns brief aloud (~10–15 words"));
-    assert!(instructions.contains("summarizing a Worker's conversation state or progress"));
+    assert!(instructions.contains("summarizing an Agent's conversation state or progress"));
     assert!(instructions.contains("explain something in depth or clear up confusion"));
     assert!(instructions.contains("1 to 3 words"));
     assert!(instructions.contains("Reserve fuller spoken replies"));
@@ -108,8 +108,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("without requiring meta phrasing"));
     assert!(instructions.contains("list_projects"));
     assert!(instructions.contains("list_models"));
-    assert!(instructions.contains("list_workers"));
-    assert!(instructions.contains("no Worker has Focus"));
+    assert!(instructions.contains("list_agents"));
+    assert!(instructions.contains("no Agent has Focus"));
     assert!(instructions.contains("without asking the user to repeat the task"));
     assert!(instructions.contains("mid-thought pauses"));
     assert!(instructions.contains("Do NOT dispatch or launch prematurely"));
@@ -118,10 +118,10 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(!instructions.to_lowercase().contains("head-start"));
     assert!(!instructions.to_lowercase().contains("head start"));
     assert!(!instructions.contains("without editing code yet"));
-    assert!(!instructions.contains("get_worker_diff"));
+    assert!(!instructions.contains("get_agent_diff"));
     assert!(instructions.contains("NO Over-Summarizing"));
     assert!(instructions.contains("NEVER compress"));
-    assert!(instructions.contains("do NOT wait until the Worker finishes"));
+    assert!(instructions.contains("do NOT wait until the Agent finishes"));
     assert!(instructions.contains("agy` ingests dispatched messages mid-turn"));
     assert!(instructions.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
     assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
@@ -134,17 +134,17 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("Pending Attention Queue:"));
     assert!(instructions.contains("Session resumed from idle standby"));
     assert!(instructions.contains("[User] Check auth"));
-    assert!(instructions.contains("immediately call `create_worker` without `prompt`"));
+    assert!(instructions.contains("immediately call `create_agent` without `prompt`"));
     assert!(instructions.contains("never ask for a model or a task first"));
     assert!(instructions.contains("same utterance"));
-    assert!(instructions.contains("reset_worker_branch"));
+    assert!(instructions.contains("reset_agent_branch"));
     assert!(instructions.contains("branchName"));
     assert!(instructions.contains("baseBranch"));
     assert!(instructions.contains("call_skill"));
     assert!(instructions.contains("pending_question"));
     assert!(instructions.contains("Pass `option`"));
 
-    let mut w_needs = sample_worker("w4", "Db", WorkerStatus::NeedsInput, Some("Waiting"));
+    let mut w_needs = sample_agent("w4", "Db", AgentStatus::NeedsInput, Some("Waiting"));
     w_needs.pending_question = Some(hypersession_core::PendingQuestion {
         request_id: "q-db".into(),
         question: "Which database?".into(),
@@ -167,8 +167,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
         created_at: "2026-01-01T00:00:00Z".into(),
     });
     let ctx_needs = PromptContext {
-        workers: vec![w_needs],
-        focused_worker_id: Some("w4".to_string()),
+        agents: vec![w_needs],
+        focused_agent_id: Some("w4".to_string()),
         ..Default::default()
     };
     let rendered = profile.build_instructions(&ctx_needs);
@@ -181,8 +181,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
 #[test]
 fn build_session_config_reads_live_store_state_and_history() {
     let store = Store::open_in_memory().expect("in-memory store");
-    let w = sample_worker("w1", "Nav", WorkerStatus::Running, Some("Fixing sidebar"));
-    store.upsert_worker(&w).unwrap();
+    let w = sample_agent("w1", "Nav", AgentStatus::Running, Some("Fixing sidebar"));
+    store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
     store
         .upsert_attention(&sample_attention("w1", "Nav"))
@@ -201,10 +201,10 @@ fn build_session_config_reads_live_store_state_and_history() {
         .unwrap();
 
     let tools = vec![ToolSpec {
-        name: "list_workers".to_string(),
-        description: "List workers".to_string(),
+        name: "list_agents".to_string(),
+        description: "List agents".to_string(),
         parameters: json!({ "type": "object", "properties": {}, "required": [] }),
-        group: "workers_read".to_string(),
+        group: "agents_read".to_string(),
     }];
 
     let cfg = build_session_config(&UltraBriefBilingualProfile, &store, tools.clone(), true);
@@ -220,9 +220,9 @@ struct CustomTestProfile;
 impl PromptProfile for CustomTestProfile {
     fn build_instructions(&self, ctx: &PromptContext) -> String {
         format!(
-            "CUSTOM: workers={}, focus={:?}",
-            ctx.workers.len(),
-            ctx.focused_worker_id
+            "CUSTOM: agents={}, focus={:?}",
+            ctx.agents.len(),
+            ctx.focused_agent_id
         )
     }
 }
@@ -231,24 +231,24 @@ impl PromptProfile for CustomTestProfile {
 fn custom_prompt_profile_replaces_instructions() {
     let store = Store::open_in_memory().expect("in-memory store");
     let cfg = build_session_config(&CustomTestProfile, &store, vec![], false);
-    assert_eq!(cfg.instructions, "CUSTOM: workers=0, focus=None");
+    assert_eq!(cfg.instructions, "CUSTOM: agents=0, focus=None");
 }
 
 #[test]
-fn build_session_config_prunes_stale_silent_context_sync_for_workers_with_summary() {
+fn build_session_config_prunes_stale_silent_context_sync_for_agents_with_summary() {
     let store = Store::open_in_memory().expect("in-memory store");
-    // Auth has a non-empty last_summary rendered in Active Workers -> stale sync pruned.
-    let mut auth = sample_worker("w1", "Auth", WorkerStatus::Running, Some("JWT refactored"));
+    // Auth has a non-empty last_summary rendered in Active Agents -> stale sync pruned.
+    let mut auth = sample_agent("w1", "Auth", AgentStatus::Running, Some("JWT refactored"));
     auth.pid = 1001;
     // Docs has no last_summary -> sync preserved in resume history.
-    let mut docs = sample_worker("w2", "Docs", WorkerStatus::Running, None);
+    let mut docs = sample_agent("w2", "Docs", AgentStatus::Running, None);
     docs.pid = 1002;
-    // Old is archived -> not rendered in Active Workers, so sync preserved.
-    let mut old = sample_worker("w3", "Old", WorkerStatus::Archived, Some("Final summary"));
+    // Old is archived -> not rendered in Active Agents, so sync preserved.
+    let mut old = sample_agent("w3", "Old", AgentStatus::Archived, Some("Final summary"));
     old.pid = 1003;
-    store.upsert_worker(&auth).unwrap();
-    store.upsert_worker(&docs).unwrap();
-    store.upsert_worker(&old).unwrap();
+    store.upsert_agent(&auth).unwrap();
+    store.upsert_agent(&docs).unwrap();
+    store.upsert_agent(&old).unwrap();
     store.set_focus(Some("w1")).unwrap();
 
     let messages = vec![
@@ -301,15 +301,15 @@ fn build_session_config_prunes_stale_silent_context_sync_for_workers_with_summar
     assert!(cfg.instructions.contains("JWT refactored"));
     assert!(
         !cfg.instructions.contains("Old auth summary"),
-        "stale [CONTEXT_SYNC] for active worker with summary must be filtered out"
+        "stale [CONTEXT_SYNC] for active agent with summary must be filtered out"
     );
     assert!(
         cfg.instructions.contains("Updated README"),
-        "[CONTEXT_SYNC] for active worker without summary must be kept"
+        "[CONTEXT_SYNC] for active agent without summary must be kept"
     );
     assert!(
         cfg.instructions.contains("Archived note"),
-        "[CONTEXT_SYNC] for archived worker (not in Active Workers) must be kept"
+        "[CONTEXT_SYNC] for archived agent (not in Active Agents) must be kept"
     );
     assert!(cfg.instructions.contains("[User] Keep moving"));
 }

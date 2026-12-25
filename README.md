@@ -1,6 +1,6 @@
 # hypersession
 
-Single-process Rust voice-first coordinator for steering multiple concurrent coding-agent Workers (`agy` and `omp`) running natively in **Kitty** terminals, with selectable realtime voice backends (**ElevenLabs Realtime Conversations**, **OpenAI Realtime**, and **Gemini Live (`gemini-live-1`)**), embedded pure-Rust acoustic echo cancellation (`aec3`), SQLite state, a `ratatui` Command-Center TUI, and a Unix control socket for instant global hotkeys.
+Single-process Rust voice-first coordinator for steering multiple concurrent coding-agent Agents (`agy` and `omp`) running natively in **Kitty** terminals, with selectable realtime voice backends (**ElevenLabs Realtime Conversations**, **OpenAI Realtime**, and **Gemini Live (`gemini-live-1`)**), embedded pure-Rust acoustic echo cancellation (`aec3`), SQLite state, a `ratatui` Command-Center TUI, and a Unix control socket for instant global hotkeys.
 
 - Domain vocabulary: [GLOSSARY.md](./GLOSSARY.md)
 - Architecture decisions: [docs/adr/](./docs/adr/)
@@ -8,9 +8,9 @@ Single-process Rust voice-first coordinator for steering multiple concurrent cod
 ## Workspace Layout
 
 - `crates/core` — Domain types, `.env`/environment `AppConfig`, SQLite WAL `Store`, project discovery, Attention Queue & Turn Boundary rules, and backend `TurnSummarizer`.
-- `crates/terminal` — `TerminalTransport` (Kitty remote control + `omp` IPC), Worker discovery, git worktree helpers, JSONL transcript tail reading, clarifying-question delivery, fast synchronous `agy` hook handler, and `hypersession install`.
+- `crates/terminal` — `TerminalTransport` (Kitty remote control + `omp` IPC), Agent discovery, git worktree helpers, JSONL transcript tail reading, clarifying-question delivery, fast synchronous `agy` hook handler, and `hypersession install`.
 - `crates/voice` — Realtime WebSocket engine (ElevenLabs + OpenAI + Gemini Live), 13 Orchestrator tool schemas & prompts, idle standby/resume with pre-roll, 48kHz/24kHz `rubato` resampling, embedded `aec3`, lock-free mute/PTT gates, and `cpal` audio I/O with graceful `NullAudioIo` fallback.
-- `crates/daemon` — `DaemonRuntime`, Unix `ctl` socket server/client, Worker lifecycle reconciliation, event processing, `OrchestratorToolExecutor` (all 13 tools), and `VoiceBridge` wiring Realtime + audio + runtime.
+- `crates/daemon` — `DaemonRuntime`, Unix `ctl` socket server/client, Agent lifecycle reconciliation, event processing, `OrchestratorToolExecutor` (all 13 tools), and `VoiceBridge` wiring Realtime + audio + runtime.
 - `crates/cli` — `hypersession` binary: interactive `ratatui` Command-Center TUI, `--headless` daemon mode, `ctl` subcommand, fast `hook agy` subcommand, and `install` subcommand.
 
 ## Prerequisites
@@ -72,9 +72,9 @@ hypersession install
 
 | Key | Action |
 | --- | --- |
-| `j` / `k` / `↑` / `↓` | Move selection in Workers list |
-| `Enter` | Focus selected Worker (updates Focus in SQLite, clears its Attention item, invokes Kitty `focus-window`) |
-| `n` | Open Quick Spawn Worker modal (`Tab` switches Project/CLI/Prompt, `Space` on CLI toggles `omp`/`agy`, `Enter` spawns, `Esc` cancels) |
+| `j` / `k` / `↑` / `↓` | Move selection in Agents list |
+| `Enter` | Focus selected Agent (updates Focus in SQLite, clears its Attention item, invokes Kitty `focus-window`) |
+| `n` | Open Quick Spawn Agent modal (`Tab` switches Project/CLI/Prompt, `Space` on CLI toggles `omp`/`agy`, `Enter` spawns, `Esc` cancels) |
 | `a` | Acknowledge selected (or first) Attention Queue item |
 | `m` | Toggle microphone mute |
 | `Space` | Toggle Push-To-Talk while muted |

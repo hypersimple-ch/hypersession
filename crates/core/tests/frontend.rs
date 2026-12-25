@@ -6,7 +6,7 @@ use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
     OrchestratorRole, RuntimeFrontend, StreamingMessage, ToolSummary, VoiceProvider, VoiceState,
-    Worker, WorkerCli, WorkerStatus,
+    Agent, AgentCli, AgentStatus,
 };
 use tokio::sync::watch;
 
@@ -79,14 +79,14 @@ fn sample_snapshot() -> FrontendSnapshot {
             muted: false,
             ptt_active: false,
             aec_enabled: true,
-            focused_worker_id: Some("w-1".into()),
-            worker_count: 1,
+            focused_agent_id: Some("w-1".into()),
+            agent_count: 1,
             attention_count: 1,
             context_usage: None,
         },
-        workers: vec![Worker {
+        agents: vec![Agent {
             id: "w-1".into(),
-            cli: WorkerCli::Omp,
+            cli: AgentCli::Omp,
             name: "api".into(),
             adopted: true,
             pid: 4200,
@@ -99,7 +99,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             worktree_path: None,
             branch_name: Some("main".into()),
             model: None,
-            status: WorkerStatus::Running,
+            status: AgentStatus::Running,
             last_summary: Some("Working".into()),
             needs_from_user: None,
             pending_question: None,
@@ -110,8 +110,8 @@ fn sample_snapshot() -> FrontendSnapshot {
         }],
         attention: vec![AttentionItem {
             id: "a-1".into(),
-            worker_id: "w-1".into(),
-            worker_name: "api".into(),
+            agent_id: "w-1".into(),
+            agent_name: "api".into(),
             reason: AttentionReason::NeedsInput,
             summary: "Confirm?".into(),
             needs_from_user: Some("Yes/no".into()),
@@ -135,8 +135,8 @@ fn sample_snapshot() -> FrontendSnapshot {
             started_at: "2026-12-24T00:00:03Z".into(),
         }],
         tools: vec![ToolSummary {
-            name: "list_workers".into(),
-            group: "workers".into(),
+            name: "list_agents".into(),
+            group: "agents".into(),
             enabled: true,
         }],
     }
@@ -154,16 +154,16 @@ fn frontend_types_roundtrip_json() {
             request: CtlRequest::ToggleMute,
         },
         FrontendCommand::SwitchFocus {
-            worker_id: "w-1".into(),
+            agent_id: "w-1".into(),
         },
         FrontendCommand::AcknowledgeAttention {
-            worker_id: "w-1".into(),
+            agent_id: "w-1".into(),
         },
-        FrontendCommand::SpawnWorker {
+        FrontendCommand::SpawnAgent {
             project: "api".into(),
             name: Some("api-fix".into()),
             model: None,
-            cli: Some(WorkerCli::Agy),
+            cli: Some(AgentCli::Agy),
             prompt: Some("fix bug".into()),
             use_worktree: Some(true),
             branch_name: Some("fix/bug".into()),
@@ -171,11 +171,11 @@ fn frontend_types_roundtrip_json() {
             focus: true,
         },
         FrontendCommand::SetToolEnabled {
-            name: "list_workers".into(),
+            name: "list_agents".into(),
             enabled: false,
         },
         FrontendCommand::SetToolGroupEnabled {
-            group: "workers".into(),
+            group: "agents".into(),
             enabled: true,
         },
         FrontendCommand::LoadSettings,
@@ -197,8 +197,8 @@ fn frontend_types_roundtrip_json() {
                 status: None,
             },
         },
-        FrontendOutcome::WorkerSpawned {
-            worker: snap.workers[0].clone(),
+        FrontendOutcome::AgentSpawned {
+            agent: snap.agents[0].clone(),
         },
         FrontendOutcome::AttentionAcknowledged { acknowledged: true },
         FrontendOutcome::SettingsLoaded {
@@ -237,7 +237,7 @@ async fn runtime_frontend_snapshot_subscribe_and_execute() {
     let _ = rx.borrow_and_update();
     frontend
         .execute(FrontendCommand::SetToolEnabled {
-            name: "list_workers".into(),
+            name: "list_agents".into(),
             enabled: false,
         })
         .await

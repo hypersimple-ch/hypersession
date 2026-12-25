@@ -125,7 +125,7 @@ fn hook_agy_binary_delivers_event_to_live_daemon_socket() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"decision\":\"allow\"}");
 
-    // Verify daemon processed the WorkerEvent and enqueued an attention item.
+    // Verify daemon processed the AgentEvent and enqueued an attention item.
     let status_out = Command::new(bin_path())
         .arg("--socket")
         .arg(&sock)
@@ -137,7 +137,7 @@ fn hook_agy_binary_delivers_event_to_live_daemon_socket() {
         .unwrap();
     assert!(status_out.status.success());
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    assert_eq!(status_json["status"]["worker_count"], 1);
+    assert_eq!(status_json["status"]["agent_count"], 1);
     assert_eq!(status_json["status"]["attention_count"], 1);
 
     let pid = daemon.id().to_string();

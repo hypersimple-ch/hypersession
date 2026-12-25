@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use hypersession_core::DispatchMode;
 use hypersession_terminal::{
     CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
-    TransportError, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    TransportError, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
     dispatch_omp, dispatch_slash_command, list_omp_models,
 };
 
@@ -121,8 +121,8 @@ impl TerminalTransport for RecordingTransport {
     }
 }
 
-fn target(pid: u32) -> WorkerTarget<'static> {
-    WorkerTarget {
+fn target(pid: u32) -> AgentTarget<'static> {
+    AgentTarget {
         pid,
         kitty_socket: Some("unix:/tmp/kitty-1"),
         kitty_window_id: Some(7),

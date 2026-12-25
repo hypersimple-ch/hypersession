@@ -2,39 +2,39 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use hypersession_core::{DispatchMode, PendingQuestion, Worker};
+use hypersession_core::{DispatchMode, PendingQuestion, Agent};
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredWorker, SkillEntry,
-    SpawnWorkerRequest, SpawnedWorkerHandle, TransportError, WorkerBackend, WorkerContext,
-    WorkerLivenessReport, answer_worker_question_with_cli, read_transcript_tail,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredAgent, SkillEntry,
+    SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend, AgentContext,
+    AgentLivenessReport, answer_agent_question_with_cli, read_transcript_tail,
     resolve_transcript_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchCall {
-    pub worker_id: String,
+    pub agent_id: String,
     pub message: String,
     pub mode: DispatchMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlCall {
-    pub worker_id: String,
+    pub agent_id: String,
     pub action: CliControlAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerCall {
-    pub worker_id: String,
+    pub agent_id: String,
     pub question_id: String,
     pub answer: String,
 }
 
 #[derive(Default)]
-pub struct FakeWorkerBackend {
-    pub discovered: Mutex<Vec<DiscoveredWorker>>,
-    pub dead_worker_ids: Mutex<Vec<String>>,
-    pub spawned: Mutex<Vec<SpawnWorkerRequest>>,
+pub struct FakeAgentBackend {
+    pub discovered: Mutex<Vec<DiscoveredAgent>>,
+    pub dead_agent_ids: Mutex<Vec<String>>,
+    pub spawned: Mutex<Vec<SpawnAgentRequest>>,
     pub next_spawn_pid: Mutex<u32>,
     pub spawn_with_kitty: Mutex<bool>,
     pub dispatches: Mutex<Vec<DispatchCall>>,
@@ -44,7 +44,7 @@ pub struct FakeWorkerBackend {
     pub controls: Mutex<Vec<ControlCall>>,
     pub answers: Mutex<Vec<AnswerCall>>,
     pub models: Mutex<Vec<String>>,
-    pub presented_worker_ids: Mutex<Vec<String>>,
+    pub presented_agent_ids: Mutex<Vec<String>>,
     pub focus_map: Mutex<HashMap<String, bool>>,
     pub screen_text: Mutex<String>,
     pub screens: Mutex<VecDeque<String>>,
@@ -53,7 +53,7 @@ pub struct FakeWorkerBackend {
 }
 
 #[allow(dead_code)]
-impl FakeWorkerBackend {
+impl FakeAgentBackend {
     pub fn with_kitty_spawn(self) -> Self {
         *self.spawn_with_kitty.lock().unwrap() = true;
         *self.next_spawn_pid.lock().unwrap() = 5100;
@@ -67,30 +67,30 @@ impl FakeWorkerBackend {
         }
     }
 
-    pub fn set_worker_focused(&self, worker_id: &str, focused: bool) {
+    pub fn set_agent_focused(&self, agent_id: &str, focused: bool) {
         self.focus_map
             .lock()
             .unwrap()
-            .insert(worker_id.to_string(), focused);
+            .insert(agent_id.to_string(), focused);
     }
 }
 
 #[async_trait::async_trait]
-impl WorkerBackend for FakeWorkerBackend {
+impl AgentBackend for FakeAgentBackend {
     async fn discover_for_reconcile(
         &self,
-        _existing: &[Worker],
-    ) -> Result<WorkerLivenessReport, TransportError> {
-        Ok(WorkerLivenessReport {
+        _existing: &[Agent],
+    ) -> Result<AgentLivenessReport, TransportError> {
+        Ok(AgentLivenessReport {
             discovered: self.discovered.lock().unwrap().clone(),
-            dead_worker_ids: self.dead_worker_ids.lock().unwrap().clone(),
+            dead_agent_ids: self.dead_agent_ids.lock().unwrap().clone(),
         })
     }
 
-    async fn spawn_worker(
+    async fn spawn_agent(
         &self,
-        request: &SpawnWorkerRequest,
-    ) -> Result<SpawnedWorkerHandle, TransportError> {
+        request: &SpawnAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
         self.spawned.lock().unwrap().push(request.clone());
         let mut next = self.next_spawn_pid.lock().unwrap();
         let pid = if *next == 0 {
@@ -102,7 +102,7 @@ impl WorkerBackend for FakeWorkerBackend {
             cur
         };
         let with_kitty = *self.spawn_with_kitty.lock().unwrap();
-        Ok(SpawnedWorkerHandle {
+        Ok(SpawnedAgentHandle {
             pid,
             proc_start_time: None,
             kitty_socket: with_kitty.then(|| "unix:/tmp/fake-kitty".to_string()),
@@ -114,12 +114,12 @@ impl WorkerBackend for FakeWorkerBackend {
 
     async fn dispatch(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         message: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
         self.dispatches.lock().unwrap().push(DispatchCall {
-            worker_id: worker.id.clone(),
+            agent_id: agent.id.clone(),
             message: message.to_string(),
             mode,
         });
@@ -128,12 +128,12 @@ impl WorkerBackend for FakeWorkerBackend {
 
     async fn answer_question(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         question: &PendingQuestion,
         answer: &str,
     ) -> Result<AnswerQuestionResult, TransportError> {
         self.answers.lock().unwrap().push(AnswerCall {
-            worker_id: worker.id.clone(),
+            agent_id: agent.id.clone(),
             question_id: question.request_id.clone(),
             answer: answer.to_string(),
         });
@@ -150,7 +150,7 @@ impl WorkerBackend for FakeWorkerBackend {
                 delivery_method: AnswerDeliveryMethod::EscapeDispatchFallback,
             })
         } else {
-            let _ = answer_worker_question_with_cli;
+            let _ = answer_agent_question_with_cli;
             Ok(AnswerQuestionResult {
                 matched_option: matched,
                 used_other: false,
@@ -160,39 +160,39 @@ impl WorkerBackend for FakeWorkerBackend {
         }
     }
 
-    async fn cancel(&self, worker: &Worker) -> Result<(), TransportError> {
-        self.cancels.lock().unwrap().push(worker.id.clone());
+    async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {
+        self.cancels.lock().unwrap().push(agent.id.clone());
         Ok(())
     }
 
     async fn control(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         action: &CliControlAction,
     ) -> Result<(), TransportError> {
         self.controls.lock().unwrap().push(ControlCall {
-            worker_id: worker.id.clone(),
+            agent_id: agent.id.clone(),
             action: action.clone(),
         });
         Ok(())
     }
 
-    async fn list_models(&self, _workers: &[Worker]) -> Result<Vec<String>, TransportError> {
+    async fn list_models(&self, _agents: &[Agent]) -> Result<Vec<String>, TransportError> {
         Ok(self.models.lock().unwrap().clone())
     }
 
-    async fn list_skills(&self, _worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+    async fn list_skills(&self, _agent: &Agent) -> Result<Vec<SkillEntry>, TransportError> {
         Ok(self.skills.lock().unwrap().clone())
     }
 
     async fn dispatch_slash_command(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         command_text: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
         self.slash_dispatches.lock().unwrap().push(DispatchCall {
-            worker_id: worker.id.clone(),
+            agent_id: agent.id.clone(),
             message: command_text.to_string(),
             mode,
         });
@@ -201,14 +201,14 @@ impl WorkerBackend for FakeWorkerBackend {
 
     async fn read_context(
         &self,
-        worker: &Worker,
+        agent: &Agent,
         max_turns: usize,
-    ) -> Result<WorkerContext, TransportError> {
-        if let Some(path) = resolve_transcript_path(worker) {
-            let entries = read_transcript_tail(worker.cli, &path, max_turns).map_err(|err| {
+    ) -> Result<AgentContext, TransportError> {
+        if let Some(path) = resolve_transcript_path(agent) {
+            let entries = read_transcript_tail(agent.cli, &path, max_turns).map_err(|err| {
                 TransportError::Other(format!("failed to read transcript {}: {err}", path.display()))
             })?;
-            return Ok(WorkerContext::Transcript { path, entries });
+            return Ok(AgentContext::Transcript { path, entries });
         }
         let screen = self
             .screens
@@ -216,29 +216,29 @@ impl WorkerBackend for FakeWorkerBackend {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| self.screen_text.lock().unwrap().clone());
-        Ok(WorkerContext::ScreenText { text: screen })
+        Ok(AgentContext::ScreenText { text: screen })
     }
 
-    async fn present_worker(&self, worker: &Worker) -> Result<(), TransportError> {
-        self.presented_worker_ids
+    async fn present_agent(&self, agent: &Agent) -> Result<(), TransportError> {
+        self.presented_agent_ids
             .lock()
             .unwrap()
-            .push(worker.id.clone());
+            .push(agent.id.clone());
         Ok(())
     }
 
-    async fn close_worker(&self, _worker: &Worker) -> Result<(), TransportError> {
+    async fn close_agent(&self, _agent: &Agent) -> Result<(), TransportError> {
         Ok(())
     }
 
-    async fn is_worker_focused(&self, worker: &Worker) -> Option<bool> {
-        self.focus_map.lock().unwrap().get(&worker.id).copied()
+    async fn is_agent_focused(&self, agent: &Agent) -> Option<bool> {
+        self.focus_map.lock().unwrap().get(&agent.id).copied()
     }
 }
 
 #[allow(dead_code)]
-pub fn sample_worker(id: &str, cli: hypersession_core::WorkerCli, pid: u32) -> Worker {
-    Worker {
+pub fn sample_agent(id: &str, cli: hypersession_core::AgentCli, pid: u32) -> Agent {
+    Agent {
         id: id.to_string(),
         cli,
         name: id.to_string(),
@@ -253,7 +253,7 @@ pub fn sample_worker(id: &str, cli: hypersession_core::WorkerCli, pid: u32) -> W
         worktree_path: None,
         branch_name: None,
         model: None,
-        status: hypersession_core::WorkerStatus::Idle,
+        status: hypersession_core::AgentStatus::Idle,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

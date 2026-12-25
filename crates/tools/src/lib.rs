@@ -1,11 +1,11 @@
-//! Tool trait, ToolContext, ToolRegistry, and built-in Worker tools.
+//! Tool trait, ToolContext, ToolRegistry, and built-in Agent tools.
 
 pub mod groups;
 pub mod registry;
 pub mod tool;
 
 pub use groups::{
-    GROUP_ATTENTION, GROUP_WORKERS_CONTROL, GROUP_WORKERS_LIFECYCLE, GROUP_WORKERS_READ,
+    GROUP_ATTENTION, GROUP_AGENTS_CONTROL, GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
     builtin_tool_registry, register_builtin_tools,
 };
 pub use registry::ToolRegistry;

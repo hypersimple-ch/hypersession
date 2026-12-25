@@ -1,6 +1,6 @@
 pub mod lifecycle;
 
-pub use lifecycle::{CreateWorkerParams, CreatedWorker, DEFAULT_WORKER_NAMES};
+pub use lifecycle::{CreateAgentParams, CreatedAgent, DEFAULT_AGENT_NAMES};
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,11 +15,11 @@ use chrono::Utc;
 use hypersession_core::{
     AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse, DaemonStatus,
     OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer,
-    VoiceProvider, VoiceState, Worker, WorkerStatus,
+    VoiceProvider, VoiceState, Agent, AgentStatus,
 };
 use hypersession_terminal::{
-    DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWorkerBackend,
-    TerminalTransport, TransportError, WorkerBackend, resolve_git_metadata,
+    DiscoveredAgent, DiscoveryPaths, GitError, KittyOmpTransport, KittyAgentBackend,
+    TerminalTransport, TransportError, AgentBackend, resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,7 +33,7 @@ pub mod dispatch;
 pub mod questions;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
-pub use hypersession_terminal::WorkerContext;
+pub use hypersession_terminal::AgentContext;
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -43,10 +43,10 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 pub enum DaemonError {
     #[error("another hypersession instance is already running on {0}")]
     AlreadyRunning(PathBuf),
-    #[error("worker not found: {0}")]
-    WorkerNotFound(String),
-    #[error("worker is not awaiting input: {0}")]
-    WorkerNotAwaitingInput(String),
+    #[error("agent not found: {0}")]
+    AgentNotFound(String),
+    #[error("agent is not awaiting input: {0}")]
+    AgentNotAwaitingInput(String),
     #[error("failed to connect to control socket {path}: {source}")]
     Connect {
         path: PathBuf,
@@ -76,7 +76,7 @@ pub use hypersession_core::StreamingMessage;
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     pub status: DaemonStatus,
-    pub workers: Vec<Worker>,
+    pub agents: Vec<Agent>,
     pub attention: Vec<AttentionItem>,
     pub messages: Vec<OrchestratorMessage>,
     pub streaming_messages: Vec<StreamingMessage>,
@@ -104,7 +104,7 @@ pub struct DaemonRuntime {
     socket_path: PathBuf,
     project_roots: Vec<PathBuf>,
     store: Arc<Store>,
-    backend: Arc<dyn WorkerBackend>,
+    backend: Arc<dyn AgentBackend>,
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
@@ -116,7 +116,7 @@ impl DaemonRuntime {
         Self::with_backend(
             config,
             store,
-            Arc::new(KittyWorkerBackend::new(
+            Arc::new(KittyAgentBackend::new(
                 Arc::new(KittyOmpTransport::new()),
                 DiscoveryPaths::default_paths(),
             )),
@@ -126,7 +126,7 @@ impl DaemonRuntime {
     pub fn with_backend(
         config: &AppConfig,
         store: Arc<Store>,
-        backend: Arc<dyn WorkerBackend>,
+        backend: Arc<dyn AgentBackend>,
     ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -160,7 +160,7 @@ impl DaemonRuntime {
         Self::with_backend(
             config,
             store,
-            Arc::new(KittyWorkerBackend::new(transport, discovery_paths)),
+            Arc::new(KittyAgentBackend::new(transport, discovery_paths)),
         )
     }
 
@@ -172,7 +172,7 @@ impl DaemonRuntime {
         &self.store
     }
 
-    pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
+    pub fn backend(&self) -> &Arc<dyn AgentBackend> {
         &self.backend
     }
 
@@ -230,9 +230,9 @@ impl DaemonRuntime {
         }
     }
 
-    /// Removes the Attention Queue item for `worker_id` and notifies subscribers if removed.
-    pub fn acknowledge_attention(&self, worker_id: &str) -> Result<bool, DaemonError> {
-        let removed = self.store.remove_attention_for_worker(worker_id)?;
+    /// Removes the Attention Queue item for `agent_id` and notifies subscribers if removed.
+    pub fn acknowledge_attention(&self, agent_id: &str) -> Result<bool, DaemonError> {
+        let removed = self.store.remove_attention_for_agent(agent_id)?;
         if removed {
             self.notify_changed();
         }
@@ -443,9 +443,9 @@ impl DaemonRuntime {
                     changed = true;
                     Some(format!("provider={}", next.as_str()))
                 }
-                CtlRequest::WorkerEvent { .. } => {
+                CtlRequest::AgentEvent { .. } => {
                     return CtlResponse::Err {
-                        error: "worker_event must be dispatched asynchronously via process_worker_event"
+                        error: "agent_event must be dispatched asynchronously via process_agent_event"
                             .to_string(),
                     };
                 }
@@ -462,23 +462,23 @@ impl DaemonRuntime {
         }
     }
 
-    /// Reconciles discovered live Workers and backend liveness against SQLite:
-    /// - adopts newly discovered live Workers
-    /// - updates handle metadata for existing live Workers
-    /// - marks Workers reported dead by the backend as `Archived`
+    /// Reconciles discovered live Agents and backend liveness against SQLite:
+    /// - adopts newly discovered live Agents
+    /// - updates handle metadata for existing live Agents
+    /// - marks Agents reported dead by the backend as `Archived`
     /// - NEVER alters Orchestrator Focus when external window focus changes manually
-    pub async fn reconcile_workers(&self) -> Result<ReconcileReport, DaemonError> {
-        let all_workers = self.store.list_workers(true)?;
-        let (existing, archived_workers): (Vec<Worker>, Vec<Worker>) = all_workers
+    pub async fn reconcile_agents(&self) -> Result<ReconcileReport, DaemonError> {
+        let all_agents = self.store.list_agents(true)?;
+        let (existing, archived_agents): (Vec<Agent>, Vec<Agent>) = all_agents
             .into_iter()
-            .partition(|w| w.status != WorkerStatus::Archived);
+            .partition(|w| w.status != AgentStatus::Archived);
         let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
         let mut report = ReconcileReport::default();
 
-        // Adopt or update discovered workers.
+        // Adopt or update discovered agents.
         for item in &liveness.discovered {
-            if let Some(current) = find_matching_live_worker(&existing, item) {
+            if let Some(current) = find_matching_live_agent(&existing, item) {
                 let mut next = current.clone();
                 let mut dirty = false;
 
@@ -502,17 +502,17 @@ impl DaemonRuntime {
                     next.name = item.name.clone();
                     dirty = true;
                 }
-                if next.status != item.status && next.status != WorkerStatus::Archived {
+                if next.status != item.status && next.status != AgentStatus::Archived {
                     next.status = item.status;
                     dirty = true;
                 }
 
                 if dirty {
                     next.updated_at = now.clone();
-                    self.store.upsert_worker(&next)?;
+                    self.store.upsert_agent(&next)?;
                     report.updated.push(next.id);
                 }
-            } else if matches_archived_worker(&archived_workers, item) {
+            } else if matches_archived_agent(&archived_agents, item) {
                 continue;
             } else {
                 let id = format!("{}-{}", item.cli.as_str(), Uuid::new_v4().simple());
@@ -520,7 +520,7 @@ impl DaemonRuntime {
                     Some(meta) => (meta.repo_path, meta.worktree_path, meta.branch_name),
                     None => (item.cwd.clone(), None, None),
                 };
-                let worker = Worker {
+                let agent = Agent {
                     id: id.clone(),
                     cli: item.cli,
                     name: item.name.clone(),
@@ -544,24 +544,24 @@ impl DaemonRuntime {
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };
-                self.store.upsert_worker(&worker)?;
+                self.store.upsert_agent(&agent)?;
                 report.adopted.push(id);
             }
         }
 
-        // Archive live workers reported dead by the backend.
+        // Archive live agents reported dead by the backend.
         let dead_set: std::collections::HashSet<&str> = liveness
-            .dead_worker_ids
+            .dead_agent_ids
             .iter()
             .map(String::as_str)
             .collect();
         for current in &existing {
             if dead_set.contains(current.id.as_str()) {
                 let mut archived = current.clone();
-                archived.status = WorkerStatus::Archived;
+                archived.status = AgentStatus::Archived;
                 archived.updated_at = now.clone();
-                self.store.upsert_worker(&archived)?;
-                let _ = self.store.remove_attention_for_worker(&archived.id)?;
+                self.store.upsert_agent(&archived)?;
+                let _ = self.store.remove_attention_for_agent(&archived.id)?;
                 report.archived.push(archived.id);
             }
         }
@@ -574,21 +574,21 @@ impl DaemonRuntime {
     }
 
     /// Logical Focus shift:
-    /// updates Focus in SQLite, acknowledges the Worker from the Attention Queue,
+    /// updates Focus in SQLite, acknowledges the Agent from the Attention Queue,
     /// notifies subscribers, and delegates optional visual presentation to the backend.
-    pub async fn switch_focus(&self, worker_id: &str) -> Result<Worker, DaemonError> {
-        let worker = self
+    pub async fn switch_focus(&self, agent_id: &str) -> Result<Agent, DaemonError> {
+        let agent = self
             .store
-            .get_worker(worker_id)?
-            .ok_or_else(|| DaemonError::WorkerNotFound(worker_id.to_string()))?;
+            .get_agent(agent_id)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
 
-        self.store.set_focus(Some(&worker.id))?;
-        let _ = self.store.remove_attention_for_worker(&worker.id)?;
+        self.store.set_focus(Some(&agent.id))?;
+        let _ = self.store.remove_attention_for_agent(&agent.id)?;
         self.notify_changed();
 
-        self.backend.present_worker(&worker).await?;
+        self.backend.present_agent(&agent).await?;
 
-        Ok(worker)
+        Ok(agent)
     }
 
     pub fn spawn_reconcile_loop(self: &Arc<Self>, interval: Duration) -> ReconcileHandle {
@@ -604,8 +604,8 @@ impl DaemonRuntime {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Err(err) = runtime.reconcile_workers().await {
-                            warn!(%err, "worker reconciliation tick failed");
+                        if let Err(err) = runtime.reconcile_agents().await {
+                            warn!(%err, "agent reconciliation tick failed");
                         }
                     }
                 }
@@ -634,8 +634,8 @@ impl DaemonRuntime {
 
     pub fn status(&self) -> DaemonStatus {
         let st = self.state.lock().expect("runtime state mutex poisoned");
-        let focused_worker_id = self.store.get_focus().unwrap_or(None);
-        let worker_count = self.store.list_workers(false).map(|w| w.len()).unwrap_or(0);
+        let focused_agent_id = self.store.get_focus().unwrap_or(None);
+        let agent_count = self.store.list_agents(false).map(|w| w.len()).unwrap_or(0);
         let attention_count = self.store.list_attention().map(|a| a.len()).unwrap_or(0);
 
         DaemonStatus {
@@ -647,8 +647,8 @@ impl DaemonRuntime {
             muted: st.muted,
             ptt_active: st.ptt_active,
             aec_enabled: st.aec_enabled,
-            focused_worker_id,
-            worker_count,
+            focused_agent_id,
+            agent_count,
             attention_count,
             context_usage: st.context_usage.clone(),
         }
@@ -662,7 +662,7 @@ impl DaemonRuntime {
             .expect("runtime state mutex poisoned")
             .streaming_messages
             .clone();
-        let workers = self.store.list_workers(false).unwrap_or_default();
+        let agents = self.store.list_agents(false).unwrap_or_default();
         let attention = self.store.list_attention().unwrap_or_default();
         let messages = self
             .store
@@ -670,7 +670,7 @@ impl DaemonRuntime {
             .unwrap_or_default();
         RuntimeSnapshot {
             status,
-            workers,
+            agents,
             attention,
             messages,
             streaming_messages,
@@ -678,10 +678,10 @@ impl DaemonRuntime {
     }
 }
 
-fn find_matching_live_worker<'a>(
-    existing: &'a [Worker],
-    discovered: &DiscoveredWorker,
-) -> Option<&'a Worker> {
+fn find_matching_live_agent<'a>(
+    existing: &'a [Agent],
+    discovered: &DiscoveredAgent,
+) -> Option<&'a Agent> {
     existing.iter().find(|w| {
         w.cli == discovered.cli
             && w.pid == discovered.pid
@@ -691,7 +691,7 @@ fn find_matching_live_worker<'a>(
     })
 }
 
-fn matches_archived_worker(archived: &[Worker], discovered: &DiscoveredWorker) -> bool {
+fn matches_archived_agent(archived: &[Agent], discovered: &DiscoveredAgent) -> bool {
     archived.iter().any(|w| {
         w.cli == discovered.cli
             && w.pid == discovered.pid
@@ -872,14 +872,14 @@ async fn handle_connection(
             continue;
         }
         let response = match serde_json::from_str::<CtlRequest>(trimmed) {
-            Ok(CtlRequest::WorkerEvent { event }) => match runtime.process_worker_event(event).await
+            Ok(CtlRequest::AgentEvent { event }) => match runtime.process_agent_event(event).await
             {
                 Ok(_) => CtlResponse::Ok {
-                    message: Some("worker_event_processed".to_string()),
+                    message: Some("agent_event_processed".to_string()),
                     status: Some(runtime.status()),
                 },
                 Err(err) => CtlResponse::Err {
-                    error: format!("worker_event error: {err}"),
+                    error: format!("agent_event error: {err}"),
                 },
             },
             Ok(req) => runtime.handle_request(req),

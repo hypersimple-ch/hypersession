@@ -282,20 +282,20 @@ async fn wait_for_messages(state: &Arc<Mutex<ServerState>>, min_count: usize) ->
 fn sample_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "ping_worker".into(),
-            group: "workers.read".into(),
-            description: "Check whether a worker is alive.".into(),
+            name: "ping_agent".into(),
+            group: "agents.read".into(),
+            description: "Check whether an agent is alive.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "worker": { "type": "string", "description": "Worker id" }
+                    "agent": { "type": "string", "description": "Agent id" }
                 },
-                "required": ["worker"]
+                "required": ["agent"]
             }),
         },
         ToolSpec {
             name: "list_projects".into(),
-            group: "workers.read".into(),
+            group: "agents.read".into(),
             description: "List available projects.".into(),
             parameters: json!({
                 "type": "object",
@@ -380,7 +380,7 @@ async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconne
     let tools = msgs[0]["session"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["type"], "function");
-    assert_eq!(tools[0]["name"], "ping_worker");
+    assert_eq!(tools[0]["name"], "ping_agent");
     assert!(tools[0].get("response_timeout_secs").is_none());
 
     {
@@ -424,19 +424,19 @@ async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconne
     server.push_event(json!({
         "type": "response.function_call_arguments.done",
         "call_id": "c1",
-        "name": "ping_worker",
-        "arguments": "{\"worker\":\"w1\"}"
+        "name": "ping_agent",
+        "arguments": "{\"agent\":\"w1\"}"
     }));
     assert_eq!(
         session.next_event().await.unwrap(),
         Some(ModelEvent::ToolCallRequested {
             call_id: "c1".into(),
-            name: "ping_worker".into(),
-            arguments: json!({ "worker": "w1" }),
+            name: "ping_agent".into(),
+            arguments: json!({ "agent": "w1" }),
         })
     );
     session
-        .send_tool_output("c1", "ping_worker", &json!({ "ok": true }))
+        .send_tool_output("c1", "ping_agent", &json!({ "ok": true }))
         .await
         .unwrap();
     let msgs = wait_for_messages(&server.state, 7).await;
@@ -582,7 +582,7 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
     session.send_audio_pcm16(&[5, 6, 7, 8]).await.unwrap();
     session.send_silent_context("bg update").await.unwrap();
     session
-        .send_tool_output("el-c1", "ping_worker", &json!({ "alive": true }))
+        .send_tool_output("el-c1", "ping_agent", &json!({ "alive": true }))
         .await
         .unwrap();
     session
@@ -702,7 +702,7 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         .as_array()
         .unwrap();
     assert_eq!(decls.len(), 2);
-    assert_eq!(decls[0]["name"], "ping_worker");
+    assert_eq!(decls[0]["name"], "ping_agent");
     assert!(decls[0].get("parameters").is_some());
     assert_eq!(decls[1]["name"], "list_projects");
     assert!(
@@ -763,8 +763,8 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         "toolCall": {
             "functionCalls": [{
                 "id": "g-fc-1",
-                "name": "ping_worker",
-                "args": { "worker": "w2" }
+                "name": "ping_agent",
+                "args": { "agent": "w2" }
             }]
         }
     }));
@@ -772,12 +772,12 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         session.next_event().await.unwrap(),
         Some(ModelEvent::ToolCallRequested {
             call_id: "g-fc-1".into(),
-            name: "ping_worker".into(),
-            arguments: json!({ "worker": "w2" }),
+            name: "ping_agent".into(),
+            arguments: json!({ "agent": "w2" }),
         })
     );
     session
-        .send_tool_output("g-fc-1", "ping_worker", &json!({ "ok": true }))
+        .send_tool_output("g-fc-1", "ping_agent", &json!({ "ok": true }))
         .await
         .unwrap();
     let msgs = wait_for_messages(&server.state, 8).await;

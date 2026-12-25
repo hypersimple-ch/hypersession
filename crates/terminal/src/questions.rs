@@ -1,7 +1,7 @@
-use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, WorkerCli};
+use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, AgentCli};
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{WorkerTarget, dispatch_agy, dispatch_omp};
+use crate::adapters::{AgentTarget, dispatch_agy, dispatch_omp};
 use crate::transport::{TerminalTransport, TransportError};
 
 const QUESTION_SCREEN_LINES: usize = 40;
@@ -224,10 +224,10 @@ fn format_fallback_answer(
 /// Answers a structured clarifying question (`agy` `ask_question` or `omp` `ask`) via Kitty TUI
 /// interaction, checks via screen text that the prompt dismissed, and falls back to `Escape`
 /// followed by a normal Dispatch if the prompt remains on screen.
-pub async fn answer_worker_question_with_cli(
+pub async fn answer_agent_question_with_cli(
     transport: &dyn TerminalTransport,
-    cli: WorkerCli,
-    target: WorkerTarget<'_>,
+    cli: AgentCli,
+    target: AgentTarget<'_>,
     question: &PendingQuestion,
     answer: &str,
 ) -> Result<AnswerQuestionResult, TransportError> {
@@ -283,10 +283,10 @@ pub async fn answer_worker_question_with_cli(
     transport.send_key(sock, wid, &["Escape"]).await?;
     let fallback_text = format_fallback_answer(question, result_matched.as_ref(), trimmed);
     match cli {
-        WorkerCli::Agy => {
+        AgentCli::Agy => {
             dispatch_agy(transport, target, &fallback_text, DispatchMode::Queue).await?;
         }
-        WorkerCli::Omp => {
+        AgentCli::Omp => {
             dispatch_omp(transport, target, &fallback_text, DispatchMode::Queue).await?;
         }
     }
@@ -302,19 +302,19 @@ pub async fn answer_worker_question_with_cli(
 /// Answers an `agy` `ask_question` prompt over Kitty with `Escape` + `dispatch_agy` fallback.
 pub async fn answer_agy_question(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     question: &PendingQuestion,
     answer: &str,
 ) -> Result<AnswerQuestionResult, TransportError> {
-    answer_worker_question_with_cli(transport, WorkerCli::Agy, target, question, answer).await
+    answer_agent_question_with_cli(transport, AgentCli::Agy, target, question, answer).await
 }
 
 /// Answers an `omp` `ask` prompt over Kitty with `Escape` + `dispatch_omp` fallback.
 pub async fn answer_omp_question(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     question: &PendingQuestion,
     answer: &str,
 ) -> Result<AnswerQuestionResult, TransportError> {
-    answer_worker_question_with_cli(transport, WorkerCli::Omp, target, question, answer).await
+    answer_agent_question_with_cli(transport, AgentCli::Omp, target, question, answer).await
 }

@@ -2,15 +2,15 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole,
-    PendingQuestion, QuestionOption, Store, StoreError, TurnSource, VoiceProvider, Worker,
-    WorkerCli, WorkerStatus,
+    PendingQuestion, QuestionOption, Store, StoreError, TurnSource, VoiceProvider, Agent,
+    AgentCli, AgentStatus,
 };
 
-fn sample_worker(id: &str, cli: WorkerCli, pid: u32, start_time: Option<u64>) -> Worker {
-    Worker {
+fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> Agent {
+    Agent {
         id: id.into(),
         cli,
-        name: format!("worker-{id}"),
+        name: format!("agent-{id}"),
         adopted: false,
         pid,
         proc_start_time: start_time,
@@ -22,7 +22,7 @@ fn sample_worker(id: &str, cli: WorkerCli, pid: u32, start_time: Option<u64>) ->
         worktree_path: None,
         branch_name: Some("main".into()),
         model: Some("gpt-5".into()),
-        status: WorkerStatus::Running,
+        status: AgentStatus::Running,
         last_summary: Some("Working on auth".into()),
         needs_from_user: None,
         pending_question: None,
@@ -34,14 +34,14 @@ fn sample_worker(id: &str, cli: WorkerCli, pid: u32, start_time: Option<u64>) ->
 }
 
 #[test]
-fn store_enables_wal_and_persists_workers_with_live_uniqueness() {
+fn store_enables_wal_and_persists_agents_with_live_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("nested").join("hypersession.db");
     let store = Store::open(&db_path).unwrap();
 
     assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
 
-    let mut w1 = sample_worker("w1", WorkerCli::Agy, 1001, Some(555_000));
+    let mut w1 = sample_agent("w1", AgentCli::Agy, 1001, Some(555_000));
     w1.pending_question = Some(PendingQuestion {
         request_id: "q1".into(),
         question: "Continue?".into(),
@@ -55,32 +55,32 @@ fn store_enables_wal_and_persists_workers_with_live_uniqueness() {
         raw_html: None,
         created_at: "2026-12-24T00:00:01Z".into(),
     });
-    store.upsert_worker(&w1).unwrap();
+    store.upsert_agent(&w1).unwrap();
 
-    let fetched = store.get_worker("w1").unwrap().unwrap();
+    let fetched = store.get_agent("w1").unwrap().unwrap();
     assert_eq!(fetched, w1);
-    assert_eq!(store.list_workers(false).unwrap().len(), 1);
+    assert_eq!(store.list_agents(false).unwrap().len(), 1);
 
     // Duplicate live (cli, pid, proc_start_time) under a different ID must be rejected.
-    let dup = sample_worker("w2", WorkerCli::Agy, 1001, Some(555_000));
-    let err = store.upsert_worker(&dup).unwrap_err();
-    assert!(matches!(err, StoreError::DuplicateLiveWorker));
+    let dup = sample_agent("w2", AgentCli::Agy, 1001, Some(555_000));
+    let err = store.upsert_agent(&dup).unwrap_err();
+    assert!(matches!(err, StoreError::DuplicateLiveAgent));
 
-    // Once archived, a new live worker can reuse (cli, pid, proc_start_time) while preserving history.
-    w1.status = WorkerStatus::Archived;
-    store.upsert_worker(&w1).unwrap();
-    assert_eq!(store.list_workers(false).unwrap().len(), 0);
-    assert_eq!(store.list_workers(true).unwrap().len(), 1);
+    // Once archived, a new live agent can reuse (cli, pid, proc_start_time) while preserving history.
+    w1.status = AgentStatus::Archived;
+    store.upsert_agent(&w1).unwrap();
+    assert_eq!(store.list_agents(false).unwrap().len(), 0);
+    assert_eq!(store.list_agents(true).unwrap().len(), 1);
 
-    store.upsert_worker(&dup).unwrap();
-    assert_eq!(store.list_workers(false).unwrap().len(), 1);
-    assert_eq!(store.list_workers(true).unwrap().len(), 2);
+    store.upsert_agent(&dup).unwrap();
+    assert_eq!(store.list_agents(false).unwrap().len(), 1);
+    assert_eq!(store.list_agents(true).unwrap().len(), 2);
 
     // Re-open from disk verifies persistence.
     drop(store);
     let reopened = Store::open(&db_path).unwrap();
-    assert_eq!(reopened.list_workers(false).unwrap().len(), 1);
-    assert_eq!(reopened.get_worker("w2").unwrap().unwrap().pid, 1001);
+    assert_eq!(reopened.list_agents(false).unwrap().len(), 1);
+    assert_eq!(reopened.get_agent("w2").unwrap().unwrap().pid, 1001);
 }
 
 #[test]
@@ -89,22 +89,22 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     let store = Store::open(dir.path().join("state.db")).unwrap();
 
     assert_eq!(store.get_focus().unwrap(), None);
-    let w1 = sample_worker("w1", WorkerCli::Omp, 2001, Some(100));
-    let w2 = sample_worker("w2", WorkerCli::Agy, 2002, Some(200));
-    store.upsert_worker(&w1).unwrap();
-    store.upsert_worker(&w2).unwrap();
+    let w1 = sample_agent("w1", AgentCli::Omp, 2001, Some(100));
+    let w2 = sample_agent("w2", AgentCli::Agy, 2002, Some(200));
+    store.upsert_agent(&w1).unwrap();
+    store.upsert_agent(&w2).unwrap();
 
     store.set_focus(Some("w1")).unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
     store.set_focus(None).unwrap();
     assert_eq!(store.get_focus().unwrap(), None);
 
-    // Attention queue keeps insertion order (created_at, rowid) and upserts by worker_id.
+    // Attention queue keeps insertion order (created_at, rowid) and upserts by agent_id.
     store
         .upsert_attention(&AttentionItem {
             id: "a1".into(),
-            worker_id: "w1".into(),
-            worker_name: "worker-w1".into(),
+            agent_id: "w1".into(),
+            agent_name: "agent-w1".into(),
             reason: AttentionReason::Completed,
             summary: "Done first".into(),
             needs_from_user: None,
@@ -115,8 +115,8 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     store
         .upsert_attention(&AttentionItem {
             id: "a2".into(),
-            worker_id: "w2".into(),
-            worker_name: "worker-w2".into(),
+            agent_id: "w2".into(),
+            agent_name: "agent-w2".into(),
             reason: AttentionReason::NeedsInput,
             summary: "Needs answer".into(),
             needs_from_user: Some("Pick env".into()),
@@ -128,8 +128,8 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     store
         .upsert_attention(&AttentionItem {
             id: "a1-new".into(),
-            worker_id: "w1".into(),
-            worker_name: "worker-w1".into(),
+            agent_id: "w1".into(),
+            agent_name: "agent-w1".into(),
             reason: AttentionReason::Failed,
             summary: "Failed after retry".into(),
             needs_from_user: Some("Retry?".into()),
@@ -140,13 +140,13 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
 
     let items = store.list_attention().unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0].worker_id, "w2");
-    assert_eq!(items[1].worker_id, "w1");
+    assert_eq!(items[0].agent_id, "w2");
+    assert_eq!(items[1].agent_id, "w1");
     assert_eq!(items[1].reason, AttentionReason::Failed);
     assert_eq!(items[1].summary, "Failed after retry");
 
-    assert!(store.remove_attention_for_worker("w2").unwrap());
-    assert!(!store.remove_attention_for_worker("w2").unwrap());
+    assert!(store.remove_attention_for_agent("w2").unwrap());
+    assert!(!store.remove_attention_for_agent("w2").unwrap());
     assert_eq!(store.list_attention().unwrap().len(), 1);
 
     // Orchestrator message history keeps chronological order and respects limit.
@@ -163,8 +163,8 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     let m2 = OrchestratorMessage {
         id: "m2".into(),
         role: OrchestratorRole::Tool,
-        text: "list_workers".into(),
-        tool_name: Some("list_workers".into()),
+        text: "list_agents".into(),
+        tool_name: Some("list_agents".into()),
         tool_ok: Some(true),
         provider: Some(VoiceProvider::Elevenlabs),
         created_at: "2026-12-24T00:00:02Z".into(),
@@ -173,7 +173,7 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
     let m3 = OrchestratorMessage {
         id: "m3".into(),
         role: OrchestratorRole::Assistant,
-        text: "Two workers running.".into(),
+        text: "Two agents running.".into(),
         tool_name: None,
         tool_ok: None,
         provider: Some(VoiceProvider::Elevenlabs),
@@ -192,7 +192,7 @@ fn store_persists_focus_attention_queue_ordering_and_orchestrator_history() {
 }
 
 #[test]
-fn store_persists_all_settings_including_gemini_and_worker_defaults() {
+fn store_persists_all_settings_including_gemini_and_agent_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("settings.db");
     let sock_path = dir.path().join("hs.sock");
@@ -228,8 +228,8 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
         summarizer_api_key: Some("sum-key".into()),
         summarizer_model: "sum-model-1".into(),
         project_roots: vec![PathBuf::from("/tmp/root-a"), PathBuf::from("/tmp/root-b")],
-        default_worker_cli: WorkerCli::Agy,
-        default_worker_model: Some("gemini-4-neon-high".into()),
+        default_agent_cli: AgentCli::Agy,
+        default_agent_model: Some("gemini-4-neon-high".into()),
     };
 
     store.save_settings(&cfg).unwrap();
@@ -254,7 +254,7 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
     cleared.gemini_thinking_level = None;
     cleared.gemini_custom_vocabulary = Vec::new();
     cleared.summarizer_api_key = None;
-    cleared.default_worker_model = None;
+    cleared.default_agent_model = None;
     cleared.project_roots = Vec::new();
     reopened.save_settings(&cleared).unwrap();
 
@@ -280,7 +280,7 @@ fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite
     // DB_PATH / HYPERSESSION_SOCKET in legacy files must NOT override runtime bootstrap paths.
     std::fs::write(
         &xdg_dotenv,
-        "VOICE_PROVIDER=openai\nOPENAI_API_KEY=xdg-oa-key\nGEMINI_API_KEY=xdg-gm-key\nGEMINI_LIVE_VOICE=Charon\nDEFAULT_WORKER_CLI=agy\n",
+        "VOICE_PROVIDER=openai\nOPENAI_API_KEY=xdg-oa-key\nGEMINI_API_KEY=xdg-gm-key\nGEMINI_LIVE_VOICE=Charon\nDEFAULT_AGENT_CLI=agy\n",
     )
     .unwrap();
     std::fs::write(
@@ -292,7 +292,7 @@ fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite
     let mut proc_env = HashMap::new();
     proc_env.insert("VOICE_PROVIDER".into(), "gemini".into());
     proc_env.insert("VOICE_SPEED".into(), "1.3".into());
-    proc_env.insert("DEFAULT_WORKER_MODEL".into(), "gemini-4-neon-medium".into());
+    proc_env.insert("DEFAULT_AGENT_MODEL".into(), "gemini-4-neon-medium".into());
 
     let store = Store::open(&db_path).unwrap();
     let cfg = AppConfig::bootstrap_from_store(
@@ -312,9 +312,9 @@ fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite
     assert_eq!(cfg.gemini_api_key.as_deref(), Some("xdg-gm-key"));
     assert_eq!(cfg.gemini_live_voice, "Charon");
     assert_eq!(cfg.project_roots, vec![PathBuf::from("/tmp/cwd-root")]);
-    assert_eq!(cfg.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(cfg.default_agent_cli, AgentCli::Agy);
     assert_eq!(
-        cfg.default_worker_model.as_deref(),
+        cfg.default_agent_model.as_deref(),
         Some("gemini-4-neon-medium")
     );
 
@@ -332,7 +332,7 @@ fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite
     let mut new_env = HashMap::new();
     new_env.insert("VOICE_PROVIDER".into(), "elevenlabs".into());
     new_env.insert("GEMINI_API_KEY".into(), "env-should-not-reimport".into());
-    new_env.insert("DEFAULT_WORKER_CLI".into(), "omp".into());
+    new_env.insert("DEFAULT_AGENT_CLI".into(), "omp".into());
 
     let second = AppConfig::bootstrap_from_store(
         &store,
@@ -347,9 +347,9 @@ fn bootstrap_migrates_legacy_dotenv_and_env_once_then_reads_strictly_from_sqlite
     assert_eq!(second.gemini_api_key, None);
     assert_eq!(second.elevenlabs_api_key, None);
     assert_eq!(second.project_roots, vec![PathBuf::from("/tmp/cwd-root")]);
-    assert_eq!(second.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(second.default_agent_cli, AgentCli::Agy);
     assert_eq!(
-        second.default_worker_model.as_deref(),
+        second.default_agent_model.as_deref(),
         Some("gemini-4-neon-medium")
     );
 }
@@ -373,36 +373,36 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
         cfg.gemini_api_base_url,
         "https://generativelanguage.googleapis.com"
     );
-    assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
-    assert_eq!(cfg.default_worker_model, None);
+    assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
+    assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
     assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
 }
 
 #[test]
-fn load_default_worker_settings_parses_case_insensitive_cli() {
+fn load_default_agent_settings_parses_case_insensitive_cli() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("case.db");
     let store = Store::open(&db_path).unwrap();
     let conn = rusqlite::Connection::open(&db_path).unwrap();
 
     conn.execute(
-        "INSERT INTO settings (key, value) VALUES ('default_worker_cli', 'AGY')",
+        "INSERT INTO settings (key, value) VALUES ('default_agent_cli', 'AGY')",
         [],
     )
     .unwrap();
-    let (cli, model) = store.load_default_worker_settings().unwrap();
-    assert_eq!(cli, Some(WorkerCli::Agy));
+    let (cli, model) = store.load_default_agent_settings().unwrap();
+    assert_eq!(cli, Some(AgentCli::Agy));
     assert_eq!(model, None);
 
     conn.execute(
-        "UPDATE settings SET value = '  OmP  ' WHERE key = 'default_worker_cli'",
+        "UPDATE settings SET value = '  OmP  ' WHERE key = 'default_agent_cli'",
         [],
     )
     .unwrap();
-    let (cli, model) = store.load_default_worker_settings().unwrap();
-    assert_eq!(cli, Some(WorkerCli::Omp));
+    let (cli, model) = store.load_default_agent_settings().unwrap();
+    assert_eq!(cli, Some(AgentCli::Omp));
     assert_eq!(model, None);
 }
 

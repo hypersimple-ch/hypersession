@@ -1,37 +1,37 @@
 use chrono::Utc;
-use hypersession_core::{TurnSource, Worker, WorkerStatus};
+use hypersession_core::{TurnSource, Agent, AgentStatus};
 use hypersession_terminal::AnswerQuestionResult;
 
 use crate::{DaemonError, DaemonRuntime};
 
-fn resolve_question_worker(
+fn resolve_question_agent(
     runtime: &DaemonRuntime,
-    worker_id: Option<&str>,
-) -> Result<Worker, DaemonError> {
-    if let Some(id) = worker_id {
-        let worker = runtime
+    agent_id: Option<&str>,
+) -> Result<Agent, DaemonError> {
+    if let Some(id) = agent_id {
+        let agent = runtime
             .store()
-            .get_worker(id)?
-            .ok_or_else(|| DaemonError::WorkerNotFound(id.to_string()))?;
-        if worker.status != WorkerStatus::NeedsInput || worker.pending_question.is_none() {
-            return Err(DaemonError::WorkerNotAwaitingInput(worker.id));
+            .get_agent(id)?
+            .ok_or_else(|| DaemonError::AgentNotFound(id.to_string()))?;
+        if agent.status != AgentStatus::NeedsInput || agent.pending_question.is_none() {
+            return Err(DaemonError::AgentNotAwaitingInput(agent.id));
         }
-        return Ok(worker);
+        return Ok(agent);
     }
 
     if let Some(focused_id) = runtime.store().get_focus()?
-        && let Some(focused) = runtime.store().get_worker(&focused_id)?
-        && focused.status == WorkerStatus::NeedsInput
+        && let Some(focused) = runtime.store().get_agent(&focused_id)?
+        && focused.status == AgentStatus::NeedsInput
         && focused.pending_question.is_some()
     {
         return Ok(focused);
     }
 
-    let waiting: Vec<Worker> = runtime
+    let waiting: Vec<Agent> = runtime
         .store()
-        .list_workers(false)?
+        .list_agents(false)?
         .into_iter()
-        .filter(|w| w.status == WorkerStatus::NeedsInput && w.pending_question.is_some())
+        .filter(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
         .collect();
 
     if waiting.len() == 1 {
@@ -43,45 +43,45 @@ fn resolve_question_worker(
             .store()
             .get_focus()?
             .unwrap_or_else(|| "<none>".to_string());
-        return Err(DaemonError::WorkerNotAwaitingInput(label));
+        return Err(DaemonError::AgentNotAwaitingInput(label));
     }
 
-    Err(DaemonError::WorkerNotAwaitingInput(
-        "multiple workers are awaiting input; specify worker_id".to_string(),
+    Err(DaemonError::AgentNotAwaitingInput(
+        "multiple agents are awaiting input; specify agent_id".to_string(),
     ))
 }
 
 impl DaemonRuntime {
     /// Answers a structured clarifying question (`agy` `ask_question` or `omp` `ask`)
-    /// on a `needs_input` Worker.
+    /// on a `needs_input` Agent.
     ///
-    /// When `worker_id` is `None`, prefers the focused Worker if it has a pending question,
-    /// otherwise falls back to the sole `needs_input` Worker.
-    pub async fn answer_worker_question(
+    /// When `agent_id` is `None`, prefers the focused Agent if it has a pending question,
+    /// otherwise falls back to the sole `needs_input` Agent.
+    pub async fn answer_agent_question(
         &self,
-        worker_id: Option<&str>,
+        agent_id: Option<&str>,
         answer: &str,
-    ) -> Result<(Worker, AnswerQuestionResult), DaemonError> {
-        let mut worker = resolve_question_worker(self, worker_id)?;
-        let question = worker
+    ) -> Result<(Agent, AnswerQuestionResult), DaemonError> {
+        let mut agent = resolve_question_agent(self, agent_id)?;
+        let question = agent
             .pending_question
             .clone()
-            .ok_or_else(|| DaemonError::WorkerNotAwaitingInput(worker.id.clone()))?;
+            .ok_or_else(|| DaemonError::AgentNotAwaitingInput(agent.id.clone()))?;
 
         let result = self
             .backend()
-            .answer_question(&worker, &question, answer)
+            .answer_question(&agent, &question, answer)
             .await?;
 
-        worker.pending_question = None;
-        worker.needs_from_user = None;
-        worker.status = WorkerStatus::Running;
-        worker.last_turn_source = Some(TurnSource::Voice);
-        worker.updated_at = Utc::now().to_rfc3339();
-        self.store().upsert_worker(&worker)?;
-        let _ = self.store().remove_attention_for_worker(&worker.id)?;
+        agent.pending_question = None;
+        agent.needs_from_user = None;
+        agent.status = AgentStatus::Running;
+        agent.last_turn_source = Some(TurnSource::Voice);
+        agent.updated_at = Utc::now().to_rfc3339();
+        self.store().upsert_agent(&agent)?;
+        let _ = self.store().remove_attention_for_agent(&agent.id)?;
         self.notify_changed();
 
-        Ok((worker, result))
+        Ok((agent, result))
     }
 }

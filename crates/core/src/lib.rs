@@ -11,7 +11,7 @@ pub use attention::{
     preview_turn_boundary,
 };
 pub use config::{
-    AppConfig, ConfigError, DEFAULT_WORKER_CLI, default_db_path, default_socket_path,
+    AppConfig, ConfigError, DEFAULT_AGENT_CLI, default_db_path, default_socket_path,
     expand_tilde, legacy_dotenv_paths,
 };
 pub use frontend::{

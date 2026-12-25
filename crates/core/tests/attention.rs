@@ -1,15 +1,15 @@
 use hypersession_core::{
-    AttentionItem, AttentionReason, Store, TurnBoundaryDecision, Worker, WorkerCli, WorkerStatus,
+    AttentionItem, AttentionReason, Store, TurnBoundaryDecision, Agent, AgentCli, AgentStatus,
     evaluate_turn_boundary, format_silent_context_sync, format_turn_boundary_prompt,
 };
 use std::path::PathBuf;
 
-fn seed_worker(store: &Store, id: &str, name: &str, pid: u32) {
+fn seed_agent(store: &Store, id: &str, name: &str, pid: u32) {
     let now = "2026-12-24T00:00:00Z".to_string();
     store
-        .upsert_worker(&Worker {
+        .upsert_agent(&Agent {
             id: id.into(),
-            cli: WorkerCli::Agy,
+            cli: AgentCli::Agy,
             name: name.into(),
             adopted: true,
             pid,
@@ -22,7 +22,7 @@ fn seed_worker(store: &Store, id: &str, name: &str, pid: u32) {
             worktree_path: None,
             branch_name: None,
             model: None,
-            status: WorkerStatus::Completed,
+            status: AgentStatus::Completed,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -34,11 +34,11 @@ fn seed_worker(store: &Store, id: &str, name: &str, pid: u32) {
         .unwrap();
 }
 
-fn attention_item(id: &str, worker_id: &str, name: &str, reason: AttentionReason, summary: &str, needs: Option<&str>, ts: &str) -> AttentionItem {
+fn attention_item(id: &str, agent_id: &str, name: &str, reason: AttentionReason, summary: &str, needs: Option<&str>, ts: &str) -> AttentionItem {
     AttentionItem {
         id: id.into(),
-        worker_id: worker_id.into(),
-        worker_name: name.into(),
+        agent_id: agent_id.into(),
+        agent_name: name.into(),
         reason,
         summary: summary.into(),
         needs_from_user: needs.map(Into::into),
@@ -48,10 +48,10 @@ fn attention_item(id: &str, worker_id: &str, name: &str, reason: AttentionReason
 }
 
 #[test]
-fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
+fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_agents() {
     let store = Store::open_in_memory().unwrap();
-    seed_worker(&store, "w1", "Auth", 101);
-    seed_worker(&store, "w2", "Nav", 102);
+    seed_agent(&store, "w1", "Auth", 101);
+    seed_agent(&store, "w2", "Nav", 102);
     store.set_focus(Some("w2")).unwrap();
 
     // 0 waiting -> None
@@ -74,7 +74,7 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
         .unwrap();
     let d1 = evaluate_turn_boundary(&store).unwrap();
     match &d1 {
-        TurnBoundaryDecision::ConfirmNext { item } => assert_eq!(item.worker_id, "w1"),
+        TurnBoundaryDecision::ConfirmNext { item } => assert_eq!(item.agent_id, "w1"),
         other => panic!("expected ConfirmNext, got {other:?}"),
     }
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w2"));
@@ -112,8 +112,8 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
     match &d2 {
         TurnBoundaryDecision::Briefing { items } => {
             assert_eq!(items.len(), 2);
-            assert_eq!(items[0].worker_id, "w1");
-            assert_eq!(items[1].worker_id, "w2");
+            assert_eq!(items[0].agent_id, "w1");
+            assert_eq!(items[1].agent_id, "w2");
         }
         other => panic!("expected Briefing, got {other:?}"),
     }

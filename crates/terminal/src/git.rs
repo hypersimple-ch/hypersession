@@ -17,7 +17,7 @@ pub struct WorktreeInfo {
 pub struct AcquiredWorktree {
     /// `Some(path)` when using a linked worktree, or `None` when using the main checkout.
     pub worktree_path: Option<PathBuf>,
-    /// Branch checked out for the Worker.
+    /// Branch checked out for the Agent.
     pub branch: String,
     /// Local base ref used (`refs/heads/main`, `refs/heads/master`, `HEAD`, or explicit ref).
     pub base_ref: String,
@@ -100,7 +100,7 @@ pub fn slugify_branch_name(label: &str) -> String {
         slug.pop();
     }
     if slug.is_empty() {
-        "worker".to_string()
+        "agent".to_string()
     } else {
         slug
     }

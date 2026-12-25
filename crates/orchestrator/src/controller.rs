@@ -6,7 +6,7 @@ use hypersession_core::{
     AppConfig, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot,
     RuntimeFrontend, default_db_path, default_socket_path,
 };
-use hypersession_daemon::{CreateWorkerParams, DaemonRuntime};
+use hypersession_daemon::{CreateAgentParams, DaemonRuntime};
 use hypersession_tools::ToolRegistry;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -107,7 +107,7 @@ impl RuntimeFrontend for OrchestratorController {
         let snap = self.runtime.snapshot();
         FrontendSnapshot {
             status: snap.status,
-            workers: snap.workers,
+            agents: snap.agents,
             attention: snap.attention,
             messages: snap.messages,
             streaming_messages: snap.streaming_messages,
@@ -131,23 +131,23 @@ impl RuntimeFrontend for OrchestratorController {
                     }
                 }
             }
-            FrontendCommand::SwitchFocus { worker_id } => {
+            FrontendCommand::SwitchFocus { agent_id } => {
                 self.runtime
-                    .switch_focus(&worker_id)
+                    .switch_focus(&agent_id)
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
-            FrontendCommand::AcknowledgeAttention { worker_id } => {
+            FrontendCommand::AcknowledgeAttention { agent_id } => {
                 let acknowledged = self
                     .runtime
-                    .acknowledge_attention(&worker_id)
+                    .acknowledge_attention(&agent_id)
                     .map_err(|err| FrontendError::new(err.to_string()))?;
                 self.notify_changed();
                 Ok(FrontendOutcome::AttentionAcknowledged { acknowledged })
             }
-            FrontendCommand::SpawnWorker {
+            FrontendCommand::SpawnAgent {
                 project,
                 name,
                 model,
@@ -158,9 +158,9 @@ impl RuntimeFrontend for OrchestratorController {
                 base_branch,
                 focus,
             } => {
-                let worker = self
+                let agent = self
                     .runtime
-                    .create_worker(CreateWorkerParams {
+                    .create_agent(CreateAgentParams {
                         project,
                         cli,
                         name,
@@ -174,7 +174,7 @@ impl RuntimeFrontend for OrchestratorController {
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
                 self.notify_changed();
-                Ok(FrontendOutcome::WorkerSpawned { worker })
+                Ok(FrontendOutcome::AgentSpawned { agent })
             }
             FrontendCommand::SetToolEnabled { name, enabled } => {
                 self.registry

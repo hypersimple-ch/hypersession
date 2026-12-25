@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, OrchestratorMessage, OrchestratorRole,
-    Store, ToolSpec, TurnBoundaryDecision, VoiceProvider, VoiceState, Worker, WorkerCli,
-    WorkerEvent, WorkerStatus,
+    Store, ToolSpec, TurnBoundaryDecision, VoiceProvider, VoiceState, Agent, AgentCli,
+    AgentEvent, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::{
@@ -265,7 +265,7 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let transport = Arc::new(support::NoopTransport);
     let paths = DiscoveryPaths {
-        hypersession_workers_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-h"),
+        hypersession_agents_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-h"),
         session_bridge_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-h-omp"),
         proc_root: PathBuf::from("/proc"),
     };
@@ -278,10 +278,10 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     (runtime, store)
 }
 
-fn sample_worker(id: &str, name: &str, status: WorkerStatus) -> Worker {
-    Worker {
+fn sample_agent(id: &str, name: &str, status: AgentStatus) -> Agent {
+    Agent {
         id: id.to_string(),
-        cli: WorkerCli::Omp,
+        cli: AgentCli::Omp,
         name: name.to_string(),
         adopted: false,
         pid: 1001,
@@ -305,11 +305,11 @@ fn sample_worker(id: &str, name: &str, status: WorkerStatus) -> Worker {
     }
 }
 
-fn sample_attention(id: &str, worker_id: &str, worker_name: &str, summary: &str) -> AttentionItem {
+fn sample_attention(id: &str, agent_id: &str, agent_name: &str, summary: &str) -> AttentionItem {
     AttentionItem {
         id: id.to_string(),
-        worker_id: worker_id.to_string(),
-        worker_name: worker_name.to_string(),
+        agent_id: agent_id.to_string(),
+        agent_name: agent_name.to_string(),
         reason: AttentionReason::NeedsInput,
         summary: summary.to_string(),
         needs_from_user: Some("Confirm?".to_string()),
@@ -425,18 +425,18 @@ async fn harness_executes_tools_non_blockingly_with_progress_cancellation_and_si
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-fast".to_string(),
-        name: "list_workers".to_string(),
+        name: "list_agents".to_string(),
         arguments: json!({}),
     });
 
     // Fast tool must complete even though slow_tool is still blocked.
-    wait_for("list_workers output delivered while slow_tool runs", || {
+    wait_for("list_agents output delivered while slow_tool runs", || {
         state
             .lock()
             .unwrap()
             .sent_tool_outputs
             .iter()
-            .any(|(id, name, _)| id == "c-fast" && name == "list_workers")
+            .any(|(id, name, _)| id == "c-fast" && name == "list_agents")
     })
     .await;
 
@@ -459,7 +459,7 @@ async fn harness_executes_tools_non_blockingly_with_progress_cancellation_and_si
     }
     assert!(saw_progress, "expected ToolProgress event for slow_tool");
 
-    // Single-source SQLite Tool log: exactly one row for list_workers.
+    // Single-source SQLite Tool log: exactly one row for list_agents.
     let msgs = store.list_orchestrator_messages(20).unwrap();
     let tool_rows: Vec<&OrchestratorMessage> = msgs
         .iter()
@@ -470,7 +470,7 @@ async fn harness_executes_tools_non_blockingly_with_progress_cancellation_and_si
         1,
         "expected exactly one Tool row, got {tool_rows:?}"
     );
-    assert_eq!(tool_rows[0].tool_name.as_deref(), Some("list_workers"));
+    assert_eq!(tool_rows[0].tool_name.as_deref(), Some("list_agents"));
     assert_eq!(tool_rows[0].tool_ok, Some(true));
 
     handle.shutdown().await;
@@ -571,7 +571,7 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
     })
     .await;
 
-    registry.set_tool_enabled("archive_worker", false).unwrap();
+    registry.set_tool_enabled("archive_agent", false).unwrap();
 
     wait_for("reconnect after tool change", || {
         state.lock().unwrap().connect_calls.len() == 2
@@ -584,7 +584,7 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
         let (cfg, resumed) = &st.connect_calls[1];
         assert!(*resumed, "reconnect must mark resumed=true");
         assert_eq!(cfg.tools.len(), 12);
-        assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
+        assert!(!cfg.tools.iter().any(|t| t.name == "archive_agent"));
         assert!(
             cfg.instructions.contains("Remember the billing bug"),
             "reconnect must preserve SQLite conversation context"
@@ -653,13 +653,13 @@ async fn harness_handles_barge_in_flush_streaming_transcripts_and_silent_sync() 
     })
     .await;
 
-    // Trigger SilentContextSync via a WorkerEvent on a focused worker.
-    let w = sample_worker("w1", "Auth", WorkerStatus::Running);
-    store.upsert_worker(&w).unwrap();
+    // Trigger SilentContextSync via a AgentEvent on a focused agent.
+    let w = sample_agent("w1", "Auth", AgentStatus::Running);
+    store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             session_id: None,
             kitty_focused: Some(true),
@@ -676,7 +676,7 @@ async fn harness_handles_barge_in_flush_streaming_transcripts_and_silent_sync() 
 }
 
 #[tokio::test]
-async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
+async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let (model, state) =
@@ -711,8 +711,8 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
     assert!(state.lock().unwrap().sent_user_text.is_empty());
 
     // 1 waiting -> ConfirmNext + prompt, Focus unchanged, queue retained.
-    let w1 = sample_worker("w1", "Auth", WorkerStatus::NeedsInput);
-    store.upsert_worker(&w1).unwrap();
+    let w1 = sample_agent("w1", "Auth", AgentStatus::NeedsInput);
+    store.upsert_agent(&w1).unwrap();
     store
         .upsert_attention(&sample_attention("a1", "w1", "Auth", "Need token format"))
         .unwrap();
@@ -738,12 +738,12 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
     assert_eq!(state.lock().unwrap().sent_user_text.len(), 1);
 
     // >1 waiting -> Briefing, Focus unchanged.
-    let mut w2 = sample_worker("w2", "Billing", WorkerStatus::NeedsInput);
+    let mut w2 = sample_agent("w2", "Billing", AgentStatus::NeedsInput);
     w2.pid = 1002;
-    let mut w3 = sample_worker("w3", "Search", WorkerStatus::NeedsInput);
+    let mut w3 = sample_agent("w3", "Search", AgentStatus::NeedsInput);
     w3.pid = 1003;
-    store.upsert_worker(&w2).unwrap();
-    store.upsert_worker(&w3).unwrap();
+    store.upsert_agent(&w2).unwrap();
+    store.upsert_agent(&w3).unwrap();
     store
         .upsert_attention(&sample_attention("a2", "w2", "Billing", "Tax question"))
         .unwrap();
@@ -763,9 +763,9 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
     assert!(state.lock().unwrap().sent_user_text[1].contains("[TURN_BOUNDARY:BRIEFING]"));
 
     // Sanity check direct drain returns None once queue cleared.
-    store.remove_attention_for_worker("w1").unwrap();
-    store.remove_attention_for_worker("w2").unwrap();
-    store.remove_attention_for_worker("w3").unwrap();
+    store.remove_attention_for_agent("w1").unwrap();
+    store.remove_attention_for_agent("w2").unwrap();
+    store.remove_attention_for_agent("w3").unwrap();
     let (decision, _) = runtime.drain_attention_queue().await.unwrap();
     assert_eq!(decision, TurnBoundaryDecision::None);
 
@@ -773,7 +773,7 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
 }
 
 #[tokio::test]
-async fn harness_waits_for_turn_boundary_before_announcing_worker_state_change() {
+async fn harness_waits_for_turn_boundary_before_announcing_agent_state_change() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let (model, state) =
@@ -799,10 +799,10 @@ async fn harness_waits_for_turn_boundary_before_announcing_worker_state_change()
     })
     .await;
 
-    // Register a worker and start an active voice exchange.
+    // Register an agent and start an active voice exchange.
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 3001,
             proc_start_time: Some(77),
             cwd: PathBuf::from("/tmp/repo-wait"),
@@ -818,10 +818,10 @@ async fn harness_waits_for_turn_boundary_before_announcing_worker_state_change()
     model.emit(ModelEvent::SpeechStarted);
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Worker completes while user is speaking -> must NOT interrupt immediately.
+    // Agent completes while user is speaking -> must NOT interrupt immediately.
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 3001,
             kitty_focused: Some(false),
             error: None,
@@ -837,7 +837,7 @@ async fn harness_waits_for_turn_boundary_before_announcing_worker_state_change()
     );
     assert_eq!(store.list_attention().unwrap().len(), 1);
 
-    // Once TurnBoundary fires, announce the state change naming the worker without shifting Focus.
+    // Once TurnBoundary fires, announce the state change naming the agent without shifting Focus.
     model.emit(ModelEvent::SpeechStopped);
     model.emit(ModelEvent::TurnBoundary {
         provider: VoiceProvider::Openai,
@@ -1003,26 +1003,26 @@ async fn harness_forwards_silent_context_sync_directly_to_session() {
     })
     .await;
 
-    let mut w = sample_worker("w1", "Docs", WorkerStatus::Running);
+    let mut w = sample_agent("w1", "Docs", AgentStatus::Running);
     w.last_turn_source = Some(hypersession_core::TurnSource::Keyboard);
-    store.upsert_worker(&w).unwrap();
+    store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
     let _ = counter;
 
     // Inject silent sync directly through the daemon event channel by calling
-    // process_worker_event for a keyboard turn when focused.
+    // process_agent_event for a keyboard turn when focused.
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(hypersession_core::TurnSource::Keyboard),
         })
         .await
         .unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             session_id: None,
             kitty_focused: Some(true),
@@ -1197,7 +1197,7 @@ async fn harness_coalesces_tool_bursts_and_skips_noop_updates() {
     model.emit(ModelEvent::SpeechStarted);
     tokio::time::sleep(Duration::from_millis(40)).await;
     registry.set_tool_enabled("list_projects", false).unwrap();
-    registry.set_tool_enabled("archive_worker", false).unwrap();
+    registry.set_tool_enabled("archive_agent", false).unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(state.lock().unwrap().update_tools_calls.len(), 0);
 
@@ -1277,23 +1277,23 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     })
     .await;
 
-    let mut w = sample_worker("w1", "Docs", WorkerStatus::Running);
+    let mut w = sample_agent("w1", "Docs", AgentStatus::Running);
     w.last_turn_source = Some(hypersession_core::TurnSource::Keyboard);
-    store.upsert_worker(&w).unwrap();
+    store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
 
     // Connected focused keyboard turn -> forwarded once AND exactly 1 SQLite row.
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(hypersession_core::TurnSource::Keyboard),
         })
         .await
         .unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             session_id: None,
             kitty_focused: Some(true),
@@ -1327,16 +1327,16 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
 
     // Emit another focused keyboard turn while in Standby.
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(hypersession_core::TurnSource::Keyboard),
         })
         .await
         .unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             session_id: None,
             kitty_focused: Some(true),
@@ -1407,28 +1407,28 @@ async fn harness_persists_enriched_tool_logs_including_call_skill() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(hypersession_tools::ToolRegistry::new());
     registry.register(Arc::new(StubTool {
-        name: "dispatch_to_worker",
-        response: json!({ "worker": { "name": "Nav" }, "mode": "steer" }),
+        name: "dispatch_to_agent",
+        response: json!({ "agent": { "name": "Nav" }, "mode": "steer" }),
     }));
     registry.register(Arc::new(StubTool {
         name: "switch_focus",
-        response: json!({ "worker": { "name": "Auth" } }),
+        response: json!({ "agent": { "name": "Auth" } }),
     }));
     registry.register(Arc::new(StubTool {
         name: "call_skill",
-        response: json!({ "status": "dispatched", "worker": { "name": "Nav" }, "skill": "grill-me", "ok": true }),
+        response: json!({ "status": "dispatched", "agent": { "name": "Nav" }, "skill": "grill-me", "ok": true }),
     }));
     registry.register(Arc::new(StubTool {
-        name: "control_worker_cli",
-        response: json!({ "worker": { "name": "Nav" } }),
+        name: "control_agent_cli",
+        response: json!({ "agent": { "name": "Nav" } }),
     }));
     registry.register(Arc::new(StubTool {
-        name: "reset_worker_branch",
-        response: json!({ "worker": { "name": "Nav" } }),
+        name: "reset_agent_branch",
+        response: json!({ "agent": { "name": "Nav" } }),
     }));
     registry.register(Arc::new(StubTool {
-        name: "list_workers",
-        response: json!({ "workers": [] }),
+        name: "list_agents",
+        response: json!({ "agents": [] }),
     }));
 
     let (model, state) =
@@ -1455,12 +1455,12 @@ async fn harness_persists_enriched_tool_logs_including_call_skill() {
     .await;
 
     let requests = vec![
-        ("c1", "dispatch_to_worker", json!({ "worker": "Nav", "message": "fix nav" })),
-        ("c2", "switch_focus", json!({ "worker": "Auth" })),
-        ("c3", "call_skill", json!({ "worker": "Nav", "skill": "grill-me" })),
-        ("c4", "control_worker_cli", json!({ "worker": "Nav", "action": "compact" })),
-        ("c5", "reset_worker_branch", json!({ "worker": "Nav", "baseBranch": "main" })),
-        ("c6", "list_workers", json!({})),
+        ("c1", "dispatch_to_agent", json!({ "agent": "Nav", "message": "fix nav" })),
+        ("c2", "switch_focus", json!({ "agent": "Auth" })),
+        ("c3", "call_skill", json!({ "agent": "Nav", "skill": "grill-me" })),
+        ("c4", "control_agent_cli", json!({ "agent": "Nav", "action": "compact" })),
+        ("c5", "reset_agent_branch", json!({ "agent": "Nav", "baseBranch": "main" })),
+        ("c6", "list_agents", json!({})),
     ];
     for (call_id, name, arguments) in requests {
         model.emit(ModelEvent::ToolCallRequested {
@@ -1484,23 +1484,23 @@ async fn harness_persists_enriched_tool_logs_including_call_skill() {
     // Now test call_skill not_found outcome (ok: false, status: "not_found", no "error" field).
     registry.register(Arc::new(StubTool {
         name: "call_skill",
-        response: json!({ "status": "not_found", "workerId": "w1", "query": "missing-skill", "suggestions": [], "ok": false }),
+        response: json!({ "status": "not_found", "agentId": "w1", "query": "missing-skill", "suggestions": [], "ok": false }),
     }));
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c7".to_string(),
         name: "call_skill".to_string(),
-        arguments: json!({ "worker": "Nav", "skill": "missing-skill" }),
+        arguments: json!({ "agent": "Nav", "skill": "missing-skill" }),
     });
 
-    // And an error outcome for dispatch_to_worker.
+    // And an error outcome for dispatch_to_agent.
     registry.register(Arc::new(StubTool {
-        name: "dispatch_to_worker",
-        response: json!({ "ok": false, "error": "worker not found" }),
+        name: "dispatch_to_agent",
+        response: json!({ "ok": false, "error": "agent not found" }),
     }));
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c8".to_string(),
-        name: "dispatch_to_worker".to_string(),
-        arguments: json!({ "worker": "Ghost", "message": "hi" }),
+        name: "dispatch_to_agent".to_string(),
+        arguments: json!({ "agent": "Ghost", "message": "hi" }),
     });
 
     wait_for("all 8 tool logs persisted", || {
@@ -1522,14 +1522,14 @@ async fn harness_persists_enriched_tool_logs_including_call_skill() {
         .map(|m| m.text)
         .collect();
 
-    assert!(tool_texts.contains(&"dispatch_to_worker(Nav): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"dispatch_to_agent(Nav): ok".to_string()), "got: {tool_texts:?}");
     assert!(tool_texts.contains(&"switch_focus(Auth): ok".to_string()), "got: {tool_texts:?}");
     assert!(tool_texts.contains(&"call_skill(Nav, grill-me): ok".to_string()), "got: {tool_texts:?}");
-    assert!(tool_texts.contains(&"control_worker_cli(Nav, compact): ok".to_string()), "got: {tool_texts:?}");
-    assert!(tool_texts.contains(&"reset_worker_branch(Nav, main): ok".to_string()), "got: {tool_texts:?}");
-    assert!(tool_texts.contains(&"list_workers: ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"control_agent_cli(Nav, compact): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"reset_agent_branch(Nav, main): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"list_agents: ok".to_string()), "got: {tool_texts:?}");
     assert!(tool_texts.contains(&"call_skill(Nav, missing-skill): not_found".to_string()), "got: {tool_texts:?}");
-    assert!(tool_texts.contains(&"dispatch_to_worker(Ghost): error: worker not found".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"dispatch_to_agent(Ghost): error: agent not found".to_string()), "got: {tool_texts:?}");
 
     handle.shutdown().await;
 }
@@ -1881,7 +1881,7 @@ async fn controller_save_settings_refreshes_summarizer_and_harness_live() {
     let res = runtime
         .summarizer()
         .summarize(&SummaryInput {
-            worker_name: "Nav".into(),
+            agent_name: "Nav".into(),
             reason: AttentionReason::Completed,
             pending_question_text: None,
             error_message: None,
@@ -1910,7 +1910,7 @@ async fn controller_save_settings_refreshes_summarizer_and_harness_live() {
 }
 
 #[tokio::test]
-async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focus() {
+async fn harness_idle_create_agent_without_prompt_launches_idle_and_shifts_focus() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
     let repo = projects_root.join("alpha");
@@ -1945,7 +1945,7 @@ async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focu
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -1977,17 +1977,17 @@ async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focu
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-idle".to_string(),
-        name: "create_worker".to_string(),
+        name: "create_agent".to_string(),
         arguments: json!({ "project": "alpha" }),
     });
 
-    wait_for("create_worker tool output delivered", || {
+    wait_for("create_agent tool output delivered", || {
         state
             .lock()
             .unwrap()
             .sent_tool_outputs
             .iter()
-            .any(|(id, name, _)| id == "c-idle" && name == "create_worker")
+            .any(|(id, name, _)| id == "c-idle" && name == "create_agent")
     })
     .await;
 
@@ -2001,20 +2001,20 @@ async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focu
         .2
         .clone();
     assert_eq!(output["ok"], true, "{output}");
-    assert_eq!(output["worker"]["status"], "idle", "{output}");
-    let worker_id = output["worker"]["id"].as_str().unwrap().to_string();
+    assert_eq!(output["agent"]["status"], "idle", "{output}");
+    let agent_id = output["agent"]["id"].as_str().unwrap().to_string();
 
     let spawned = backend.spawned.lock().unwrap();
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].prompt, None);
     drop(spawned);
 
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(worker_id.as_str()));
-    let persisted = store.get_worker(&worker_id).unwrap().expect("worker persisted");
-    assert_eq!(persisted.status, WorkerStatus::Idle);
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(agent_id.as_str()));
+    let persisted = store.get_agent(&agent_id).unwrap().expect("agent persisted");
+    assert_eq!(persisted.status, AgentStatus::Idle);
     assert_eq!(
-        backend.presented_worker_ids.lock().unwrap().as_slice(),
-        &[worker_id]
+        backend.presented_agent_ids.lock().unwrap().as_slice(),
+        &[agent_id]
     );
 
     handle.shutdown().await;
@@ -2101,7 +2101,7 @@ fn setup_dispatch_harness(
 ) -> (
     Arc<DaemonRuntime>,
     Arc<Store>,
-    Arc<fake_backend::FakeWorkerBackend>,
+    Arc<fake_backend::FakeAgentBackend>,
     Arc<FakeRealtimeModel>,
     Arc<Mutex<FakeModelState>>,
     OrchestratorHarnessHandle,
@@ -2114,11 +2114,11 @@ fn setup_dispatch_harness(
     }
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let worker = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
-    store.upsert_worker(&worker).unwrap();
+    let agent = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    store.upsert_agent(&agent).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2169,7 +2169,7 @@ async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_whe
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-ref-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "refactor backoff" }),
     });
 
@@ -2186,7 +2186,7 @@ async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_whe
     {
         let dispatches = backend.dispatches.lock().unwrap();
         assert_eq!(dispatches.len(), 1);
-        assert_eq!(dispatches[0].worker_id, "w-nav");
+        assert_eq!(dispatches[0].agent_id, "w-nav");
         assert_eq!(dispatches[0].message, refined);
     }
 
@@ -2197,7 +2197,7 @@ async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_whe
         .filter(|m| m.role == OrchestratorRole::Tool)
         .map(|m| m.text)
         .collect();
-    assert_eq!(tool_logs, vec!["dispatch_to_worker(Nav): ok".to_string()]);
+    assert_eq!(tool_logs, vec!["dispatch_to_agent(Nav): ok".to_string()]);
     assert!(!tool_logs[0].contains("DEFAULT_IDLE_SLEEP_MS"));
 
     let reqs = captured.lock().await;
@@ -2208,7 +2208,7 @@ async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_whe
     // Subsequent non-voice dispatch with empty transcript buffer bypasses the refiner.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-text-2".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "explicit text dispatch" }),
     });
 
@@ -2268,7 +2268,7 @@ async fn harness_merges_multiturn_qa_ignores_unsolicited_greeting_and_uses_pendi
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-qa-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "migrate users" }),
     });
 
@@ -2307,7 +2307,7 @@ async fn harness_merges_multiturn_qa_ignores_unsolicited_greeting_and_uses_pendi
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-delta-2".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "add test" }),
     });
 
@@ -2360,7 +2360,7 @@ async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_a
     });
     model1.emit(ModelEvent::ToolCallRequested {
         call_id: "c-nokey".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "short paraphrase" }),
     });
     wait_for("missing-key dispatch", || {
@@ -2402,7 +2402,7 @@ async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_a
     });
     model2.emit(ModelEvent::ToolCallRequested {
         call_id: "c-500".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "short paraphrase" }),
     });
     wait_for("http-500 dispatch", || {
@@ -2464,7 +2464,7 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-wm-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "fix parser" }),
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2490,8 +2490,8 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
     // 2. Failed dispatch must NOT clear the buffered follow-up.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-wm-fail".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "MissingWorker", "message": "fuzz" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "MissingAgent", "message": "fuzz" }),
     });
     wait_for("c-wm-fail completed", || {
         state
@@ -2518,7 +2518,7 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
     // 3. Retry dispatch to Focus still refines the preserved follow-up speech only.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-wm-retry".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "fuzz" }),
     });
     wait_for("c-wm-retry completed", || {
@@ -2552,7 +2552,7 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-d-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "fix lexer" }),
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2572,7 +2572,7 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-d-2".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "snapshot" }),
     });
     wait_for("c-d-2 completed", || {
@@ -2620,7 +2620,7 @@ fn init_temp_project_repo(projects_root: &std::path::Path, name: &str) {
 }
 
 #[tokio::test]
-async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_idle() {
+async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_idle() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
     init_temp_project_repo(&projects_root, "alpha");
@@ -2650,7 +2650,7 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2682,13 +2682,13 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
 
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u1".into()),
-        transcript: "Spawn a worker on alpha with codex branch feat/jitter named Spike and add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.".into(),
+        transcript: "Spawn an agent on alpha with codex branch feat/jitter named Spike and add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.".into(),
     });
 
-    // 1. Idle create_worker without prompt must NOT call refiner or clear buffer.
+    // 1. Idle create_agent without prompt must NOT call refiner or clear buffer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-idle-1".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha" }),
     });
     wait_for("c-idle-1 done", || {
@@ -2703,10 +2703,10 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
     assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 2. Idle create_worker with whitespace prompt must NOT call refiner or clear buffer.
+    // 2. Idle create_agent with whitespace prompt must NOT call refiner or clear buffer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-idle-2".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha", "prompt": "   \n\t " }),
     });
     wait_for("c-idle-2 done", || {
@@ -2721,10 +2721,10 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
     assert_eq!(backend.spawned.lock().unwrap()[1].prompt, None);
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 3. Inline create_worker on unknown project refines via InlineWorkerCreate, fails, and preserves buffer.
+    // 3. Inline create_agent on unknown project refines via InlineAgentCreate, fails, and preserves buffer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-inline-fail".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "nonexistent", "prompt": "add jitter test" }),
     });
     wait_for("c-inline-fail done", || {
@@ -2750,11 +2750,11 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
         assert_eq!(out["ok"], false);
     }
 
-    // 4. Inline create_worker on valid project still sees preserved buffer, refines via InlineWorkerCreate,
+    // 4. Inline create_agent on valid project still sees preserved buffer, refines via InlineAgentCreate,
     // delivers refined prompt to backend, and clears buffer on ok == true.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-inline-ok".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha", "prompt": "short paraphrase" }),
     });
     wait_for("c-inline-ok done", || {
@@ -2777,19 +2777,19 @@ async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_i
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
         let lower = user_prompt.to_ascii_lowercase();
-        assert!(lower.contains("inline worker creation"), "{user_prompt}");
+        assert!(lower.contains("inline agent creation"), "{user_prompt}");
         assert!(lower.contains("project"), "{user_prompt}");
         assert!(lower.contains("model"), "{user_prompt}");
         assert!(lower.contains("provider"), "{user_prompt}");
         assert!(lower.contains("branch"), "{user_prompt}");
-        assert!(lower.contains("worker naming"), "{user_prompt}");
+        assert!(lower.contains("agent naming"), "{user_prompt}");
         assert!(user_prompt.contains("DEFAULT_IDLE_SLEEP_MS"), "{user_prompt}");
     }
 
     // 5. Subsequent dispatch sees empty buffer and bypasses refiner.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-create".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "verbatim follow up" }),
     });
     wait_for("c-after-create done", || {
@@ -2886,7 +2886,7 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
     {
         let slashes = backend.slash_dispatches.lock().unwrap();
         assert_eq!(slashes.len(), 1);
-        assert_eq!(slashes[0].worker_id, "w-nav");
+        assert_eq!(slashes[0].agent_id, "w-nav");
         assert_eq!(slashes[0].message, format!("/grill-me {refined}"));
     }
     {
@@ -2901,7 +2901,7 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
     // 3. Buffer was cleared by prompted call_skill: next dispatch bypasses refiner.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-skill-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after prompted skill" }),
     });
     wait_for("c-after-skill-1 done", || {
@@ -2941,7 +2941,7 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-skill-2".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after bare skill" }),
     });
     wait_for("c-after-skill-2 done", || {
@@ -2980,7 +2980,7 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-skill-3".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after ws skill" }),
     });
     wait_for("c-after-skill-3 done", || {
@@ -3024,7 +3024,7 @@ fn sample_pending_question(id: &str) -> hypersession_core::PendingQuestion {
 }
 
 #[tokio::test]
-async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_refiner_and_clear_buffer() {
+async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refiner_and_clear_buffer() {
     let refined_interrupt = "Stop and run full regression suite.";
     let (url, captured, _server) = spawn_refiner_mock(vec![(
         "200 OK",
@@ -3040,26 +3040,26 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
 
-    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::NeedsInput);
     nav.pid = 1001;
     nav.session_id = Some("s-nav".into());
     nav.pending_question = Some(sample_pending_question("q-nav-1"));
-    store.upsert_worker(&nav).unwrap();
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let mut auth = sample_worker("w-auth", "Auth", WorkerStatus::NeedsInput);
+    let mut auth = sample_agent("w-auth", "Auth", AgentStatus::NeedsInput);
     auth.pid = 1002;
     auth.session_id = Some("s-auth".into());
     auth.pending_question = Some(sample_pending_question("q-auth-1"));
-    store.upsert_worker(&auth).unwrap();
+    store.upsert_agent(&auth).unwrap();
 
-    let mut db = sample_worker("w-db", "Db", WorkerStatus::NeedsInput);
+    let mut db = sample_agent("w-db", "Db", AgentStatus::NeedsInput);
     db.pid = 1003;
     db.session_id = Some("s-db".into());
     db.pending_question = Some(sample_pending_question("q-db-1"));
-    store.upsert_worker(&db).unwrap();
+    store.upsert_agent(&db).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3074,8 +3074,8 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     impl Tool for CaptureAnswerTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "answer_worker_question".into(),
-                group: "workers.control".into(),
+                name: "answer_agent_question".into(),
+                group: "agents.control".into(),
                 description: "Legacy test stub".into(),
                 parameters: json!({ "type": "object" }),
             }
@@ -3111,14 +3111,14 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     })
     .await;
 
-    // 1. Focused NeedsInput Worker with option: 1 bypasses Summarizer and clears buffer.
+    // 1. Focused NeedsInput Agent with option: 1 bypasses Summarizer and clears buffer.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u1".into()),
         transcript: "Pick option 1 SQLite for Nav.".into(),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-opt-1".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "SQLite", "option": 1 }),
     });
     wait_for("c-opt-1 done", || {
@@ -3133,7 +3133,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     {
         let answers = backend.answers.lock().unwrap();
         assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].worker_id, "w-nav");
+        assert_eq!(answers[0].agent_id, "w-nav");
         assert_eq!(answers[0].answer, "1");
     }
     assert_eq!(captured.lock().await.len(), 0);
@@ -3141,7 +3141,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     // Confirm buffer was cleared: next dispatch on now-Running Nav bypasses Summarizer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-opt".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after option reply" }),
     });
     wait_for("c-after-opt done", || {
@@ -3156,7 +3156,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     assert_eq!(backend.dispatches.lock().unwrap()[0].message, "after option reply");
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 2. Non-focused NeedsInput Worker (matched by name) with omitted option (free-text reply)
+    // 2. Non-focused NeedsInput Agent (matched by name) with omitted option (free-text reply)
     // bypasses Summarizer, delivers exact verbatim message, and clears buffer.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u2".into()),
@@ -3164,8 +3164,8 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-free-text".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "Auth", "message": "SQLite with WAL mode enabled, no Postgres" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Auth", "message": "SQLite with WAL mode enabled, no Postgres" }),
     });
     wait_for("c-free-text done", || {
         state
@@ -3179,7 +3179,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     {
         let answers = backend.answers.lock().unwrap();
         assert_eq!(answers.len(), 2);
-        assert_eq!(answers[1].worker_id, "w-auth");
+        assert_eq!(answers[1].agent_id, "w-auth");
         assert_eq!(answers[1].answer, "SQLite with WAL mode enabled, no Postgres");
     }
     assert_eq!(captured.lock().await.len(), 0);
@@ -3187,8 +3187,8 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     // Confirm buffer was cleared after free-text answer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-free".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "Auth", "message": "after free text" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Auth", "message": "after free text" }),
     });
     wait_for("c-after-free done", || {
         state
@@ -3202,7 +3202,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     assert_eq!(backend.dispatches.lock().unwrap()[1].message, "after free text");
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 3. mode: "interrupt" on a NeedsInput Worker with pending_question (and no option)
+    // 3. mode: "interrupt" on a NeedsInput Agent with pending_question (and no option)
     // still refines via Summarizer.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u3".into()),
@@ -3210,8 +3210,8 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-interrupt".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "Db", "message": "interrupt", "mode": "interrupt" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Db", "message": "interrupt", "mode": "interrupt" }),
     });
     wait_for("c-interrupt done", || {
         state
@@ -3225,15 +3225,15 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
     assert_eq!(captured.lock().await.len(), 1);
     assert_eq!(backend.dispatches.lock().unwrap()[2].message, refined_interrupt);
 
-    // 4. Defensive legacy tool name "answer_worker_question" bypasses Summarizer and clears buffer.
+    // 4. Defensive legacy tool name "answer_agent_question" bypasses Summarizer and clears buffer.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u4".into()),
         transcript: "Answer with exact label Option B only.".into(),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-legacy-ans".into(),
-        name: "answer_worker_question".into(),
-        arguments: json!({ "worker": "Nav", "answer": "Option B", "message": "Option B exact" }),
+        name: "answer_agent_question".into(),
+        arguments: json!({ "agent": "Nav", "answer": "Option B", "message": "Option B exact" }),
     });
     wait_for("c-legacy-ans done", || {
         state
@@ -3252,7 +3252,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-legacy".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after legacy answer" }),
     });
     wait_for("c-after-legacy done", || {
@@ -3271,7 +3271,7 @@ async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_ref
 }
 
 #[tokio::test]
-async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subsequent_dispatch() {
+async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subsequent_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
     init_temp_project_repo(&projects_root, "alpha");
@@ -3304,7 +3304,7 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
     let store = Arc::new(Store::open(&db).unwrap());
     assert_eq!(store.get_focus().unwrap(), None);
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3334,27 +3334,27 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
     })
     .await;
 
-    // 1. User dictates a task while no Worker has Focus.
+    // 1. User dictates a task while no Agent has Focus.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u1".into()),
         transcript: "Refactor the backoff loop in reconnect.rs and keep DEFAULT_IDLE_SLEEP_MS unchanged.".into(),
     });
-    // 2. Orchestrator asks which project or Worker to use.
+    // 2. Orchestrator asks which project or Agent to use.
     model.emit(ModelEvent::AssistantTranscriptCompleted {
-        transcript: "Which project should I spawn a worker on?".into(),
+        transcript: "Which project should I spawn an agent on?".into(),
     });
     // 3. User names the project.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u2".into()),
         transcript: "Use alpha.".into(),
     });
-    // 4. Orchestrator spawns an idle Worker on alpha (no prompt), shifting Focus.
+    // 4. Orchestrator spawns an idle Agent on alpha (no prompt), shifting Focus.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-nf-create".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha" }),
     });
-    wait_for("idle create_worker completed", || {
+    wait_for("idle create_agent completed", || {
         state
             .lock()
             .unwrap()
@@ -3364,28 +3364,28 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
     })
     .await;
 
-    let created_worker_id = state
+    let created_agent_id = state
         .lock()
         .unwrap()
         .sent_tool_outputs
         .iter()
         .find(|(id, _, _)| id == "c-nf-create")
         .unwrap()
-        .2["worker"]["id"]
+        .2["agent"]["id"]
         .as_str()
         .unwrap()
         .to_string();
     assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
     assert_eq!(
         store.get_focus().unwrap().as_deref(),
-        Some(created_worker_id.as_str())
+        Some(created_agent_id.as_str())
     );
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 5. Orchestrator dispatches the original task to the newly focused Worker without asking user to repeat.
+    // 5. Orchestrator dispatches the original task to the newly focused Agent without asking user to repeat.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-nf-dispatch".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "refactor backoff" }),
     });
     wait_for("dispatch after idle create completed", || {
@@ -3401,7 +3401,7 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
     {
         let dispatches = backend.dispatches.lock().unwrap();
         assert_eq!(dispatches.len(), 1);
-        assert_eq!(dispatches[0].worker_id, created_worker_id);
+        assert_eq!(dispatches[0].agent_id, created_agent_id);
         assert_eq!(dispatches[0].message, refined);
     }
     {
@@ -3414,7 +3414,7 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
             .find("[User] Refactor the backoff loop in reconnect.rs and keep DEFAULT_IDLE_SLEEP_MS unchanged.")
             .unwrap();
         let p2 = user_prompt
-            .find("[Orchestrator] Which project should I spawn a worker on?")
+            .find("[Orchestrator] Which project should I spawn an agent on?")
             .unwrap();
         let p3 = user_prompt.find("[User] Use alpha.").unwrap();
         assert!(p1 < p2 && p2 < p3, "dialogue out of order: {user_prompt}");
@@ -3423,7 +3423,7 @@ async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subs
     // 6. Buffer is now clear: subsequent dispatch bypasses refiner.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-nf-followup".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "verbatim follow up" }),
     });
     wait_for("followup dispatch completed", || {
@@ -3461,19 +3461,19 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
 
-    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::NeedsInput);
     nav.pid = 1001;
     nav.session_id = Some("s-nav".into());
     nav.pending_question = Some(sample_pending_question("q-nav-st"));
-    store.upsert_worker(&nav).unwrap();
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let mut auth = sample_worker("w-auth", "Auth", WorkerStatus::Idle);
+    let mut auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
     auth.pid = 1002;
     auth.session_id = Some("s-auth".into());
-    store.upsert_worker(&auth).unwrap();
+    store.upsert_agent(&auth).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3490,30 +3490,30 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
         fn spec(&self) -> ToolSpec {
             ToolSpec {
                 name: "switch_focus".into(),
-                group: "workers.control".into(),
+                group: "agents.control".into(),
                 description: "Delayed test wrapper for switch_focus".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "worker": { "type": "string" } },
-                    "required": ["worker"]
+                    "properties": { "agent": { "type": "string" } },
+                    "required": ["agent"]
                 }),
             }
         }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
-            let target = args["worker"].as_str().unwrap();
-            let workers = self.runtime.store().list_workers(false).unwrap();
-            let id = workers
+            let target = args["agent"].as_str().unwrap();
+            let agents = self.runtime.store().list_agents(false).unwrap();
+            let id = agents
                 .into_iter()
                 .find(|w| w.name.eq_ignore_ascii_case(target) || w.id == target)
                 .map(|w| w.id)
-                .ok_or_else(|| "worker not found".to_string())?;
-            let worker = self
+                .ok_or_else(|| "agent not found".to_string())?;
+            let agent = self
                 .runtime
                 .switch_focus(&id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "worker": { "id": worker.id, "name": worker.name } }))
+            Ok(json!({ "agent": { "id": agent.id, "name": agent.name } }))
         }
     }
     registry.register(Arc::new(DelayedSwitchFocusTool {
@@ -3551,11 +3551,11 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-sw-a".into(),
         name: "switch_focus".into(),
-        arguments: json!({ "worker": "Auth" }),
+        arguments: json!({ "agent": "Auth" }),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dp-a".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "refactor expiry" }),
     });
 
@@ -3574,7 +3574,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     {
         let dispatches = backend.dispatches.lock().unwrap();
         assert_eq!(dispatches.len(), 1);
-        assert_eq!(dispatches[0].worker_id, "w-auth");
+        assert_eq!(dispatches[0].agent_id, "w-auth");
         assert_eq!(dispatches[0].message, refined_auth);
     }
     assert_eq!(captured.lock().await.len(), 1);
@@ -3587,11 +3587,11 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-sw-b".into(),
         name: "switch_focus".into(),
-        arguments: json!({ "worker": "Nav" }),
+        arguments: json!({ "agent": "Nav" }),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dp-b".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "Postgres" }),
     });
 
@@ -3609,7 +3609,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     {
         let answers = backend.answers.lock().unwrap();
         assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].worker_id, "w-nav");
+        assert_eq!(answers[0].agent_id, "w-nav");
         assert_eq!(answers[0].answer, "Postgres");
     }
     assert_eq!(captured.lock().await.len(), 1);
@@ -3617,7 +3617,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     // Confirm buffer was cleared by Case B.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dp-b-after".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "after same turn answer" }),
     });
     wait_for("Case B followup completed", || {
@@ -3639,7 +3639,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
 }
 
 #[tokio::test]
-async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
+async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
     init_temp_project_repo(&projects_root, "alpha");
@@ -3670,7 +3670,7 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3678,17 +3678,17 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
     ));
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
 
-    struct DelayedCreateWorkerTool {
+    struct DelayedCreateAgentTool {
         runtime: Arc<DaemonRuntime>,
         delay: Duration,
     }
     #[async_trait]
-    impl Tool for DelayedCreateWorkerTool {
+    impl Tool for DelayedCreateAgentTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "create_worker".into(),
-                group: "workers.lifecycle".into(),
-                description: "Delayed test wrapper for create_worker".into(),
+                name: "create_agent".into(),
+                group: "agents.lifecycle".into(),
+                description: "Delayed test wrapper for create_agent".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": { "project": { "type": "string" } },
@@ -3701,7 +3701,7 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
             let project = args["project"].as_str().unwrap();
             let created = self
                 .runtime
-                .create_worker_detailed(hypersession_daemon::CreateWorkerParams {
+                .create_agent_detailed(hypersession_daemon::CreateAgentParams {
                     project: project.to_string(),
                     cli: None,
                     name: None,
@@ -3715,12 +3715,12 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({
-                "worker": { "id": created.worker.id, "name": created.worker.name, "status": "idle" },
+                "agent": { "id": created.agent.id, "name": created.agent.name, "status": "idle" },
                 "baseBranch": created.base_branch,
             }))
         }
     }
-    registry.register(Arc::new(DelayedCreateWorkerTool {
+    registry.register(Arc::new(DelayedCreateAgentTool {
         runtime: runtime.clone(),
         delay: Duration::from_millis(80),
     }));
@@ -3749,16 +3749,16 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
 
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u1".into()),
-        transcript: "Create a worker on alpha and add regression tests for the reconnect timer.".into(),
+        transcript: "Create an agent on alpha and add regression tests for the reconnect timer.".into(),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-cr-same".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha" }),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dp-same".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "add timer tests" }),
     });
 
@@ -3772,10 +3772,10 @@ async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
     })
     .await;
 
-    let created_id = store.get_focus().unwrap().expect("worker focused");
+    let created_id = store.get_focus().unwrap().expect("agent focused");
     let dispatches = backend.dispatches.lock().unwrap();
     assert_eq!(dispatches.len(), 1);
-    assert_eq!(dispatches[0].worker_id, created_id);
+    assert_eq!(dispatches[0].agent_id, created_id);
     assert_eq!(dispatches[0].message, refined);
     assert_eq!(captured.lock().await.len(), 1);
 
@@ -3814,27 +3814,27 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::Running);
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::Running);
     nav.pid = 1001;
     nav.session_id = Some("s-nav".into());
     nav.repo_path = reset_repo.clone();
-    store.upsert_worker(&nav).unwrap();
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let mut reset_me = sample_worker("w-reset", "ResetMe", WorkerStatus::Idle);
+    let mut reset_me = sample_agent("w-reset", "ResetMe", AgentStatus::Idle);
     reset_me.pid = 1002;
     reset_me.session_id = Some("s-reset".into());
     reset_me.repo_path = reset_repo.clone();
     reset_me.worktree_path = Some(reset_repo.clone());
     reset_me.branch_name = Some("main".into());
-    store.upsert_worker(&reset_me).unwrap();
+    store.upsert_agent(&reset_me).unwrap();
 
-    let mut archive_me = sample_worker("w-archive", "ArchiveMe", WorkerStatus::Idle);
+    let mut archive_me = sample_agent("w-archive", "ArchiveMe", AgentStatus::Idle);
     archive_me.pid = 1003;
     archive_me.session_id = Some("s-archive".into());
-    store.upsert_worker(&archive_me).unwrap();
+    store.upsert_agent(&archive_me).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3847,8 +3847,8 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     impl Tool for CaptureDiffStub {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "get_worker_diff".into(),
-                group: "workers.read".into(),
+                name: "get_agent_diff".into(),
+                group: "agents.read".into(),
                 description: "Legacy test stub".into(),
                 parameters: json!({ "type": "object" }),
             }
@@ -3859,27 +3859,27 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     }
     registry.register(Arc::new(CaptureDiffStub));
 
-    struct DelayedListWorkersTool {
+    struct DelayedListAgentsTool {
         runtime: Arc<DaemonRuntime>,
         delay: Duration,
     }
     #[async_trait]
-    impl Tool for DelayedListWorkersTool {
+    impl Tool for DelayedListAgentsTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "list_workers".into(),
-                group: "workers.read".into(),
-                description: "Delayed list_workers wrapper".into(),
+                name: "list_agents".into(),
+                group: "agents.read".into(),
+                description: "Delayed list_agents wrapper".into(),
                 parameters: json!({ "type": "object" }),
             }
         }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
-            let workers = self.runtime.store().list_workers(false).unwrap();
-            Ok(json!({ "workers": workers.len() }))
+            let agents = self.runtime.store().list_agents(false).unwrap();
+            Ok(json!({ "agents": agents.len() }))
         }
     }
-    registry.register(Arc::new(DelayedListWorkersTool {
+    registry.register(Arc::new(DelayedListAgentsTool {
         runtime: runtime.clone(),
         delay: Duration::from_millis(80),
     }));
@@ -3907,30 +3907,30 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     .await;
 
     let cases: Vec<(&str, Value, bool)> = vec![
-        ("read_worker_context", json!({ "worker": "Nav" }), true),
-        ("get_worker_diff", json!({ "worker": "Nav" }), true),
-        ("list_workers", json!({}), true),
+        ("read_agent_context", json!({ "agent": "Nav" }), true),
+        ("get_agent_diff", json!({ "agent": "Nav" }), true),
+        ("list_agents", json!({}), true),
         ("list_projects", json!({}), true),
         ("list_models", json!({}), true),
-        ("cancel_worker", json!({ "worker": "Nav" }), true),
+        ("cancel_agent", json!({ "agent": "Nav" }), true),
         (
-            "control_worker_cli",
-            json!({ "worker": "Nav", "action": "compact" }),
+            "control_agent_cli",
+            json!({ "agent": "Nav", "action": "compact" }),
             true,
         ),
         (
-            "reset_worker_branch",
-            json!({ "worker": "ResetMe", "baseBranch": "main" }),
+            "reset_agent_branch",
+            json!({ "agent": "ResetMe", "baseBranch": "main" }),
             true,
         ),
-        ("archive_worker", json!({ "worker": "ArchiveMe" }), true),
+        ("archive_agent", json!({ "agent": "ArchiveMe" }), true),
         ("drain_attention_queue", json!({}), true),
         (
-            "read_worker_context",
-            json!({ "worker": "MissingWorker" }),
+            "read_agent_context",
+            json!({ "agent": "MissingAgent" }),
             false,
         ),
-        ("cancel_worker", json!({ "worker": "MissingWorker" }), false),
+        ("cancel_agent", json!({ "agent": "MissingAgent" }), false),
     ];
 
     for (idx, (tool_name, args, expect_ok)) in cases.into_iter().enumerate() {
@@ -3972,8 +3972,8 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
         let msg = format!("clean dispatch #{idx}");
         model.emit(ModelEvent::ToolCallRequested {
             call_id: dp_id.clone(),
-            name: "dispatch_to_worker".into(),
-            arguments: json!({ "worker": "Nav", "message": msg }),
+            name: "dispatch_to_agent".into(),
+            arguments: json!({ "agent": "Nav", "message": msg }),
         });
         wait_for(&format!("after {tool_name} #{idx} dispatch"), || {
             state
@@ -4003,14 +4003,14 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
         );
     }
 
-    // Watermark check: speech arriving while list_workers is running survives into next Dispatch.
+    // Watermark check: speech arriving while list_agents is running survives into next Dispatch.
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u-wm-before".into()),
-        transcript: "Show me active workers.".into(),
+        transcript: "Show me active agents.".into(),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-list-wm".into(),
-        name: "list_workers".into(),
+        name: "list_agents".into(),
         arguments: json!({}),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4018,7 +4018,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
         item_id: Some("u-wm-after".into()),
         transcript: "Also refactor the parser loop.".into(),
     });
-    wait_for("list_workers watermark done", || {
+    wait_for("list_agents watermark done", || {
         state
             .lock()
             .unwrap()
@@ -4030,8 +4030,8 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dp-wm".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "Nav", "message": "refactor parser" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "refactor parser" }),
     });
     wait_for("post-list dispatch done", || {
         state
@@ -4051,7 +4051,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     let (_, body) = reqs[0].split_once("\r\n\r\n").unwrap();
     let payload: Value = serde_json::from_str(body).unwrap();
     let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
-    assert!(!user_prompt.contains("Show me active workers."), "{user_prompt}");
+    assert!(!user_prompt.contains("Show me active agents."), "{user_prompt}");
     assert!(user_prompt.contains("Also refactor the parser loop."), "{user_prompt}");
 
     handle.shutdown().await;
@@ -4068,11 +4068,11 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     env.insert("VOICE_PROVIDER".into(), "gemini".into());
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let nav = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
-    store.upsert_worker(&nav).unwrap();
+    let nav = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4125,7 +4125,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-sleep".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "clean after idle sleep" }),
     });
     wait_for("c-after-sleep done", || {
@@ -4169,7 +4169,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     .await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-disable".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "clean after voice disable" }),
     });
     wait_for("c-after-disable done", || {
@@ -4216,7 +4216,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-disc".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "clean after disconnect" }),
     });
     wait_for("c-after-disc done", || {
@@ -4260,7 +4260,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-eof".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "clean after eof" }),
     });
     wait_for("c-after-eof done", || {
@@ -4293,7 +4293,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     .await;
     openai_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-switch".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({ "message": "clean after switch" }),
     });
     wait_for("c-after-switch done", || {
@@ -4318,7 +4318,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
 async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption};
 
-    let refined = "Interrupt the worker and switch the auth middleware to RS256.";
+    let refined = "Interrupt the agent and switch the auth middleware to RS256.";
     let (url, captured, _server) = spawn_refiner_mock(vec![(
         "200 OK",
         refiner_ok_body(refined),
@@ -4333,7 +4333,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::NeedsInput);
     nav.pending_question = Some(PendingQuestion {
         request_id: "q-1".into(),
         question: "Which algorithm?".into(),
@@ -4355,10 +4355,10 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
         raw_html: None,
         created_at: "2026-12-25T00:00:00Z".into(),
     });
-    store.upsert_worker(&nav).unwrap();
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4393,7 +4393,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-int-opt".into(),
-        name: "dispatch_to_worker".into(),
+        name: "dispatch_to_agent".into(),
         arguments: json!({
             "message": "switch to RS256",
             "mode": "interrupt",
@@ -4424,7 +4424,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
 }
 
 #[tokio::test]
-async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
+async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("hs.db");
     let sock = dir.path().join("hs.sock");
@@ -4437,11 +4437,11 @@ async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let nav = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
-    store.upsert_worker(&nav).unwrap();
+    let nav = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4450,16 +4450,16 @@ async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
 
     let release_create = Arc::new(tokio::sync::Notify::new());
-    struct GatedCreateWorkerTool {
+    struct GatedCreateAgentTool {
         release: Arc<tokio::sync::Notify>,
     }
     #[async_trait]
-    impl Tool for GatedCreateWorkerTool {
+    impl Tool for GatedCreateAgentTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "create_worker".into(),
-                group: "workers.lifecycle".into(),
-                description: "Gated test stub for create_worker".into(),
+                name: "create_agent".into(),
+                group: "agents.lifecycle".into(),
+                description: "Gated test stub for create_agent".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -4471,10 +4471,10 @@ async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
         }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
             self.release.notified().await;
-            Ok(json!({ "worker": { "id": "w-bg", "name": "Bg", "status": "idle" } }))
+            Ok(json!({ "agent": { "id": "w-bg", "name": "Bg", "status": "idle" } }))
         }
     }
-    registry.register(Arc::new(GatedCreateWorkerTool {
+    registry.register(Arc::new(GatedCreateAgentTool {
         release: release_create.clone(),
     }));
 
@@ -4502,13 +4502,13 @@ async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
 
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-create-bg".into(),
-        name: "create_worker".into(),
+        name: "create_agent".into(),
         arguments: json!({ "project": "alpha", "focus": false }),
     });
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-dispatch-nav".into(),
-        name: "dispatch_to_worker".into(),
-        arguments: json!({ "worker": "Nav", "message": "run checks" }),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "run checks" }),
     });
 
     let dispatch_done = tokio::time::timeout(Duration::from_millis(400), async {
@@ -4530,10 +4530,10 @@ async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
     release_create.notify_waiters();
     assert!(
         dispatch_done.is_ok(),
-        "dispatch_to_worker must not wait for create_worker with focus: false"
+        "dispatch_to_agent must not wait for create_agent with focus: false"
     );
 
-    wait_for("background create_worker completed", || {
+    wait_for("background create_agent completed", || {
         state
             .lock()
             .unwrap()

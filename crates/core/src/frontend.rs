@@ -5,7 +5,7 @@ use tokio::sync::watch;
 
 use crate::{
     AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    OrchestratorRole, Worker, WorkerCli,
+    OrchestratorRole, Agent, AgentCli,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +27,7 @@ pub struct ToolSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontendSnapshot {
     pub status: DaemonStatus,
-    pub workers: Vec<Worker>,
+    pub agents: Vec<Agent>,
     pub attention: Vec<AttentionItem>,
     pub messages: Vec<OrchestratorMessage>,
     pub streaming_messages: Vec<StreamingMessage>,
@@ -42,19 +42,19 @@ pub enum FrontendCommand {
         request: CtlRequest,
     },
     SwitchFocus {
-        worker_id: String,
+        agent_id: String,
     },
     AcknowledgeAttention {
-        worker_id: String,
+        agent_id: String,
     },
-    SpawnWorker {
+    SpawnAgent {
         project: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cli: Option<WorkerCli>,
+        cli: Option<AgentCli>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,7 +89,7 @@ fn default_true() -> bool {
 pub enum FrontendOutcome {
     Ack,
     Ctl { response: CtlResponse },
-    WorkerSpawned { worker: Worker },
+    AgentSpawned { agent: Agent },
     AttentionAcknowledged { acknowledged: bool },
     SettingsLoaded { config: AppConfig },
 }

@@ -5,29 +5,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, DispatchMode, Store, TurnSource, Worker, WorkerCli, WorkerStatus,
+    AppConfig, DispatchMode, Store, TurnSource, Agent, AgentCli, AgentStatus,
 };
-use hypersession_daemon::{CallSkillResult, DaemonRuntime, WorkerContext};
+use hypersession_daemon::{CallSkillResult, DaemonRuntime, AgentContext};
 use hypersession_terminal::{
     CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, SkillSearchPaths,
     TerminalTransport, TransportError, TranscriptRole,
 };
-use support::{ControlCall, DispatchCall, FakeWorkerBackend};
+use support::{ControlCall, DispatchCall, FakeAgentBackend};
 
-fn make_worker(
+fn make_agent(
     id: &str,
-    cli: WorkerCli,
+    cli: AgentCli,
     pid: u32,
     transcript_path: Option<PathBuf>,
-) -> Worker {
-    let mut w = support::sample_worker(id, cli, pid);
+) -> Agent {
+    let mut w = support::sample_agent(id, cli, pid);
     w.transcript_path = transcript_path;
     w
 }
 
 fn setup_runtime(
     dir: &Path,
-    backend: Arc<FakeWorkerBackend>,
+    backend: Arc<FakeAgentBackend>,
 ) -> (DaemonRuntime, Arc<Store>) {
     let store = Arc::new(Store::open(dir.join("daemon.db")).unwrap());
     let cfg = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
@@ -36,62 +36,62 @@ fn setup_runtime(
 }
 
 #[tokio::test]
-async fn dispatch_cancel_and_control_default_to_focused_worker_and_persist_state() {
+async fn dispatch_cancel_and_control_default_to_focused_agent_and_persist_state() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = Arc::new(FakeWorkerBackend::with_screen_text("screen fallback text"));
+    let backend = Arc::new(FakeAgentBackend::with_screen_text("screen fallback text"));
     let (runtime, store) = setup_runtime(dir.path(), Arc::clone(&backend));
 
-    let omp = make_worker("omp-1", WorkerCli::Omp, 501, None);
-    let agy = make_worker("agy-1", WorkerCli::Agy, 502, None);
-    store.upsert_worker(&omp).unwrap();
-    store.upsert_worker(&agy).unwrap();
+    let omp = make_agent("omp-1", AgentCli::Omp, 501, None);
+    let agy = make_agent("agy-1", AgentCli::Agy, 502, None);
+    store.upsert_agent(&omp).unwrap();
+    store.upsert_agent(&agy).unwrap();
     store.set_focus(Some("omp-1")).unwrap();
 
     let updated = runtime
-        .dispatch_to_worker(None, "run tests", DispatchMode::Steer)
+        .dispatch_to_agent(None, "run tests", DispatchMode::Steer)
         .await
         .unwrap();
     assert_eq!(updated.id, "omp-1");
     assert_eq!(updated.last_turn_source, Some(TurnSource::Voice));
-    assert_eq!(updated.status, WorkerStatus::Running);
+    assert_eq!(updated.status, AgentStatus::Running);
 
-    let canceled = runtime.cancel_worker(None).await.unwrap();
+    let canceled = runtime.cancel_agent(None).await.unwrap();
     assert_eq!(canceled.id, "omp-1");
     assert_eq!(*backend.cancels.lock().unwrap(), vec!["omp-1".to_string()]);
 
     let controlled = runtime
-        .control_worker_cli(None, CliControlAction::SetModel("claude-opus".into()))
+        .control_agent_cli(None, CliControlAction::SetModel("claude-opus".into()))
         .await
         .unwrap();
     assert_eq!(controlled.model.as_deref(), Some("claude-opus"));
     assert_eq!(
-        store.get_worker("omp-1").unwrap().unwrap().model.as_deref(),
+        store.get_agent("omp-1").unwrap().unwrap().model.as_deref(),
         Some("claude-opus")
     );
     assert_eq!(
         *backend.controls.lock().unwrap(),
         vec![ControlCall {
-            worker_id: "omp-1".into(),
+            agent_id: "omp-1".into(),
             action: CliControlAction::SetModel("claude-opus".into()),
         }]
     );
 
     let agy_updated = runtime
-        .dispatch_to_worker(Some("agy-1"), "fix bug", DispatchMode::Queue)
+        .dispatch_to_agent(Some("agy-1"), "fix bug", DispatchMode::Queue)
         .await
         .unwrap();
     assert_eq!(agy_updated.last_turn_source, Some(TurnSource::Voice));
-    assert_eq!(agy_updated.status, WorkerStatus::Running);
+    assert_eq!(agy_updated.status, AgentStatus::Running);
     assert_eq!(
         *backend.dispatches.lock().unwrap(),
         vec![
             DispatchCall {
-                worker_id: "omp-1".into(),
+                agent_id: "omp-1".into(),
                 message: "run tests".into(),
                 mode: DispatchMode::Steer,
             },
             DispatchCall {
-                worker_id: "agy-1".into(),
+                agent_id: "agy-1".into(),
                 message: "fix bug".into(),
                 mode: DispatchMode::Queue,
             },
@@ -100,7 +100,7 @@ async fn dispatch_cancel_and_control_default_to_focused_worker_and_persist_state
 }
 
 #[tokio::test]
-async fn read_worker_context_reads_transcript_and_falls_back_to_screen_text() {
+async fn read_agent_context_reads_transcript_and_falls_back_to_screen_text() {
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("agy-transcript.jsonl");
     std::fs::write(
@@ -113,18 +113,18 @@ async fn read_worker_context_reads_transcript_and_falls_back_to_screen_text() {
     )
     .unwrap();
 
-    let backend = Arc::new(FakeWorkerBackend::with_screen_text("fallback terminal output"));
+    let backend = Arc::new(FakeAgentBackend::with_screen_text("fallback terminal output"));
     let (runtime, store) = setup_runtime(dir.path(), Arc::clone(&backend));
 
     let agy_with_transcript =
-        make_worker("agy-t", WorkerCli::Agy, 601, Some(transcript.clone()));
-    let agy_without_transcript = make_worker("agy-s", WorkerCli::Agy, 602, None);
-    store.upsert_worker(&agy_with_transcript).unwrap();
-    store.upsert_worker(&agy_without_transcript).unwrap();
+        make_agent("agy-t", AgentCli::Agy, 601, Some(transcript.clone()));
+    let agy_without_transcript = make_agent("agy-s", AgentCli::Agy, 602, None);
+    store.upsert_agent(&agy_with_transcript).unwrap();
+    store.upsert_agent(&agy_without_transcript).unwrap();
     store.set_focus(Some("agy-t")).unwrap();
 
-    match runtime.read_worker_context(None, 5).await.unwrap() {
-        WorkerContext::Transcript { path, entries } => {
+    match runtime.read_agent_context(None, 5).await.unwrap() {
+        AgentContext::Transcript { path, entries } => {
             assert_eq!(path, transcript);
             assert_eq!(entries.len(), 2);
             assert_eq!(entries[0].role, TranscriptRole::User);
@@ -135,8 +135,8 @@ async fn read_worker_context_reads_transcript_and_falls_back_to_screen_text() {
         other => panic!("expected Transcript context, got {other:?}"),
     }
 
-    match runtime.read_worker_context(Some("agy-s"), 10).await.unwrap() {
-        WorkerContext::ScreenText { text } => assert_eq!(text, "fallback terminal output"),
+    match runtime.read_agent_context(Some("agy-s"), 10).await.unwrap() {
+        AgentContext::ScreenText { text } => assert_eq!(text, "fallback terminal output"),
         other => panic!("expected ScreenText context, got {other:?}"),
     }
 }
@@ -260,7 +260,7 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
 
     let transport = Arc::new(RecordingTerminalTransport::default());
     let backend = Arc::new(
-        hypersession_terminal::KittyWorkerBackend::new(
+        hypersession_terminal::KittyAgentBackend::new(
             Arc::clone(&transport) as Arc<dyn TerminalTransport>,
             hypersession_terminal::DiscoveryPaths::default_paths(),
         )
@@ -270,23 +270,23 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
     let cfg = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
     let runtime = DaemonRuntime::with_backend(&cfg, Arc::clone(&store), backend);
 
-    let mut agy = make_worker("agy-1", WorkerCli::Agy, 701, None);
+    let mut agy = make_agent("agy-1", AgentCli::Agy, 701, None);
     agy.repo_path = repo.clone();
     agy.kitty_socket = Some("unix:/tmp/k".into());
     agy.kitty_window_id = Some(1);
-    agy.status = WorkerStatus::Idle;
+    agy.status = AgentStatus::Idle;
 
-    let mut omp = make_worker("omp-1", WorkerCli::Omp, 702, None);
+    let mut omp = make_agent("omp-1", AgentCli::Omp, 702, None);
     omp.repo_path = repo;
     omp.kitty_socket = Some("unix:/tmp/k".into());
     omp.kitty_window_id = Some(2);
-    omp.status = WorkerStatus::Idle;
+    omp.status = AgentStatus::Idle;
 
-    store.upsert_worker(&agy).unwrap();
-    store.upsert_worker(&omp).unwrap();
+    store.upsert_agent(&agy).unwrap();
+    store.upsert_agent(&omp).unwrap();
     store.set_focus(Some("agy-1")).unwrap();
 
-    // Ambiguous query must NOT dispatch or change Worker status.
+    // Ambiguous query must NOT dispatch or change Agent status.
     match runtime
         .call_skill(None, "grill", None, DispatchMode::Steer)
         .await
@@ -299,8 +299,8 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
     }
     assert!(transport.sent_texts.lock().unwrap().is_empty());
     assert_eq!(
-        store.get_worker("agy-1").unwrap().unwrap().status,
-        WorkerStatus::Idle
+        store.get_agent("agy-1").unwrap().unwrap().status,
+        AgentStatus::Idle
     );
 
     // Exact normalized match on agy dispatches /grill-me <prompt>.
@@ -312,13 +312,13 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
         CallSkillResult::Dispatched {
             slash_command,
             dispatched_text,
-            worker,
+            agent,
             ..
         } => {
             assert_eq!(slash_command, "/grill-me");
             assert_eq!(dispatched_text, "/grill-me expose idea");
-            assert_eq!(worker.status, WorkerStatus::Running);
-            assert_eq!(worker.last_turn_source, Some(TurnSource::Voice));
+            assert_eq!(agent.status, AgentStatus::Running);
+            assert_eq!(agent.last_turn_source, Some(TurnSource::Voice));
         }
         other => panic!("expected Dispatched, got {other:?}"),
     }
@@ -373,13 +373,13 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
 }
 
 #[tokio::test]
-async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_text_and_handles_interrupt()
+async fn dispatch_to_agent_answers_pending_question_by_option_index_or_free_text_and_handles_interrupt()
 {
     use hypersession_core::{AttentionItem, AttentionReason, PendingQuestion, QuestionOption};
     use hypersession_terminal::AnswerDeliveryMethod;
 
     let dir = tempfile::tempdir().unwrap();
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let (runtime, store) = setup_runtime(dir.path(), Arc::clone(&backend));
 
     let sample_q = || PendingQuestion {
@@ -417,16 +417,16 @@ async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_tex
     };
 
     let set_needs_input = |store: &Store, id: &str| {
-        let mut w = store.get_worker(id).unwrap().unwrap();
-        w.status = WorkerStatus::NeedsInput;
+        let mut w = store.get_agent(id).unwrap().unwrap();
+        w.status = AgentStatus::NeedsInput;
         w.needs_from_user = Some("Which database?".to_string());
         w.pending_question = Some(sample_q());
-        store.upsert_worker(&w).unwrap();
+        store.upsert_agent(&w).unwrap();
         store
             .upsert_attention(&AttentionItem {
                 id: "att-db".to_string(),
-                worker_id: id.to_string(),
-                worker_name: w.name,
+                agent_id: id.to_string(),
+                agent_name: w.name,
                 reason: AttentionReason::NeedsInput,
                 summary: "Needs DB choice".to_string(),
                 needs_from_user: Some("Which database?".to_string()),
@@ -436,28 +436,28 @@ async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_tex
             .unwrap();
     };
 
-    let worker = make_worker("agy-q", WorkerCli::Agy, 701, None);
-    store.upsert_worker(&worker).unwrap();
+    let agent = make_agent("agy-q", AgentCli::Agy, 701, None);
+    store.upsert_agent(&agent).unwrap();
     store.set_focus(Some("agy-q")).unwrap();
 
     // 1. Clean option selection via 1-based option index.
     set_needs_input(&store, "agy-q");
     let res = runtime
-        .dispatch_to_worker_detailed(Some("agy-q"), "Postgres", DispatchMode::Steer, Some(2))
+        .dispatch_to_agent_detailed(Some("agy-q"), "Postgres", DispatchMode::Steer, Some(2))
         .await
         .unwrap();
     let delivery = res.answer_delivery.expect("expected answer_delivery");
     assert_eq!(delivery.delivery_method, AnswerDeliveryMethod::OptionKeypress);
     assert_eq!(delivery.matched_option.unwrap().index, 2);
-    assert_eq!(res.worker.status, WorkerStatus::Running);
-    assert!(res.worker.pending_question.is_none());
-    assert!(res.worker.needs_from_user.is_none());
+    assert_eq!(res.agent.status, AgentStatus::Running);
+    assert!(res.agent.pending_question.is_none());
+    assert!(res.agent.needs_from_user.is_none());
     assert!(store.list_attention().unwrap().is_empty());
 
     // 2. Free-text reply with extra constraints omits option -> routes to "Other".
     set_needs_input(&store, "agy-q");
     let res = runtime
-        .dispatch_to_worker_detailed(
+        .dispatch_to_agent_detailed(
             Some("agy-q"),
             "Use Postgres with pgvector",
             DispatchMode::Steer,
@@ -475,7 +475,7 @@ async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_tex
     // 3. Matching label in message with option=None still selects option 1.
     set_needs_input(&store, "agy-q");
     let res = runtime
-        .dispatch_to_worker_detailed(Some("agy-q"), "SQLite", DispatchMode::Steer, None)
+        .dispatch_to_agent_detailed(Some("agy-q"), "SQLite", DispatchMode::Steer, None)
         .await
         .unwrap();
     let delivery = res.answer_delivery.expect("expected answer_delivery");
@@ -485,7 +485,7 @@ async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_tex
     // 4. Interrupt bypasses answer_question and clears pending_question.
     set_needs_input(&store, "agy-q");
     let res = runtime
-        .dispatch_to_worker_detailed(
+        .dispatch_to_agent_detailed(
             Some("agy-q"),
             "stop and pivot",
             DispatchMode::Interrupt,
@@ -494,17 +494,17 @@ async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_tex
         .await
         .unwrap();
     assert!(res.answer_delivery.is_none());
-    assert!(res.worker.pending_question.is_none());
-    assert!(res.worker.needs_from_user.is_none());
+    assert!(res.agent.pending_question.is_none());
+    assert!(res.agent.needs_from_user.is_none());
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(
         backend.dispatches.lock().unwrap().last().unwrap().mode,
         DispatchMode::Interrupt
     );
 
-    // 5. Running worker (not NeedsInput) dispatches normally even if option is passed.
+    // 5. Running agent (not NeedsInput) dispatches normally even if option is passed.
     let res = runtime
-        .dispatch_to_worker_detailed(Some("agy-q"), "continue", DispatchMode::Steer, Some(1))
+        .dispatch_to_agent_detailed(Some("agy-q"), "continue", DispatchMode::Steer, Some(1))
         .await
         .unwrap();
     assert!(res.answer_delivery.is_none());

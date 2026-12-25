@@ -36,7 +36,7 @@ fn init_real_repo(dir: &Path) {
 #[test]
 fn validate_and_slugify_branch_names() {
     assert!(validate_branch_name("feat/worktree-1").is_ok());
-    assert!(validate_branch_name("worker/button-polish").is_ok());
+    assert!(validate_branch_name("agent/button-polish").is_ok());
 
     for bad in [
         "",
@@ -60,7 +60,7 @@ fn validate_and_slugify_branch_names() {
 
     assert_eq!(slugify_branch_name("Button Polish!"), "button-polish");
     assert_eq!(slugify_branch_name("  Fix API / v2  "), "fix-api-v2");
-    assert_eq!(slugify_branch_name("!!!"), "worker");
+    assert_eq!(slugify_branch_name("!!!"), "agent");
 }
 
 #[test]
@@ -72,8 +72,8 @@ fn worktree_lifecycle_diff_truncation_and_safe_removal() {
 
     // Sibling worktree created cleanly with new branch.
     let wt_path = tmp.path().join("my-repo-wt-feat");
-    let info = create_worktree(&repo, &wt_path, "worker/feat-a").unwrap();
-    assert_eq!(info.branch, "worker/feat-a");
+    let info = create_worktree(&repo, &wt_path, "agent/feat-a").unwrap();
+    assert_eq!(info.branch, "agent/feat-a");
     assert!(wt_path.join("README.md").exists());
     assert!(!is_worktree_dirty(&wt_path).unwrap());
 
@@ -101,20 +101,20 @@ fn worktree_lifecycle_diff_truncation_and_safe_removal() {
     // Forced removal deletes worktree directory but preserves git branch.
     remove_worktree(&repo, &wt_path, true).unwrap();
     assert!(!wt_path.exists());
-    let branches = git(&repo, &["branch", "--list", "worker/feat-a"]);
-    assert!(branches.contains("worker/feat-a"));
+    let branches = git(&repo, &["branch", "--list", "agent/feat-a"]);
+    assert!(branches.contains("agent/feat-a"));
 
     // Clean worktree can be removed without force, branch still preserved.
     let wt_clean = tmp.path().join("my-repo-wt-clean");
-    create_worktree(&repo, &wt_clean, "worker/clean-b").unwrap();
+    create_worktree(&repo, &wt_clean, "agent/clean-b").unwrap();
     std::fs::write(wt_clean.join("committed.txt"), "keep me\n").unwrap();
     git(&wt_clean, &["add", "committed.txt"]);
     git(&wt_clean, &["commit", "-m", "worktree commit"]);
 
     remove_worktree(&repo, &wt_clean, false).unwrap();
     assert!(!wt_clean.exists());
-    let branches = git(&repo, &["branch", "--list", "worker/clean-b"]);
-    assert!(branches.contains("worker/clean-b"));
+    let branches = git(&repo, &["branch", "--list", "agent/clean-b"]);
+    assert!(branches.contains("agent/clean-b"));
     // Must NOT auto-merge into main.
     assert!(!repo.join("committed.txt").exists());
 }
@@ -149,7 +149,7 @@ fn resolve_git_metadata_for_main_checkout_linked_worktree_detached_and_non_git()
     assert_eq!(resolve_git_metadata(&main_sub), Some(main_meta));
 
     // Linked worktree on a branch.
-    create_worktree(&repo, &wt_path, "worker/slot-1").unwrap();
+    create_worktree(&repo, &wt_path, "agent/slot-1").unwrap();
     let canonical_wt = std::fs::canonicalize(&wt_path).unwrap();
     let wt_meta = resolve_git_metadata(&wt_path).expect("linked worktree metadata");
     assert_eq!(
@@ -157,7 +157,7 @@ fn resolve_git_metadata_for_main_checkout_linked_worktree_detached_and_non_git()
         GitMetadata {
             repo_path: canonical_repo.clone(),
             worktree_path: Some(canonical_wt.clone()),
-            branch_name: Some("worker/slot-1".to_string()),
+            branch_name: Some("agent/slot-1".to_string()),
         }
     );
 
@@ -216,7 +216,7 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
     // Create linked worktree at hypersession-2, then remove its dir without pruning git metadata:
     // registered check must still skip slot 2 and choose slot 3.
     let slot2 = proj_parent.join("hypersession-2");
-    create_worktree_from(&main_repo, &slot2, "worker/slot-2", Some("refs/heads/main")).unwrap();
+    create_worktree_from(&main_repo, &slot2, "agent/slot-2", Some("refs/heads/main")).unwrap();
     std::fs::remove_dir_all(&slot2).unwrap();
     assert_eq!(
         next_worktree_slot_path(&main_repo).unwrap(),
@@ -282,7 +282,7 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
     // 3. list_repo_worktrees includes main + linked + external worktrees.
     let external_dir = tmp.path().join(".paseo").join("worktrees").join("ext-1");
     std::fs::create_dir_all(external_dir.parent().unwrap()).unwrap();
-    create_worktree_from(&main_repo, &external_dir, "worker/ext", Some("refs/heads/main")).unwrap();
+    create_worktree_from(&main_repo, &external_dir, "agent/ext", Some("refs/heads/main")).unwrap();
     let canonical_ext = std::fs::canonicalize(&external_dir).unwrap();
     let listed = list_repo_worktrees(&main_repo).unwrap();
     assert!(listed.contains(&canonical_main));
@@ -290,9 +290,9 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
 
     // 4. checkout_new_branch refuses dirty worktree.
     let dirty_wt = proj_parent.join("hypersession-3");
-    create_worktree_from(&main_repo, &dirty_wt, "worker/slot-3", Some("refs/heads/main")).unwrap();
+    create_worktree_from(&main_repo, &dirty_wt, "agent/slot-3", Some("refs/heads/main")).unwrap();
     std::fs::write(dirty_wt.join("dirty.txt"), "untracked\n").unwrap();
-    let err = checkout_new_branch(&dirty_wt, "worker/should-fail", "refs/heads/main").unwrap_err();
+    let err = checkout_new_branch(&dirty_wt, "agent/should-fail", "refs/heads/main").unwrap_err();
     assert!(matches!(err, GitError::DirtyWorktree { .. }));
     std::fs::remove_file(dirty_wt.join("dirty.txt")).unwrap();
 
@@ -302,37 +302,37 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
     let acquired_1 = acquire_worktree_from_pool(
         &main_repo,
         &HashSet::new(),
-        "worker/t1",
+        "agent/t1",
         Some("feat/custom-base"),
     )
     .unwrap();
     assert_eq!(acquired_1.worktree_path, Some(canonical_slot3.clone()));
     assert!(!acquired_1.created_new);
-    assert_eq!(acquired_1.branch, "worker/t1");
+    assert_eq!(acquired_1.branch, "agent/t1");
     assert_eq!(acquired_1.base_ref, "feat/custom-base");
     assert!(canonical_slot3.join("feature.txt").exists());
     assert_eq!(
         git(&canonical_slot3, &["branch", "--show-current"]).trim(),
-        "worker/t1"
+        "agent/t1"
     );
 
     // Occupy slot 3 -> next acquisition falls back to clean main checkout.
     let mut occupied = HashSet::new();
     occupied.insert(canonical_slot3.clone());
     let acquired_2 =
-        acquire_worktree_from_pool(&main_repo, &occupied, "worker/t2", None).unwrap();
+        acquire_worktree_from_pool(&main_repo, &occupied, "agent/t2", None).unwrap();
     assert_eq!(acquired_2.worktree_path, None);
     assert!(!acquired_2.created_new);
     assert_eq!(acquired_2.base_ref, "refs/heads/main");
     assert_eq!(
         git(&canonical_main, &["branch", "--show-current"]).trim(),
-        "worker/t2"
+        "agent/t2"
     );
 
     // Occupy both slot 3 and main -> creates new sibling slot hypersession-4 (external .paseo ignored).
     occupied.insert(canonical_main.clone());
     let acquired_3 =
-        acquire_worktree_from_pool(&main_repo, &occupied, "worker/t3", None).unwrap();
+        acquire_worktree_from_pool(&main_repo, &occupied, "agent/t3", None).unwrap();
     let slot4 = std::fs::canonicalize(&proj_parent)
         .unwrap()
         .join("hypersession-4");
@@ -340,7 +340,7 @@ fn worktree_slot_naming_base_branch_resolution_and_pool_acquisition() {
     assert!(acquired_3.created_new);
     assert_eq!(
         git(&slot4, &["branch", "--show-current"]).trim(),
-        "worker/t3"
+        "agent/t3"
     );
 }
 
@@ -360,50 +360,50 @@ fn reset_worktree_branch_verifies_base_rejects_dirty_and_supports_force() {
     git(&repo, &["commit", "-m", "alt base commit"]);
     git(&repo, &["checkout", "main"]);
 
-    create_worktree_from(&repo, &wt, "worker/initial", Some("refs/heads/main")).unwrap();
+    create_worktree_from(&repo, &wt, "agent/initial", Some("refs/heads/main")).unwrap();
     assert!(!wt.join("alt.txt").exists());
 
     // Missing base branch fails without changing current branch.
-    let err = reset_worktree_branch(&wt, "worker/initial", "does-not-exist", false).unwrap_err();
+    let err = reset_worktree_branch(&wt, "agent/initial", "does-not-exist", false).unwrap_err();
     assert!(matches!(err, GitError::CommandFailed { .. }));
     assert_eq!(
         git(&wt, &["branch", "--show-current"]).trim(),
-        "worker/initial"
+        "agent/initial"
     );
 
     // Clean reset onto feat/alt-base keeping the same branch name.
-    reset_worktree_branch(&wt, "worker/initial", "feat/alt-base", false).unwrap();
+    reset_worktree_branch(&wt, "agent/initial", "feat/alt-base", false).unwrap();
     assert_eq!(
         git(&wt, &["branch", "--show-current"]).trim(),
-        "worker/initial"
+        "agent/initial"
     );
     assert!(wt.join("alt.txt").exists());
 
     // Rename branch during clean reset back to main.
-    reset_worktree_branch(&wt, "worker/renamed", "main", false).unwrap();
+    reset_worktree_branch(&wt, "agent/renamed", "main", false).unwrap();
     assert_eq!(
         git(&wt, &["branch", "--show-current"]).trim(),
-        "worker/renamed"
+        "agent/renamed"
     );
     assert!(!wt.join("alt.txt").exists());
 
     // Dirty untracked file rejected when force == false.
     std::fs::write(wt.join("untracked.txt"), "wip\n").unwrap();
-    let err = reset_worktree_branch(&wt, "worker/renamed", "feat/alt-base", false).unwrap_err();
+    let err = reset_worktree_branch(&wt, "agent/renamed", "feat/alt-base", false).unwrap_err();
     assert!(matches!(err, GitError::DirtyWorktree { .. }));
     assert!(!wt.join("alt.txt").exists());
     std::fs::remove_file(wt.join("untracked.txt")).unwrap();
 
     // Dirty unstaged modification rejected when force == false, allowed with force == true.
     std::fs::write(wt.join("README.md"), "# local dirty edit\n").unwrap();
-    let err = reset_worktree_branch(&wt, "worker/renamed", "feat/alt-base", false).unwrap_err();
+    let err = reset_worktree_branch(&wt, "agent/renamed", "feat/alt-base", false).unwrap_err();
     assert!(matches!(err, GitError::DirtyWorktree { .. }));
     assert!(!wt.join("alt.txt").exists());
 
-    reset_worktree_branch(&wt, "worker/forced", "feat/alt-base", true).unwrap();
+    reset_worktree_branch(&wt, "agent/forced", "feat/alt-base", true).unwrap();
     assert_eq!(
         git(&wt, &["branch", "--show-current"]).trim(),
-        "worker/forced"
+        "agent/forced"
     );
     assert!(wt.join("alt.txt").exists());
     assert_eq!(
@@ -424,7 +424,7 @@ fn acquire_worktree_from_pool_supports_existing_branches_including_main() {
 
     // Create a clean unoccupied sibling worktree while main stays checked out in main_repo.
     let wt1 = proj_parent.join("demo-1");
-    create_worktree_from(&main_repo, &wt1, "worker/slot-1", Some("refs/heads/main")).unwrap();
+    create_worktree_from(&main_repo, &wt1, "agent/slot-1", Some("refs/heads/main")).unwrap();
     let canonical_wt1 = std::fs::canonicalize(&wt1).unwrap();
 
     // 1. main is checked out in clean unoccupied main_repo, clean sibling exists:
@@ -454,7 +454,7 @@ fn acquire_worktree_from_pool_supports_existing_branches_including_main() {
 
     // 4. Move main_repo off main so main is NOT checked out anywhere.
     //    With a clean unoccupied sibling (demo-1), main should be checked out in demo-1.
-    git(&canonical_main, &["checkout", "-b", "worker/away"]);
+    git(&canonical_main, &["checkout", "-b", "agent/away"]);
     let acq_sibling =
         acquire_worktree_from_pool(&main_repo, &HashSet::new(), "main", None).unwrap();
     assert_eq!(acq_sibling.worktree_path, Some(canonical_wt1.clone()));
@@ -466,7 +466,7 @@ fn acquire_worktree_from_pool_supports_existing_branches_including_main() {
 
     // 5. Move demo-1 off main as well, occupy both demo-1 and main_repo:
     //    must create a new sibling slot (demo-2) checking out existing main without -b.
-    git(&canonical_wt1, &["checkout", "worker/slot-1"]);
+    git(&canonical_wt1, &["checkout", "agent/slot-1"]);
     let mut all_occupied = HashSet::new();
     all_occupied.insert(canonical_main.clone());
     all_occupied.insert(canonical_wt1.clone());
@@ -499,7 +499,7 @@ fn acquire_worktree_from_pool_supports_existing_branches_including_main() {
     std::fs::write(canonical_wt1.join("existing.txt"), "keep\n").unwrap();
     git(&canonical_wt1, &["add", "existing.txt"]);
     git(&canonical_wt1, &["commit", "-m", "existing commit"]);
-    git(&canonical_wt1, &["checkout", "worker/slot-1"]);
+    git(&canonical_wt1, &["checkout", "agent/slot-1"]);
 
     let acq_existing =
         acquire_worktree_from_pool(&main_repo, &HashSet::new(), "feat/existing", None).unwrap();

@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionReason, PendingQuestion, Store, TurnBoundaryDecision, TurnSource,
-    WorkerCli, WorkerEvent, WorkerStatus,
+    AgentCli, AgentEvent, AgentStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
-use support::FakeWorkerBackend;
+use support::FakeAgentBackend;
 
-fn make_runtime() -> (Arc<DaemonRuntime>, Arc<FakeWorkerBackend>, Arc<Store>) {
+fn make_runtime() -> (Arc<DaemonRuntime>, Arc<FakeAgentBackend>, Arc<Store>) {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::from_map(&Default::default()).unwrap();
     cfg.socket_path = tmp.path().join("hs.sock");
     cfg.summarizer_api_key = None; // Use deterministic fallback in tests.
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -32,8 +32,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
     let mut rx = runtime.subscribe_events();
 
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 1001,
             proc_start_time: Some(555),
             cwd: PathBuf::from("/tmp/repo-a"),
@@ -48,8 +48,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
 
     // 1. Keyboard normal completion in focused Kitty window -> SilentContextSync, NO Attention Queue
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(TurnSource::Keyboard),
         })
@@ -57,8 +57,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .unwrap();
 
     let ev1 = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             kitty_focused: Some(true),
             error: None,
@@ -74,16 +74,16 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
 
     // 2. Keyboard completion in UNFOCUSED window -> enqueue Attention Queue
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(TurnSource::Keyboard),
         })
         .await
         .unwrap();
     let ev2 = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             kitty_focused: Some(false),
             error: None,
@@ -95,21 +95,21 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
     assert!(matches!(ev2, Some(RuntimeEvent::AttentionEnqueued { .. })));
     assert_eq!(store.list_attention().unwrap().len(), 1);
     store
-        .remove_attention_for_worker(&store.list_workers(false).unwrap()[0].id)
+        .remove_attention_for_agent(&store.list_agents(false).unwrap()[0].id)
         .unwrap();
 
     // 3. Voice-dispatched completion even in FOCUSED window -> enqueue Attention Queue
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(TurnSource::Voice),
         })
         .await
         .unwrap();
     let ev3 = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             kitty_focused: Some(true),
             error: None,
@@ -121,21 +121,21 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
     assert!(matches!(ev3, Some(RuntimeEvent::AttentionEnqueued { .. })));
     assert_eq!(store.list_attention().unwrap().len(), 1);
     store
-        .remove_attention_for_worker(&store.list_workers(false).unwrap()[0].id)
+        .remove_attention_for_agent(&store.list_agents(false).unwrap()[0].id)
         .unwrap();
 
     // 4. Failed keyboard completion in focused window -> enqueue Attention Queue
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 1001,
             source: Some(TurnSource::Keyboard),
         })
         .await
         .unwrap();
     let ev4 = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 1001,
             kitty_focused: Some(true),
             error: Some("compile failed".into()),
@@ -152,14 +152,14 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         other => panic!("expected AttentionEnqueued(Failed), got {other:?}"),
     }
     assert_eq!(
-        store.list_workers(false).unwrap()[0].status,
-        WorkerStatus::Failed
+        store.list_agents(false).unwrap()[0].status,
+        AgentStatus::Failed
     );
 
     // 5. NeedsInput -> enqueue Attention Queue, then QuestionAnswered clears it
     let ev5 = runtime
-        .process_worker_event(WorkerEvent::NeedsInput {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::NeedsInput {
+            cli: AgentCli::Omp,
             pid: 1001,
             question: PendingQuestion {
                 request_id: "q1".into(),
@@ -174,8 +174,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .unwrap();
     assert!(matches!(ev5, Some(RuntimeEvent::AttentionEnqueued { .. })));
     runtime
-        .process_worker_event(WorkerEvent::QuestionAnswered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::QuestionAnswered {
+            cli: AgentCli::Omp,
             pid: 1001,
         })
         .await
@@ -187,51 +187,51 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
 async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     let (runtime, transport, store) = make_runtime();
 
-    // Register two workers
+    // Register two agents
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Agy,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
             pid: 2001,
             proc_start_time: Some(11),
             cwd: PathBuf::from("/tmp/w1"),
             kitty_socket: Some("unix:/tmp/kitty-1".into()),
             kitty_window_id: Some(21),
             session_id: Some("s1".into()),
-            title: Some("WorkerOne".into()),
+            title: Some("AgentOne".into()),
             transcript_path: None,
         })
         .await
         .unwrap();
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 2002,
             proc_start_time: Some(22),
             cwd: PathBuf::from("/tmp/w2"),
             kitty_socket: Some("unix:/tmp/kitty-1".into()),
             kitty_window_id: Some(22),
             session_id: Some("s2".into()),
-            title: Some("WorkerTwo".into()),
+            title: Some("AgentTwo".into()),
             transcript_path: None,
         })
         .await
         .unwrap();
 
-    let workers = store.list_workers(false).unwrap();
-    let w1_id = workers.iter().find(|w| w.pid == 2001).unwrap().id.clone();
-    let w2_id = workers.iter().find(|w| w.pid == 2002).unwrap().id.clone();
+    let agents = store.list_agents(false).unwrap();
+    let w1_id = agents.iter().find(|w| w.pid == 2001).unwrap().id.clone();
+    let w2_id = agents.iter().find(|w| w.pid == 2002).unwrap().id.clone();
     store.set_focus(Some(&w2_id)).unwrap();
 
     // 0 waiting -> None
     let (d0, p0) = runtime.drain_attention_queue().await.unwrap();
     assert_eq!(d0, TurnBoundaryDecision::None);
     assert!(p0.is_none());
-    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
+    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 
     // 1 waiting -> ConfirmNext (Focus unchanged, queue retained, no Kitty focus_window)
     runtime
-        .process_worker_event(WorkerEvent::NeedsInput {
-            cli: WorkerCli::Agy,
+        .process_agent_event(AgentEvent::NeedsInput {
+            cli: AgentCli::Agy,
             pid: 2001,
             question: PendingQuestion {
                 request_id: "q1".into(),
@@ -245,17 +245,17 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
     let (d1, p1) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(d1, TurnBoundaryDecision::ConfirmNext { ref item } if item.worker_id == w1_id));
+    assert!(matches!(d1, TurnBoundaryDecision::ConfirmNext { ref item } if item.agent_id == w1_id));
     assert!(p1.unwrap().starts_with("[TURN_BOUNDARY:CONFIRM_NEXT]"));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
+    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 
     // >1 waiting -> Briefing (Focus unchanged, queue retained, no Kitty focus_window)
-    transport.presented_worker_ids.lock().unwrap().clear();
+    transport.presented_agent_ids.lock().unwrap().clear();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Agy,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Agy,
             pid: 2001,
             kitty_focused: Some(false),
             error: None,
@@ -265,8 +265,8 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 2002,
             kitty_focused: Some(false),
             error: Some("tests red".into()),
@@ -283,7 +283,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     assert!(p2.unwrap().starts_with("[TURN_BOUNDARY:BRIEFING]"));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 2);
-    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
+    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -301,23 +301,23 @@ async fn turn_completed_feeds_real_transcript_tail_to_summarizer() {
     .unwrap();
 
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 3001,
             proc_start_time: Some(77),
             cwd: dir.path().to_path_buf(),
             kitty_socket: Some("unix:/tmp/kitty-1".into()),
             kitty_window_id: Some(31),
             session_id: Some("sess-transcript".into()),
-            title: Some("AuthWorker".into()),
+            title: Some("AuthAgent".into()),
             transcript_path: Some(transcript_path),
         })
         .await
         .unwrap();
 
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 3001,
             source: Some(TurnSource::Voice),
         })
@@ -325,8 +325,8 @@ async fn turn_completed_feeds_real_transcript_tail_to_summarizer() {
         .unwrap();
 
     let ev = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 3001,
             kitty_focused: Some(false),
             error: None,
@@ -346,9 +346,9 @@ async fn turn_completed_feeds_real_transcript_tail_to_summarizer() {
         }
         other => panic!("expected AttentionEnqueued, got {other:?}"),
     }
-    let worker = store.list_workers(false).unwrap().into_iter().next().unwrap();
+    let agent = store.list_agents(false).unwrap().into_iter().next().unwrap();
     assert!(
-        worker
+        agent
             .last_summary
             .as_deref()
             .is_some_and(|s| s.contains("Patched JWT expiry check"))
@@ -362,7 +362,7 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
     cfg.socket_path = tmp.path().join("hs.sock");
     cfg.summarizer_api_key = None;
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -370,34 +370,34 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
     ));
 
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 4001,
             proc_start_time: Some(88),
             cwd: PathBuf::from("/tmp/repo-omp"),
             kitty_socket: Some("unix:/tmp/kitty-omp".into()),
             kitty_window_id: Some(42),
             session_id: Some("sess-omp".into()),
-            title: Some("OmpWorker".into()),
+            title: Some("OmpAgent".into()),
             transcript_path: None,
         })
         .await
         .unwrap();
-    let worker_id = store.list_workers(false).unwrap()[0].id.clone();
-    backend.set_worker_focused(&worker_id, true);
+    let agent_id = store.list_agents(false).unwrap()[0].id.clone();
+    backend.set_agent_focused(&agent_id, true);
 
     // Focused window with kitty_focused: None -> SilentContextSync, NO Attention Queue
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 4001,
             source: Some(TurnSource::Keyboard),
         })
         .await
         .unwrap();
     let ev_focused = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 4001,
             kitty_focused: None,
             error: None,
@@ -413,18 +413,18 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
     assert!(store.list_attention().unwrap().is_empty());
 
     // Unfocused window with kitty_focused: None -> AttentionEnqueued
-    backend.set_worker_focused(&worker_id, false);
+    backend.set_agent_focused(&agent_id, false);
     runtime
-        .process_worker_event(WorkerEvent::TurnStarted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
             pid: 4001,
             source: Some(TurnSource::Keyboard),
         })
         .await
         .unwrap();
     let ev_unfocused = runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
             pid: 4001,
             kitty_focused: None,
             error: None,
@@ -470,15 +470,15 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
     run_git(&main_repo, &["add", "README.md"]);
     run_git(&main_repo, &["commit", "-m", "init"]);
     let wt_str = linked_wt.to_string_lossy().into_owned();
-    run_git(&main_repo, &["worktree", "add", "-b", "worker/reg-1", &wt_str]);
+    run_git(&main_repo, &["worktree", "add", "-b", "agent/reg-1", &wt_str]);
 
     let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
     let canonical_wt = std::fs::canonicalize(&linked_wt).unwrap();
 
-    // 1. Registering a new worker inside a linked worktree resolves main repo_path, worktree_path, and branch.
+    // 1. Registering a new agent inside a linked worktree resolves main repo_path, worktree_path, and branch.
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 5001,
             proc_start_time: Some(101),
             cwd: linked_wt.clone(),
@@ -492,20 +492,20 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
         .unwrap();
 
     let w1 = store
-        .list_workers(false)
+        .list_agents(false)
         .unwrap()
         .into_iter()
         .find(|w| w.pid == 5001)
         .unwrap();
     assert_eq!(w1.repo_path, canonical_main);
     assert_eq!(w1.worktree_path, Some(canonical_wt.clone()));
-    assert_eq!(w1.branch_name.as_deref(), Some("worker/reg-1"));
+    assert_eq!(w1.branch_name.as_deref(), Some("agent/reg-1"));
 
-    // 2. Updating an existing worker (e.g. spawned with canonical repo_path) from its linked worktree
+    // 2. Updating an existing agent (e.g. spawned with canonical repo_path) from its linked worktree
     // MUST preserve canonical main repo_path and update worktree_path/branch_name.
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 5001,
             proc_start_time: Some(101),
             cwd: linked_wt.join("subdir_that_does_not_exist_falls_back_or_wt"),
@@ -518,18 +518,18 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
         .await
         .unwrap();
 
-    let w1_after_nonexistent = store.get_worker(&w1.id).unwrap().unwrap();
+    let w1_after_nonexistent = store.get_agent(&w1.id).unwrap().unwrap();
     assert_eq!(w1_after_nonexistent.repo_path, canonical_main);
     assert_eq!(w1_after_nonexistent.worktree_path, Some(canonical_wt.clone()));
     assert_eq!(
         w1_after_nonexistent.branch_name.as_deref(),
-        Some("worker/reg-1")
+        Some("agent/reg-1")
     );
 
     // 3. Re-registering with the actual linked worktree cwd still keeps canonical repo_path.
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Omp,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
             pid: 5001,
             proc_start_time: Some(101),
             cwd: linked_wt,
@@ -542,15 +542,15 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
         .await
         .unwrap();
 
-    let w1_after_wt = store.get_worker(&w1.id).unwrap().unwrap();
+    let w1_after_wt = store.get_agent(&w1.id).unwrap().unwrap();
     assert_eq!(w1_after_wt.repo_path, canonical_main);
     assert_eq!(w1_after_wt.worktree_path, Some(canonical_wt));
-    assert_eq!(w1_after_wt.branch_name.as_deref(), Some("worker/reg-1"));
+    assert_eq!(w1_after_wt.branch_name.as_deref(), Some("agent/reg-1"));
 
-    // 4. Registering a new worker inside main checkout sets worktree_path = None and branch_name = Some("main").
+    // 4. Registering a new agent inside main checkout sets worktree_path = None and branch_name = Some("main").
     runtime
-        .process_worker_event(WorkerEvent::Registered {
-            cli: WorkerCli::Agy,
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
             pid: 5002,
             proc_start_time: Some(202),
             cwd: main_repo,
@@ -564,7 +564,7 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
         .unwrap();
 
     let w2 = store
-        .list_workers(false)
+        .list_agents(false)
         .unwrap()
         .into_iter()
         .find(|w| w.pid == 5002)

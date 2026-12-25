@@ -30,8 +30,8 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
                 .map(|s| format!(" Besoin : {s}."))
                 .unwrap_or_default();
             Some(format!(
-                "[TURN_BOUNDARY:CONFIRM_NEXT] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre, signale brièvement que le Worker \"{}\" est maintenant \"{}\" ({}),{} puis demande confirmation avant de passer à la suite. Une fois confirmé, appelle `switch_focus` et redonne le contexte (nom du Worker et état actuel) avant d'aborder le point.",
-                item.worker_name,
+                "[TURN_BOUNDARY:CONFIRM_NEXT] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre, signale brièvement que l'Agent \"{}\" est maintenant \"{}\" ({}),{} puis demande confirmation avant de passer à la suite. Une fois confirmé, appelle `switch_focus` et redonne le contexte (nom de l'Agent et état actuel) avant d'aborder le point.",
+                item.agent_name,
                 item.reason.as_str(),
                 item.summary,
                 needs,
@@ -40,7 +40,7 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
         TurnBoundaryDecision::Briefing { items } => {
             let mut lines = Vec::with_capacity(items.len() + 1);
             lines.push(
-                "[TURN_BOUNDARY:BRIEFING] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre. Résume brièvement chaque Worker en attente (nom + état actuel + besoin), puis demande confirmation pour passer à la suite et lequel traiter. Avant d'aborder le point choisi, appelle `switch_focus` et redonne le contexte (nom du Worker et état actuel) :"
+                "[TURN_BOUNDARY:BRIEFING] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre. Résume brièvement chaque Agent en attente (nom + état actuel + besoin), puis demande confirmation pour passer à la suite et lequel traiter. Avant d'aborder le point choisi, appelle `switch_focus` et redonne le contexte (nom de l'Agent et état actuel) :"
                     .to_string(),
             );
             for item in items {
@@ -53,7 +53,7 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
                     .unwrap_or_default();
                 lines.push(format!(
                     "- {} [{}]: {}{}",
-                    item.worker_name,
+                    item.agent_name,
                     item.reason.as_str(),
                     item.summary,
                     needs,
@@ -67,7 +67,7 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
 /// Formats a silent context sync update for a keyboard-initiated normal completion
 /// in a focused Kitty window (injected without triggering a voice response).
 pub fn format_silent_context_sync(
-    worker_name: &str,
+    agent_name: &str,
     summary: &str,
     needs_from_user: Option<&str>,
 ) -> String {
@@ -76,7 +76,7 @@ pub fn format_silent_context_sync(
         .filter(|s| !s.is_empty())
         .map(|s| format!(" (needs: {s})"))
         .unwrap_or_default();
-    format!("[CONTEXT_SYNC] {worker_name} completed in focused window: {summary}{needs}")
+    format!("[CONTEXT_SYNC] {agent_name} completed in focused window: {summary}{needs}")
 }
 
 /// Convenience helper for converting an `AttentionItem` slice without mutating DB.

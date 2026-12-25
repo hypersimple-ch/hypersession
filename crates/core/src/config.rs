@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{VoiceProvider, WorkerCli};
+use crate::{VoiceProvider, AgentCli};
 
 pub const DEFAULT_VOICE_SPEED: f32 = 1.15;
 pub const MIN_VOICE_SPEED: f32 = 0.25;
@@ -26,14 +26,14 @@ pub const DEFAULT_SUMMARIZER_API_URL: &str =
 pub const DEFAULT_SUMMARIZER_MODEL: &str = "gemini-3.5-flash-lite";
 pub const OPENAI_FALLBACK_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const OPENAI_FALLBACK_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
-pub const DEFAULT_WORKER_CLI: WorkerCli = WorkerCli::Omp;
+pub const DEFAULT_AGENT_CLI: AgentCli = AgentCli::Omp;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("invalid VOICE_PROVIDER value '{0}' (expected 'elevenlabs', 'openai', or 'gemini')")]
     InvalidVoiceProvider(String),
-    #[error("invalid DEFAULT_WORKER_CLI value '{0}' (expected 'omp' or 'agy')")]
-    InvalidWorkerCli(String),
+    #[error("invalid DEFAULT_AGENT_CLI value '{0}' (expected 'omp' or 'agy')")]
+    InvalidAgentCli(String),
     #[error("invalid numeric value for {key}: '{value}'")]
     InvalidNumber { key: &'static str, value: String },
     #[error("failed to read dotenv file {path}: {source}")]
@@ -71,8 +71,8 @@ pub struct AppConfig {
     pub summarizer_api_key: Option<String>,
     pub summarizer_model: String,
     pub project_roots: Vec<PathBuf>,
-    pub default_worker_cli: WorkerCli,
-    pub default_worker_model: Option<String>,
+    pub default_agent_cli: AgentCli,
+    pub default_agent_model: Option<String>,
 }
 
 /// Return `$XDG_CONFIG_HOME/hypersession/.env` (fallback `~/.config/hypersession/.env`).
@@ -201,14 +201,14 @@ impl AppConfig {
             None => vec![expand_tilde("~/Codes")],
         };
 
-        let default_worker_cli = match get("DEFAULT_WORKER_CLI") {
+        let default_agent_cli = match get("DEFAULT_AGENT_CLI") {
             Some(raw) => {
                 let normalized = raw.to_ascii_lowercase();
-                WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?
+                AgentCli::parse(&normalized).ok_or(ConfigError::InvalidAgentCli(raw))?
             }
-            None => DEFAULT_WORKER_CLI,
+            None => DEFAULT_AGENT_CLI,
         };
-        let default_worker_model = get("DEFAULT_WORKER_MODEL");
+        let default_agent_model = get("DEFAULT_AGENT_MODEL");
         let gemini_custom_vocabulary = get("GEMINI_CUSTOM_VOCABULARY")
             .map(|raw| parse_custom_vocabulary(&raw))
             .unwrap_or_default();
@@ -267,8 +267,8 @@ impl AppConfig {
             summarizer_api_key,
             summarizer_model,
             project_roots,
-            default_worker_cli,
-            default_worker_model,
+            default_agent_cli,
+            default_agent_model,
         })
     }
 
@@ -300,8 +300,8 @@ impl AppConfig {
             summarizer_api_key: None,
             summarizer_model: DEFAULT_SUMMARIZER_MODEL.to_string(),
             project_roots: vec![expand_tilde("~/Codes")],
-            default_worker_cli: DEFAULT_WORKER_CLI,
-            default_worker_model: None,
+            default_agent_cli: DEFAULT_AGENT_CLI,
+            default_agent_model: None,
         }
     }
 
@@ -380,10 +380,10 @@ impl AppConfig {
             ("summarizer_model", Some(self.summarizer_model.clone())),
             ("project_roots", Some(project_roots_joined)),
             (
-                "default_worker_cli",
-                Some(self.default_worker_cli.as_str().to_string()),
+                "default_agent_cli",
+                Some(self.default_agent_cli.as_str().to_string()),
             ),
-            ("default_worker_model", clean(&self.default_worker_model)),
+            ("default_agent_model", clean(&self.default_agent_model)),
         ]
     }
 
@@ -503,13 +503,13 @@ impl AppConfig {
                 .map(parse_project_roots)
                 .unwrap_or_default();
         }
-        if let Some(raw) = opt("default_worker_cli") {
+        if let Some(raw) = opt("default_agent_cli") {
             let normalized = raw.to_ascii_lowercase();
-            cfg.default_worker_cli =
-                WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?;
+            cfg.default_agent_cli =
+                AgentCli::parse(&normalized).ok_or(ConfigError::InvalidAgentCli(raw))?;
         }
-        if entries.contains_key("default_worker_model") {
-            cfg.default_worker_model = opt("default_worker_model");
+        if entries.contains_key("default_agent_model") {
+            cfg.default_agent_model = opt("default_agent_model");
         }
 
         Ok(cfg)

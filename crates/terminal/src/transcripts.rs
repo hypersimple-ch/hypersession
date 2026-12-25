@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use hypersession_core::{PendingQuestion, QuestionOption, WorkerCli};
+use hypersession_core::{PendingQuestion, QuestionOption, AgentCli};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,13 +97,13 @@ fn read_parsed_tail(
 
 /// Reads recent turns from an `agy` or `omp` JSONL transcript tail.
 pub fn read_transcript_tail(
-    cli: WorkerCli,
+    cli: AgentCli,
     path: &Path,
     max_turns: usize,
 ) -> io::Result<Vec<TranscriptEntry>> {
     match cli {
-        WorkerCli::Agy => read_agy_transcript_tail(path, max_turns),
-        WorkerCli::Omp => read_omp_transcript_tail(path, max_turns),
+        AgentCli::Agy => read_agy_transcript_tail(path, max_turns),
+        AgentCli::Omp => read_omp_transcript_tail(path, max_turns),
     }
 }
 

@@ -2,16 +2,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::config::{
     MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots,
 };
-use hypersession_core::{AppConfig, WorkerCli};
+use hypersession_core::{AppConfig, AgentCli};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
-/// Preset values cycled with `Left`/`Right` on `SettingsField::DefaultWorkerModel`.
+/// Preset values cycled with `Left`/`Right` on `SettingsField::DefaultAgentModel`.
 /// Includes AGY's Orchestrator models alongside common `agy` and `omp` defaults.
-pub const DEFAULT_WORKER_MODEL_PRESETS: &[&str] = &[
+pub const DEFAULT_AGENT_MODEL_PRESETS: &[&str] = &[
     "",
     "gemini-pro-orchestrator-neon",
     "gemini-pro-orchestrator",
@@ -25,7 +25,7 @@ pub const DEFAULT_WORKER_MODEL_PRESETS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
-    WorkerDefaults,
+    AgentDefaults,
     Projects,
     Voice,
     Summarizer,
@@ -35,7 +35,7 @@ pub enum SettingsSection {
 impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
-            Self::WorkerDefaults => "Worker Defaults",
+            Self::AgentDefaults => "Agent Defaults",
             Self::Projects => "Projects",
             Self::Voice => "Voice",
             Self::Summarizer => "Summarizer",
@@ -46,8 +46,8 @@ impl SettingsSection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsField {
-    DefaultWorkerCli,
-    DefaultWorkerModel,
+    DefaultAgentCli,
+    DefaultAgentModel,
     ProjectRoots,
     VoiceProvider,
     VoiceSpeed,
@@ -74,8 +74,8 @@ pub enum SettingsField {
 
 impl SettingsField {
     pub const ALL: &'static [SettingsField] = &[
-        Self::DefaultWorkerCli,
-        Self::DefaultWorkerModel,
+        Self::DefaultAgentCli,
+        Self::DefaultAgentModel,
         Self::ProjectRoots,
         Self::VoiceProvider,
         Self::VoiceSpeed,
@@ -102,7 +102,7 @@ impl SettingsField {
 
     pub fn section(self) -> SettingsSection {
         match self {
-            Self::DefaultWorkerCli | Self::DefaultWorkerModel => SettingsSection::WorkerDefaults,
+            Self::DefaultAgentCli | Self::DefaultAgentModel => SettingsSection::AgentDefaults,
             Self::ProjectRoots => SettingsSection::Projects,
             Self::VoiceProvider
             | Self::VoiceSpeed
@@ -129,8 +129,8 @@ impl SettingsField {
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::DefaultWorkerCli => "default_worker_cli",
-            Self::DefaultWorkerModel => "default_worker_model",
+            Self::DefaultAgentCli => "default_agent_cli",
+            Self::DefaultAgentModel => "default_agent_model",
             Self::ProjectRoots => "project_roots",
             Self::VoiceProvider => "voice_provider",
             Self::VoiceSpeed => "voice_speed",
@@ -157,7 +157,7 @@ impl SettingsField {
     }
 
     pub fn is_enum(self) -> bool {
-        matches!(self, Self::DefaultWorkerCli | Self::VoiceProvider)
+        matches!(self, Self::DefaultAgentCli | Self::VoiceProvider)
     }
 
     pub fn is_list(self) -> bool {
@@ -365,9 +365,9 @@ impl SettingsState {
 
     pub fn field_raw_value(&self, field: SettingsField) -> String {
         match field {
-            SettingsField::DefaultWorkerCli => self.config.default_worker_cli.as_str().to_string(),
-            SettingsField::DefaultWorkerModel => {
-                self.config.default_worker_model.clone().unwrap_or_default()
+            SettingsField::DefaultAgentCli => self.config.default_agent_cli.as_str().to_string(),
+            SettingsField::DefaultAgentModel => {
+                self.config.default_agent_model.clone().unwrap_or_default()
             }
             SettingsField::ProjectRoots => self
                 .config
@@ -430,10 +430,10 @@ impl SettingsState {
 
     pub fn toggle_enum(&mut self, field: SettingsField) {
         match field {
-            SettingsField::DefaultWorkerCli => {
-                self.config.default_worker_cli = match self.config.default_worker_cli {
-                    WorkerCli::Omp => WorkerCli::Agy,
-                    WorkerCli::Agy => WorkerCli::Omp,
+            SettingsField::DefaultAgentCli => {
+                self.config.default_agent_cli = match self.config.default_agent_cli {
+                    AgentCli::Omp => AgentCli::Agy,
+                    AgentCli::Agy => AgentCli::Omp,
                 };
             }
             SettingsField::VoiceProvider => {
@@ -446,12 +446,12 @@ impl SettingsState {
     pub fn cycle_model_preset(&mut self, forward: bool) {
         let current = self
             .config
-            .default_worker_model
+            .default_agent_model
             .as_deref()
             .map(str::trim)
             .unwrap_or("");
-        let len = DEFAULT_WORKER_MODEL_PRESETS.len();
-        let next_idx = match DEFAULT_WORKER_MODEL_PRESETS
+        let len = DEFAULT_AGENT_MODEL_PRESETS.len();
+        let next_idx = match DEFAULT_AGENT_MODEL_PRESETS
             .iter()
             .position(|preset| *preset == current)
         {
@@ -460,17 +460,17 @@ impl SettingsState {
             None if forward => 1.min(len - 1),
             None => len - 1,
         };
-        let next = DEFAULT_WORKER_MODEL_PRESETS[next_idx];
-        self.config.default_worker_model = (!next.is_empty()).then(|| next.to_string());
+        let next = DEFAULT_AGENT_MODEL_PRESETS[next_idx];
+        self.config.default_agent_model = (!next.is_empty()).then(|| next.to_string());
     }
 
     pub fn apply_field_value(&mut self, field: SettingsField, raw: &str) -> Result<(), String> {
         let trimmed = raw.trim();
         let opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
         match field {
-            SettingsField::DefaultWorkerCli | SettingsField::VoiceProvider => {}
-            SettingsField::DefaultWorkerModel => {
-                self.config.default_worker_model = opt;
+            SettingsField::DefaultAgentCli | SettingsField::VoiceProvider => {}
+            SettingsField::DefaultAgentModel => {
+                self.config.default_agent_model = opt;
             }
             SettingsField::ProjectRoots => {
                 self.config.project_roots = parse_project_roots(trimmed);
@@ -572,8 +572,8 @@ impl SettingsState {
         let shared_key_changed = self.config.gemini_api_key != self.original.gemini_api_key
             || self.config.openai_api_key != self.original.openai_api_key;
 
-        let immediate_changed = self.config.default_worker_cli != self.original.default_worker_cli
-            || self.config.default_worker_model != self.original.default_worker_model
+        let immediate_changed = self.config.default_agent_cli != self.original.default_agent_cli
+            || self.config.default_agent_model != self.original.default_agent_model
             || self.config.project_roots != self.original.project_roots
             || self.config.summarizer_api_url != self.original.summarizer_api_url
             || self.config.summarizer_api_key != self.original.summarizer_api_key
@@ -601,10 +601,10 @@ impl SettingsState {
                 "Settings saved. Summarizer key changes apply immediately; Realtime voice uses the new key on next reconnect.".to_string()
             }
             (true, true, _) | (true, false, true) | (false, true, true) => {
-                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately; voice settings and voice API key changes apply on next voice reconnect.".to_string()
+                "Settings saved. Agent defaults, project roots, and summarizer settings apply immediately; voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
             (true, false, false) => {
-                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately.".to_string()
+                "Settings saved. Agent defaults, project roots, and summarizer settings apply immediately.".to_string()
             }
             (false, true, false) => {
                 "Settings saved. Voice settings and voice API key changes apply on next voice reconnect.".to_string()
@@ -795,7 +795,7 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 state.toggle_enum(field);
             } else if field.is_list() && key.code == KeyCode::Char(' ') {
                 state.open_vocab_editor();
-            } else if field == SettingsField::DefaultWorkerModel
+            } else if field == SettingsField::DefaultAgentModel
                 && matches!(key.code, KeyCode::Left | KeyCode::Right)
             {
                 state.cycle_model_preset(key.code == KeyCode::Right);
@@ -886,7 +886,7 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
                 "  (Space/e: manage)",
                 Style::default().fg(Color::DarkGray),
             ));
-        } else if is_selected && field == SettingsField::DefaultWorkerModel {
+        } else if is_selected && field == SettingsField::DefaultAgentModel {
             spans.push(Span::styled(
                 "  (←/→: preset, e: edit)",
                 Style::default().fg(Color::DarkGray),

@@ -7,7 +7,7 @@ use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
     OrchestratorRole, RuntimeFrontend, StreamingMessage, TurnSource, VoiceProvider, VoiceState,
-    Worker, WorkerCli, WorkerStatus,
+    Agent, AgentCli, AgentStatus,
 };
 use hypersession_tui::{
     KeyAction, SettingsField, SettingsKeyOutcome, SettingsState, SpawnForm, SpawnKeyOutcome,
@@ -97,19 +97,19 @@ impl RuntimeFrontend for FakeFrontend {
                     },
                 })
             }
-            FrontendCommand::SwitchFocus { worker_id } => {
+            FrontendCommand::SwitchFocus { agent_id } => {
                 let mut snap = self.snapshot.lock().unwrap();
-                snap.status.focused_worker_id = Some(worker_id.clone());
-                snap.attention.retain(|a| a.worker_id != worker_id);
+                snap.status.focused_agent_id = Some(agent_id.clone());
+                snap.attention.retain(|a| a.agent_id != agent_id);
                 snap.status.attention_count = snap.attention.len();
                 drop(snap);
                 self.bump();
                 Ok(FrontendOutcome::Ack)
             }
-            FrontendCommand::AcknowledgeAttention { worker_id } => {
+            FrontendCommand::AcknowledgeAttention { agent_id } => {
                 let mut snap = self.snapshot.lock().unwrap();
                 let before = snap.attention.len();
-                snap.attention.retain(|a| a.worker_id != worker_id);
+                snap.attention.retain(|a| a.agent_id != agent_id);
                 snap.status.attention_count = snap.attention.len();
                 let acknowledged = snap.attention.len() < before;
                 drop(snap);
@@ -139,8 +139,8 @@ fn base_status(provider: VoiceProvider) -> DaemonStatus {
         muted: false,
         ptt_active: false,
         aec_enabled: true,
-        focused_worker_id: None,
-        worker_count: 0,
+        focused_agent_id: None,
+        agent_count: 0,
         attention_count: 0,
         context_usage: None,
     }
@@ -149,7 +149,7 @@ fn base_status(provider: VoiceProvider) -> DaemonStatus {
 fn empty_snapshot(provider: VoiceProvider) -> FrontendSnapshot {
     FrontendSnapshot {
         status: base_status(provider),
-        workers: Vec::new(),
+        agents: Vec::new(),
         attention: Vec::new(),
         messages: Vec::new(),
         streaming_messages: Vec::new(),
@@ -172,12 +172,12 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 #[tokio::test]
 async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
-    snap.status.focused_worker_id = Some("w-auth".into());
-    snap.status.worker_count = 1;
+    snap.status.focused_agent_id = Some("w-auth".into());
+    snap.status.agent_count = 1;
     snap.status.attention_count = 1;
-    snap.workers.push(Worker {
+    snap.agents.push(Agent {
         id: "w-auth".into(),
-        cli: WorkerCli::Omp,
+        cli: AgentCli::Omp,
         name: "auth-fix".into(),
         adopted: true,
         pid: 4100,
@@ -190,7 +190,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
         worktree_path: None,
         branch_name: Some("feat/auth".into()),
         model: None,
-        status: WorkerStatus::Running,
+        status: AgentStatus::Running,
         last_summary: Some("Updating JWT middleware".into()),
         needs_from_user: None,
         pending_question: None,
@@ -201,8 +201,8 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     });
     snap.attention.push(AttentionItem {
         id: "a1".into(),
-        worker_id: "w-auth".into(),
-        worker_name: "auth-fix".into(),
+        agent_id: "w-auth".into(),
+        agent_name: "auth-fix".into(),
         reason: AttentionReason::NeedsInput,
         summary: "Rotate refresh tokens?".into(),
         needs_from_user: Some("Yes or no".into()),
@@ -234,10 +234,10 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     assert!(rendered.contains("MIC:ON"), "missing mic indicator:\n{rendered}");
     assert!(rendered.contains("PTT:OFF"), "missing ptt indicator:\n{rendered}");
     assert!(rendered.contains("AEC:ON"), "missing aec indicator:\n{rendered}");
-    assert!(rendered.contains("W:1"), "missing worker count:\n{rendered}");
+    assert!(rendered.contains("A:1"), "missing agent count:\n{rendered}");
     assert!(rendered.contains("Q:1"), "missing attention count:\n{rendered}");
-    assert!(rendered.contains("Workers"), "missing Workers pane");
-    assert!(rendered.contains("auth-fix"), "missing worker row");
+    assert!(rendered.contains("Agents"), "missing Agents pane");
+    assert!(rendered.contains("auth-fix"), "missing agent row");
     assert!(rendered.contains("Attention Queue"), "missing Attention Queue pane");
     assert!(
         rendered.contains("Rotate refresh") && rendered.contains("tokens?"),
@@ -285,8 +285,8 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
     snap.status.attention_count = 1;
     snap.attention.push(AttentionItem {
         id: "att-1".into(),
-        worker_id: "w-1".into(),
-        worker_name: "api".into(),
+        agent_id: "w-1".into(),
+        agent_name: "api".into(),
         reason: AttentionReason::NeedsInput,
         summary: "Deploy now?".into(),
         needs_from_user: Some("Yes/no".into()),
@@ -349,9 +349,9 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
         KeyAction::AcknowledgeAttention
     );
-    let wid = frontend.snapshot().attention[0].worker_id.clone();
+    let wid = frontend.snapshot().attention[0].agent_id.clone();
     let outcome = frontend
-        .execute(FrontendCommand::AcknowledgeAttention { worker_id: wid })
+        .execute(FrontendCommand::AcknowledgeAttention { agent_id: wid })
         .await
         .unwrap();
     assert_eq!(
@@ -380,7 +380,7 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
         SpawnKeyOutcome::Continue
     );
-    assert_eq!(form.cli, WorkerCli::Agy);
+    assert_eq!(form.cli, AgentCli::Agy);
     assert_eq!(
         handle_spawn_key_event(&mut form, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
         SpawnKeyOutcome::Continue
@@ -394,7 +394,7 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
     let modal_text = buffer_text(&terminal);
-    assert!(modal_text.contains("Quick Spawn Worker"), "{modal_text}");
+    assert!(modal_text.contains("Quick Spawn Agent"), "{modal_text}");
     assert!(modal_text.contains("api"), "{modal_text}");
     assert!(modal_text.contains("agy"), "{modal_text}");
     assert!(modal_text.contains("fix"), "{modal_text}");
@@ -488,12 +488,12 @@ fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
 }
 
 #[tokio::test]
-async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attention() {
+async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention() {
     let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
     for (id, cli, name, pid, wid, branch, summary, ts) in [
         (
             "w-1",
-            WorkerCli::Omp,
+            AgentCli::Omp,
             "api-refactor",
             1001,
             11,
@@ -503,7 +503,7 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
         ),
         (
             "w-2",
-            WorkerCli::Agy,
+            AgentCli::Agy,
             "ui-polish",
             1002,
             22,
@@ -512,7 +512,7 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
             "2026-12-24T00:00:02Z",
         ),
     ] {
-        snap.workers.push(Worker {
+        snap.agents.push(Agent {
             id: id.into(),
             cli,
             name: name.into(),
@@ -527,7 +527,7 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
             worktree_path: None,
             branch_name: Some(branch.into()),
             model: None,
-            status: WorkerStatus::Running,
+            status: AgentStatus::Running,
             last_summary: Some(summary.into()),
             needs_from_user: None,
             pending_question: None,
@@ -537,13 +537,13 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
             updated_at: ts.into(),
         });
     }
-    snap.status.worker_count = 2;
-    snap.status.focused_worker_id = Some("w-1".into());
+    snap.status.agent_count = 2;
+    snap.status.focused_agent_id = Some("w-1".into());
     snap.status.attention_count = 1;
     snap.attention.push(AttentionItem {
         id: "a-2".into(),
-        worker_id: "w-2".into(),
-        worker_name: "ui-polish".into(),
+        agent_id: "w-2".into(),
+        agent_name: "ui-polish".into(),
         reason: AttentionReason::Completed,
         summary: "Done polishing".into(),
         needs_from_user: None,
@@ -566,40 +566,40 @@ async fn tui_workers_pane_selection_and_enter_switches_focus_and_clears_attentio
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-        KeyAction::SelectNextWorker
+        KeyAction::SelectNextAgent
     );
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
-        KeyAction::SelectPrevWorker
+        KeyAction::SelectPrevAgent
     );
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
-        KeyAction::SelectPrevWorker
+        KeyAction::SelectPrevAgent
     );
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
-        KeyAction::SelectNextWorker
+        KeyAction::SelectNextAgent
     );
-    state.move_down(initial_snap.workers.len());
-    assert_eq!(state.selected_worker_id(&initial_snap), Some("w-2"));
+    state.move_down(initial_snap.agents.len());
+    assert_eq!(state.selected_agent_id(&initial_snap), Some("w-2"));
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        KeyAction::FocusSelectedWorker
+        KeyAction::FocusSelectedAgent
     );
-    let target = state.selected_worker_id(&initial_snap).unwrap().to_string();
+    let target = state.selected_agent_id(&initial_snap).unwrap().to_string();
     frontend
         .execute(FrontendCommand::SwitchFocus {
-            worker_id: target.clone(),
+            agent_id: target.clone(),
         })
         .await
         .unwrap();
 
     assert_eq!(
         frontend.recorded_commands(),
-        vec![FrontendCommand::SwitchFocus { worker_id: target }]
+        vec![FrontendCommand::SwitchFocus { agent_id: target }]
     );
-    assert_eq!(frontend.snapshot().status.focused_worker_id.as_deref(), Some("w-2"));
+    assert_eq!(frontend.snapshot().status.focused_agent_id.as_deref(), Some("w-2"));
     assert!(frontend.snapshot().attention.is_empty());
 
     let after = frontend.snapshot();
@@ -758,7 +758,7 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         .unwrap();
     let rendered = buffer_text(&terminal);
 
-    for section in ["Worker Defaults", "Projects", "Voice", "Summarizer", "API Keys"] {
+    for section in ["Agent Defaults", "Projects", "Voice", "Summarizer", "API Keys"] {
         assert!(
             rendered.contains(section),
             "missing section '{section}':\n{rendered}"
@@ -766,8 +766,8 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     }
 
     for key in [
-        "default_worker_cli",
-        "default_worker_model",
+        "default_agent_cli",
+        "default_agent_model",
         "project_roots",
         "voice_provider",
         "voice_speed",
@@ -857,21 +857,21 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
     else {
         panic!("expected SettingsLoaded");
     };
-    assert_eq!(loaded.default_worker_cli, WorkerCli::Omp);
+    assert_eq!(loaded.default_agent_cli, AgentCli::Omp);
 
     // 2. Toggle enum fields, edit numeric & secrets, validate invalid speed, save via Enter
     let mut state = SettingsState::new(loaded);
-    assert_eq!(state.selected_field(), SettingsField::DefaultWorkerCli);
+    assert_eq!(state.selected_field(), SettingsField::DefaultAgentCli);
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
-    assert_eq!(state.config.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(state.config.default_agent_cli, AgentCli::Agy);
 
-    jump_to(&mut state, SettingsField::DefaultWorkerModel);
+    jump_to(&mut state, SettingsField::DefaultAgentModel);
     handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
     handle_settings_key_event(&mut state, ctrl('u'));
     type_str(&mut state, "claude-opus");
     handle_settings_key_event(&mut state, key(KeyCode::Enter));
     assert_eq!(
-        state.config.default_worker_model.as_deref(),
+        state.config.default_agent_model.as_deref(),
         Some("claude-opus")
     );
 
@@ -940,8 +940,8 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
     else {
         panic!("expected SettingsLoaded");
     };
-    assert_eq!(reloaded.default_worker_cli, WorkerCli::Agy);
-    assert_eq!(reloaded.default_worker_model.as_deref(), Some("claude-opus"));
+    assert_eq!(reloaded.default_agent_cli, AgentCli::Agy);
+    assert_eq!(reloaded.default_agent_model.as_deref(), Some("claude-opus"));
     assert_eq!(
         reloaded.project_roots,
         vec![PathBuf::from("/tmp/proj-a"), PathBuf::from("/tmp/proj-b")]
@@ -1094,39 +1094,39 @@ fn settings_model_field_cycles_orchestrator_presets_with_arrows() {
         PathBuf::from("/tmp/hs.db"),
         PathBuf::from("/tmp/hs.sock"),
     );
-    cfg.default_worker_model = None;
+    cfg.default_agent_model = None;
     let mut state = SettingsState::new(cfg);
 
-    while state.selected_field() != SettingsField::DefaultWorkerModel {
+    while state.selected_field() != SettingsField::DefaultAgentModel {
         handle_settings_key_event(&mut state, key(KeyCode::Down));
     }
 
     handle_settings_key_event(&mut state, key(KeyCode::Right));
     assert_eq!(
-        state.config.default_worker_model.as_deref(),
+        state.config.default_agent_model.as_deref(),
         Some("gemini-pro-orchestrator-neon")
     );
 
     handle_settings_key_event(&mut state, key(KeyCode::Right));
     assert_eq!(
-        state.config.default_worker_model.as_deref(),
+        state.config.default_agent_model.as_deref(),
         Some("gemini-pro-orchestrator")
     );
 
     handle_settings_key_event(&mut state, key(KeyCode::Left));
     assert_eq!(
-        state.config.default_worker_model.as_deref(),
+        state.config.default_agent_model.as_deref(),
         Some("gemini-pro-orchestrator-neon")
     );
 
     handle_settings_key_event(&mut state, key(KeyCode::Left));
-    assert_eq!(state.config.default_worker_model, None);
+    assert_eq!(state.config.default_agent_model, None);
 
     // Custom value cycles into presets with Right
-    state.config.default_worker_model = Some("custom-model".into());
+    state.config.default_agent_model = Some("custom-model".into());
     handle_settings_key_event(&mut state, key(KeyCode::Right));
     assert_eq!(
-        state.config.default_worker_model.as_deref(),
+        state.config.default_agent_model.as_deref(),
         Some("gemini-pro-orchestrator-neon")
     );
 }

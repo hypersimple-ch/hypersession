@@ -14,29 +14,29 @@ pub enum CliControlAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkerTarget<'a> {
+pub struct AgentTarget<'a> {
     pub pid: u32,
     pub kitty_socket: Option<&'a str>,
     pub kitty_window_id: Option<u64>,
 }
 
-impl<'a> WorkerTarget<'a> {
+impl<'a> AgentTarget<'a> {
     pub(crate) fn require_kitty(&self) -> Result<(&'a str, u64), TransportError> {
         match (self.kitty_socket, self.kitty_window_id) {
             (Some(sock), Some(wid)) => Ok((sock, wid)),
             _ => Err(TransportError::SocketUnavailable(format!(
-                "missing kitty target for worker pid {}",
+                "missing kitty target for agent pid {}",
                 self.pid
             ))),
         }
     }
 }
 
-/// Dispatches a message to an `omp` Worker over its per-PID Unix IPC socket,
+/// Dispatches a message to an `omp` Agent over its per-PID Unix IPC socket,
 /// falling back transparently to Kitty text/key injection if IPC is unavailable.
 pub async fn dispatch_omp(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     message: &str,
     mode: DispatchMode,
 ) -> Result<(), TransportError> {
@@ -68,7 +68,7 @@ pub async fn dispatch_omp(
 /// Cancels a running `omp` turn via IPC, falling back to `Escape` over Kitty if IPC is unavailable.
 pub async fn cancel_omp(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
 ) -> Result<(), TransportError> {
     match transport
         .omp_ipc_request(target.pid, &OmpIpcRequest::Cancel)
@@ -89,7 +89,7 @@ pub async fn cancel_omp(
     transport.send_key(sock, wid, &["Escape"]).await
 }
 
-/// Lists available models from an `omp` Worker over its IPC socket.
+/// Lists available models from an `omp` Agent over its IPC socket.
 pub async fn list_omp_models(
     transport: &dyn TerminalTransport,
     pid: u32,
@@ -106,11 +106,11 @@ pub async fn list_omp_models(
     Ok(resp.models.unwrap_or_default())
 }
 
-/// Executes a CLI-native control action on an `omp` Worker via IPC,
+/// Executes a CLI-native control action on an `omp` Agent via IPC,
 /// falling back to Kitty text/key injection when IPC is unavailable (or for `/clear`).
 pub async fn control_omp(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     action: &CliControlAction,
 ) -> Result<(), TransportError> {
     let ipc_req = match action {
@@ -152,11 +152,11 @@ pub async fn control_omp(
     }
 }
 
-/// Dispatches a message to an `agy` Worker via Kitty bracketed paste + Enter.
+/// Dispatches a message to an `agy` Agent via Kitty bracketed paste + Enter.
 /// Uses `agy`'s native prompt queue while running; sends `Escape` first ONLY on `DispatchMode::Interrupt`.
 pub async fn dispatch_agy(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     message: &str,
     mode: DispatchMode,
 ) -> Result<(), TransportError> {
@@ -172,16 +172,16 @@ pub async fn dispatch_agy(
 /// Cancels a running `agy` turn via `Escape`.
 pub async fn cancel_agy(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
 ) -> Result<(), TransportError> {
     let (sock, wid) = target.require_kitty()?;
     transport.send_key(sock, wid, &["Escape"]).await
 }
 
-/// Executes a CLI-native control action on an `agy` Worker over Kitty.
+/// Executes a CLI-native control action on an `agy` Agent over Kitty.
 pub async fn control_agy(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     action: &CliControlAction,
 ) -> Result<(), TransportError> {
     let (sock, wid) = target.require_kitty()?;
@@ -203,7 +203,7 @@ pub async fn control_agy(
 /// Sends `Escape` first ONLY on `DispatchMode::Interrupt`.
 pub async fn dispatch_slash_command(
     transport: &dyn TerminalTransport,
-    target: WorkerTarget<'_>,
+    target: AgentTarget<'_>,
     command_text: &str,
     mode: DispatchMode,
 ) -> Result<(), TransportError> {

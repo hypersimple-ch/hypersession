@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use hypersession_core::{WorkerCli, WorkerStatus};
+use hypersession_core::{AgentCli, AgentStatus};
 use serde::Deserialize;
 
 use crate::proc::{is_pid_alive_with_start_time, read_proc_stat_from};
@@ -13,9 +13,9 @@ pub enum DescriptorSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredWorker {
+pub struct DiscoveredAgent {
     pub source: DescriptorSource,
-    pub cli: WorkerCli,
+    pub cli: AgentCli,
     pub pid: u32,
     pub proc_start_time: Option<u64>,
     pub name: String,
@@ -24,13 +24,13 @@ pub struct DiscoveredWorker {
     pub kitty_window_id: Option<u64>,
     pub kitty_focused: Option<bool>,
     pub session_id: Option<String>,
-    pub status: WorkerStatus,
+    pub status: AgentStatus,
     pub ipc_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryPaths {
-    pub hypersession_workers_dir: PathBuf,
+    pub hypersession_agents_dir: PathBuf,
     pub session_bridge_dir: PathBuf,
     pub proc_root: PathBuf,
 }
@@ -50,7 +50,7 @@ impl DiscoveryPaths {
             .unwrap_or_else(|| PathBuf::from("/tmp/session-bridge"));
 
         Self {
-            hypersession_workers_dir: state_base.join("hypersession").join("workers"),
+            hypersession_agents_dir: state_base.join("hypersession").join("agents"),
             session_bridge_dir,
             proc_root: PathBuf::from("/proc"),
         }
@@ -59,7 +59,7 @@ impl DiscoveryPaths {
 
 #[derive(Debug, Deserialize)]
 struct RawHypersessionDescriptor {
-    cli: WorkerCli,
+    cli: AgentCli,
     pid: u32,
     #[serde(default)]
     proc_start_time: Option<u64>,
@@ -100,15 +100,15 @@ struct RawSessionBridgeDescriptor {
     conversation_title: Option<String>,
 }
 
-fn map_descriptor_state(raw: Option<&str>) -> WorkerStatus {
+fn map_descriptor_state(raw: Option<&str>) -> AgentStatus {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("working") | Some("running") => WorkerStatus::Running,
-        Some("waiting") | Some("needs_input") => WorkerStatus::NeedsInput,
-        _ => WorkerStatus::Idle,
+        Some("working") | Some("running") => AgentStatus::Running,
+        Some("waiting") | Some("needs_input") => AgentStatus::NeedsInput,
+        _ => AgentStatus::Idle,
     }
 }
 
-fn default_worker_name(title: Option<&str>, cwd: &Path, cli: WorkerCli, pid: u32) -> String {
+fn default_agent_name(title: Option<&str>, cwd: &Path, cli: AgentCli, pid: u32) -> String {
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         return t.trim_start_matches("✦ ").trim().to_string();
     }
@@ -121,19 +121,19 @@ fn default_worker_name(title: Option<&str>, cwd: &Path, cli: WorkerCli, pid: u32
 fn infer_session_bridge_cli(
     raw: &RawSessionBridgeDescriptor,
     proc_root: &Path,
-) -> WorkerCli {
+) -> AgentCli {
     if raw.agy_conversation_id.as_deref().is_some_and(|s| !s.is_empty()) {
-        return WorkerCli::Agy;
+        return AgentCli::Agy;
     }
     if raw.session_name.as_deref().is_some_and(|s| s.starts_with("✦ ")) {
-        return WorkerCli::Agy;
+        return AgentCli::Agy;
     }
     if let Some(stat) = read_proc_stat_from(proc_root, raw.pid)
         && stat.comm == "agy"
     {
-        return WorkerCli::Agy;
+        return AgentCli::Agy;
     }
-    WorkerCli::Omp
+    AgentCli::Omp
 }
 
 fn correlate_kitty_window<'a>(
@@ -167,21 +167,21 @@ fn is_json_descriptor_file(path: &Path) -> bool {
     name.ends_with(".json")
 }
 
-/// Scans Hypersession's own per-PID worker descriptors and (strictly read-only)
+/// Scans Hypersession's own per-PID agent descriptors and (strictly read-only)
 /// `session-bridge` descriptors, guards against PID reuse via `/proc/<pid>/stat`
 /// start times, and correlates entries with live Kitty windows.
 ///
 /// Hypersession descriptors take precedence over `session-bridge` entries for the same PID.
 /// This function NEVER creates, modifies, or deletes files in `session_bridge_dir`.
-pub fn discover_workers(
+pub fn discover_agents(
     paths: &DiscoveryPaths,
     kitty_windows: &[KittyWindowInfo],
-) -> Vec<DiscoveredWorker> {
-    let mut results: Vec<DiscoveredWorker> = Vec::new();
+) -> Vec<DiscoveredAgent> {
+    let mut results: Vec<DiscoveredAgent> = Vec::new();
     let mut seen_pids = std::collections::HashSet::new();
 
     // 1. Hypersession's own descriptors (preferred source).
-    if let Ok(entries) = std::fs::read_dir(&paths.hypersession_workers_dir) {
+    if let Ok(entries) = std::fs::read_dir(&paths.hypersession_agents_dir) {
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -208,9 +208,9 @@ pub fn discover_workers(
                 raw.kitty_socket.as_deref(),
                 raw.kitty_window_id,
             );
-            let name = default_worker_name(raw.title.as_deref(), &raw.cwd, raw.cli, raw.pid);
+            let name = default_agent_name(raw.title.as_deref(), &raw.cwd, raw.cli, raw.pid);
             seen_pids.insert(raw.pid);
-            results.push(DiscoveredWorker {
+            results.push(DiscoveredAgent {
                 source: DescriptorSource::Hypersession,
                 cli: raw.cli,
                 pid: raw.pid,
@@ -263,10 +263,10 @@ pub fn discover_workers(
                 .conversation_title
                 .as_deref()
                 .or(raw.session_name.as_deref());
-            let name = default_worker_name(title, &raw.cwd, cli, raw.pid);
+            let name = default_agent_name(title, &raw.cwd, cli, raw.pid);
             let session_id = raw.agy_conversation_id.or(raw.session_id);
             seen_pids.insert(raw.pid);
-            results.push(DiscoveredWorker {
+            results.push(DiscoveredAgent {
                 source: DescriptorSource::SessionBridge,
                 cli,
                 pid: raw.pid,

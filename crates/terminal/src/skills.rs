@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use hypersession_core::WorkerCli;
+use hypersession_core::AgentCli;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -200,7 +200,7 @@ fn load_skill_from_file(
     skill_md: &Path,
     default_name: &str,
     source: SkillSource,
-    cli: WorkerCli,
+    cli: AgentCli,
 ) -> Option<SkillEntry> {
     if !skill_md.is_file() {
         return None;
@@ -209,12 +209,12 @@ fn load_skill_from_file(
     let fm = parse_skill_frontmatter(&content);
 
     match cli {
-        WorkerCli::Agy => {
+        AgentCli::Agy => {
             if fm.disable_slash_command {
                 return None;
             }
         }
-        WorkerCli::Omp => {
+        AgentCli::Omp => {
             if fm.enabled == Some(false) || fm.disable_slash_command {
                 return None;
             }
@@ -224,8 +224,8 @@ fn load_skill_from_file(
     let name = fm
         .name
         .filter(|n| match cli {
-            WorkerCli::Agy => !n.is_empty(),
-            WorkerCli::Omp => !n.is_empty() && !n.contains('/') && !n.contains('\\'),
+            AgentCli::Agy => !n.is_empty(),
+            AgentCli::Omp => !n.is_empty() && !n.contains('/') && !n.contains('\\'),
         })
         .unwrap_or_else(|| default_name.to_string());
 
@@ -235,8 +235,8 @@ fn load_skill_from_file(
     }
 
     let slash_command = match cli {
-        WorkerCli::Agy => format!("/{trimmed_name}"),
-        WorkerCli::Omp => format!("/skill:{trimmed_name}"),
+        AgentCli::Agy => format!("/{trimmed_name}"),
+        AgentCli::Omp => format!("/skill:{trimmed_name}"),
     };
 
     Some(SkillEntry {
@@ -251,7 +251,7 @@ fn load_skill_from_file(
 fn scan_skills_dir(
     skills_dir: &Path,
     source: SkillSource,
-    cli: WorkerCli,
+    cli: AgentCli,
     out: &mut Vec<SkillEntry>,
     seen: &mut HashSet<String>,
 ) {
@@ -386,7 +386,7 @@ fn load_agy_plugin_dir(
     if !is_agy_plugin_enabled(dir_name, &manifest, overrides) {
         return;
     }
-    scan_skills_dir(&plugin_dir.join("skills"), source, WorkerCli::Agy, out, seen);
+    scan_skills_dir(&plugin_dir.join("skills"), source, AgentCli::Agy, out, seen);
     scan_commands_dir(&plugin_dir.join("workflows"), source, out, seen);
     scan_commands_dir(&plugin_dir.join("commands"), source, out, seen);
 }
@@ -449,12 +449,12 @@ fn load_agy_skills_json(
         let direct = entry_path.join("SKILL.md");
         if direct.is_file() {
             if let Some(dir_name) = entry_path.file_name().and_then(|n| n.to_str())
-                && let Some(entry) = load_skill_from_file(&direct, dir_name, source, WorkerCli::Agy)
+                && let Some(entry) = load_skill_from_file(&direct, dir_name, source, AgentCli::Agy)
             {
                 push_unique(out, seen, entry);
             }
         } else {
-            scan_skills_dir(&entry_path, source, WorkerCli::Agy, out, seen);
+            scan_skills_dir(&entry_path, source, AgentCli::Agy, out, seen);
         }
     }
 }
@@ -490,7 +490,7 @@ pub fn discover_agy_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &base.join("skills"),
                 SkillSource::Project,
-                WorkerCli::Agy,
+                AgentCli::Agy,
                 &mut out,
                 &mut seen,
             );
@@ -523,7 +523,7 @@ pub fn discover_agy_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
     scan_skills_dir(
         &paths.agy_global_config_dir.join("skills"),
         SkillSource::Global,
-        WorkerCli::Agy,
+        AgentCli::Agy,
         &mut out,
         &mut seen,
     );
@@ -557,7 +557,7 @@ pub fn discover_agy_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
     scan_skills_dir(
         &paths.agy_builtin_dir.join("skills"),
         SkillSource::Builtin,
-        WorkerCli::Agy,
+        AgentCli::Agy,
         &mut out,
         &mut seen,
     );
@@ -646,7 +646,7 @@ fn scan_skillshare_recursive(
     if skill_md.is_file() {
         if let Some(dir_name) = dir.file_name().and_then(|n| n.to_str())
             && let Some(entry) =
-                load_skill_from_file(&skill_md, dir_name, SkillSource::Global, WorkerCli::Omp)
+                load_skill_from_file(&skill_md, dir_name, SkillSource::Global, AgentCli::Omp)
         {
             push_unique(out, seen, entry);
         }
@@ -671,7 +671,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
         scan_skills_dir(
             &base.join("skills"),
             SkillSource::Project,
-            WorkerCli::Omp,
+            AgentCli::Omp,
             &mut out,
             &mut seen,
         );
@@ -682,7 +682,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
     scan_skills_dir(
         &paths.omp_agent_dir.join("skills"),
         SkillSource::Global,
-        WorkerCli::Omp,
+        AgentCli::Omp,
         &mut out,
         &mut seen,
     );
@@ -705,7 +705,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &ext.join("skills"),
                 SkillSource::Plugin,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -726,7 +726,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
                     scan_skills_dir(
                         &scoped.join("skills"),
                         SkillSource::Plugin,
-                        WorkerCli::Omp,
+                        AgentCli::Omp,
                         &mut out,
                         &mut seen,
                     );
@@ -736,7 +736,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &entry.join("skills"),
                 SkillSource::Plugin,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -750,7 +750,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &base.join("skills"),
                 SkillSource::Project,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -760,7 +760,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
         scan_skills_dir(
             &user_claude.join("skills"),
             SkillSource::Global,
-            WorkerCli::Omp,
+            AgentCli::Omp,
             &mut out,
             &mut seen,
         );
@@ -778,7 +778,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
                 scan_skills_dir(
                     &dir.join(root).join("skills"),
                     SkillSource::Project,
-                    WorkerCli::Omp,
+                    AgentCli::Omp,
                     &mut out,
                     &mut seen,
                 );
@@ -788,7 +788,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &paths.user_home_dir.join(root).join("skills"),
                 SkillSource::Global,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -800,7 +800,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &dir.join(".codex").join("skills"),
                 SkillSource::Project,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -813,7 +813,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
             scan_skills_dir(
                 &base.join("skills"),
                 SkillSource::Project,
-                WorkerCli::Omp,
+                AgentCli::Omp,
                 &mut out,
                 &mut seen,
             );
@@ -825,7 +825,7 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
     scan_skills_dir(
         &paths.omp_agent_dir.join("managed-skills"),
         SkillSource::Builtin,
-        WorkerCli::Omp,
+        AgentCli::Omp,
         &mut out,
         &mut seen,
     );
@@ -833,10 +833,10 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
     out
 }
 
-pub fn discover_skills(cli: WorkerCli, cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEntry> {
+pub fn discover_skills(cli: AgentCli, cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEntry> {
     match cli {
-        WorkerCli::Agy => discover_agy_skills(cwd, paths),
-        WorkerCli::Omp => discover_omp_skills(cwd, paths),
+        AgentCli::Agy => discover_agy_skills(cwd, paths),
+        AgentCli::Omp => discover_omp_skills(cwd, paths),
     }
 }
 

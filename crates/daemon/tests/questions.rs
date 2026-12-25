@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, PendingQuestion, QuestionOption, Store, TurnSource,
-    Worker, WorkerCli, WorkerStatus,
+    Agent, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::AnswerDeliveryMethod;
-use support::FakeWorkerBackend;
+use support::FakeAgentBackend;
 
 fn sample_question() -> PendingQuestion {
     PendingQuestion {
@@ -36,20 +36,20 @@ fn sample_question() -> PendingQuestion {
     }
 }
 
-fn make_worker(id: &str, cli: WorkerCli, pid: u32, pending: Option<PendingQuestion>) -> Worker {
-    let mut w = support::sample_worker(id, cli, pid);
+fn make_agent(id: &str, cli: AgentCli, pid: u32, pending: Option<PendingQuestion>) -> Agent {
+    let mut w = support::sample_agent(id, cli, pid);
     if let Some(q) = pending {
-        w.status = WorkerStatus::NeedsInput;
+        w.status = AgentStatus::NeedsInput;
         w.needs_from_user = Some(q.question.clone());
         w.pending_question = Some(q);
     } else {
-        w.status = WorkerStatus::Running;
+        w.status = AgentStatus::Running;
     }
     w.last_turn_source = Some(TurnSource::Keyboard);
     w
 }
 
-fn make_runtime(dir: &Path, backend: Arc<FakeWorkerBackend>) -> (DaemonRuntime, Arc<Store>) {
+fn make_runtime(dir: &Path, backend: Arc<FakeAgentBackend>) -> (DaemonRuntime, Arc<Store>) {
     let config = AppConfig::from_map(&std::collections::HashMap::new()).expect("config");
     let store = Arc::new(Store::open(dir.join("daemon.db")).expect("store"));
     let rt = DaemonRuntime::with_backend(&config, Arc::clone(&store), backend);
@@ -59,21 +59,21 @@ fn make_runtime(dir: &Path, backend: Arc<FakeWorkerBackend>) -> (DaemonRuntime, 
 #[tokio::test]
 async fn answers_question_clears_state_acknowledges_attention_and_notifies_subscribers() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let (rt, store) = make_runtime(dir.path(), Arc::clone(&backend));
     let mut rev_rx = rt.subscribe();
     let rev_before = *rev_rx.borrow();
 
-    let focused = make_worker("w-focused", WorkerCli::Omp, 100, None);
-    let blocked = make_worker("w-blocked", WorkerCli::Agy, 200, Some(sample_question()));
-    store.upsert_worker(&focused).unwrap();
-    store.upsert_worker(&blocked).unwrap();
+    let focused = make_agent("w-focused", AgentCli::Omp, 100, None);
+    let blocked = make_agent("w-blocked", AgentCli::Agy, 200, Some(sample_question()));
+    store.upsert_agent(&focused).unwrap();
+    store.upsert_agent(&blocked).unwrap();
     store.set_focus(Some("w-focused")).unwrap();
     store
         .upsert_attention(&AttentionItem {
             id: "att-1".to_string(),
-            worker_id: "w-blocked".to_string(),
-            worker_name: "w-blocked".to_string(),
+            agent_id: "w-blocked".to_string(),
+            agent_name: "w-blocked".to_string(),
             reason: AttentionReason::NeedsInput,
             summary: "Needs confirmation".to_string(),
             needs_from_user: Some("Proceed with schema migration?".to_string()),
@@ -82,14 +82,14 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
         })
         .unwrap();
 
-    // Passing None defaults to the sole needs_input Worker when focused Worker is not waiting.
+    // Passing None defaults to the sole needs_input Agent when focused Agent is not waiting.
     let (updated, result) = rt
-        .answer_worker_question(None, "yes")
+        .answer_agent_question(None, "yes")
         .await
-        .expect("should resolve sole needs_input worker");
+        .expect("should resolve sole needs_input agent");
 
     assert_eq!(updated.id, "w-blocked");
-    assert_eq!(updated.status, WorkerStatus::Running);
+    assert_eq!(updated.status, AgentStatus::Running);
     assert!(updated.pending_question.is_none());
     assert!(updated.needs_from_user.is_none());
     assert_eq!(updated.last_turn_source, Some(TurnSource::Voice));
@@ -98,8 +98,8 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
     assert_eq!(backend.answers.lock().unwrap().len(), 1);
 
     // Persisted in SQLite and removed from Attention Queue.
-    let reloaded = store.get_worker("w-blocked").unwrap().unwrap();
-    assert_eq!(reloaded.status, WorkerStatus::Running);
+    let reloaded = store.get_agent("w-blocked").unwrap().unwrap();
+    assert_eq!(reloaded.status, AgentStatus::Running);
     assert!(reloaded.pending_question.is_none());
     assert!(reloaded.needs_from_user.is_none());
     assert_eq!(reloaded.last_turn_source, Some(TurnSource::Voice));
@@ -111,26 +111,26 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
 }
 
 #[tokio::test]
-async fn rejects_when_worker_not_awaiting_input_and_records_fallback() {
-    let backend = Arc::new(FakeWorkerBackend::default());
+async fn rejects_when_agent_not_awaiting_input_and_records_fallback() {
+    let backend = Arc::new(FakeAgentBackend::default());
     *backend.fallback_answer_mode.lock().unwrap() = true;
     let dir = tempfile::tempdir().expect("tempdir");
     let (rt, store) = make_runtime(dir.path(), Arc::clone(&backend));
 
-    let running = make_worker("w-running", WorkerCli::Omp, 100, None);
-    store.upsert_worker(&running).unwrap();
+    let running = make_agent("w-running", AgentCli::Omp, 100, None);
+    store.upsert_agent(&running).unwrap();
     store.set_focus(Some("w-running")).unwrap();
 
     let err = rt
-        .answer_worker_question(Some("w-running"), "yes")
+        .answer_agent_question(Some("w-running"), "yes")
         .await
-        .expect_err("running worker without pending question must error");
+        .expect_err("running agent without pending question must error");
     assert!(err.to_string().contains("not awaiting input"));
 
-    let blocked = make_worker("w-omp", WorkerCli::Omp, 300, Some(sample_question()));
-    store.upsert_worker(&blocked).unwrap();
+    let blocked = make_agent("w-omp", AgentCli::Omp, 300, Some(sample_question()));
+    store.upsert_agent(&blocked).unwrap();
     let (updated, result) = rt
-        .answer_worker_question(Some("w-omp"), "Skip migration and log warning")
+        .answer_agent_question(Some("w-omp"), "Skip migration and log warning")
         .await
         .expect("fallback should still succeed and acknowledge");
 
@@ -139,7 +139,7 @@ async fn rejects_when_worker_not_awaiting_input_and_records_fallback() {
         result.delivery_method,
         AnswerDeliveryMethod::EscapeDispatchFallback
     );
-    assert_eq!(updated.status, WorkerStatus::Running);
+    assert_eq!(updated.status, AgentStatus::Running);
     assert!(updated.pending_question.is_none());
     assert_eq!(updated.last_turn_source, Some(TurnSource::Voice));
     assert_eq!(backend.answers.lock().unwrap().len(), 1);

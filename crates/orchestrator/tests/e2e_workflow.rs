@@ -1,10 +1,10 @@
-//! End-to-end integration test exercising the full multi-Worker workflow:
+//! End-to-end integration test exercising the full multi-Agent workflow:
 //! - Real SQLite DB
 //! - Real temp git repository
 //! - Real Unix `ctl` socket
 //! - Ephemeral localhost (`127.0.0.1:0`) Realtime WebSocket + client_secrets + Summarizer HTTP server
-//! - `ToolRegistry` with all 13 built-in Worker tools
-//! - `DaemonRuntime` + `WorkerBackend` seam
+//! - `ToolRegistry` with all 13 built-in Agent tools
+//! - `DaemonRuntime` + `AgentBackend` seam
 //! - `OrchestratorHarness` + `RealtimeModel` adapters + `UltraBriefBilingualProfile`
 //! - `AudioIo` seam (10ms AEC3 + resampler loop)
 //! - Turn Boundary auto-drain (1 waiting -> CONFIRM_NEXT without Focus shift; >1 -> BRIEFING)
@@ -24,11 +24,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fake_backend::FakeWorkerBackend;
+use fake_backend::FakeAgentBackend;
 use futures_util::{SinkExt, StreamExt};
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, OrchestratorRole, PendingQuestion, QuestionOption, Store,
-    TurnSource, VoiceProvider, VoiceState, Worker, WorkerCli, WorkerEvent, WorkerStatus,
+    TurnSource, VoiceProvider, VoiceState, Agent, AgentCli, AgentEvent, AgentStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeSnapshot, send_ctl_request, start_ctl_server};
 use hypersession_orchestrator::{
@@ -193,7 +193,7 @@ async fn handle_http_post(stream: &mut TcpStream, capture: Arc<Mutex<ServerCaptu
                 "message": {
                     "content": json!({
                         "status": "completed",
-                        "summary": "Worker completed task cleanly.",
+                        "summary": "Agent completed task cleanly.",
                         "needsFromUser": "Review changes"
                     }).to_string()
                 }
@@ -380,7 +380,7 @@ fn build_models(
 }
 
 #[tokio::test]
-async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
+async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("repos");
     let repo = projects_root.join("core-app");
@@ -413,13 +413,13 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let worker_backend =
-        Arc::new(FakeWorkerBackend::with_screen_text("e2e screen output").with_kitty_spawn());
-    *worker_backend.models.lock().unwrap() = vec!["anthropic/claude-sonnet-5-5".into()];
+    let agent_backend =
+        Arc::new(FakeAgentBackend::with_screen_text("e2e screen output").with_kitty_spawn());
+    *agent_backend.models.lock().unwrap() = vec!["anthropic/claude-sonnet-5-5".into()];
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
-        worker_backend.clone(),
+        agent_backend.clone(),
     ));
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let models = build_models(&backend, &cfg);
@@ -474,10 +474,10 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     call_tool(
         &backend,
         "c3",
-        "create_worker",
+        "create_agent",
         json!({
             "project": "core-app",
-            "name": "worker-one",
+            "name": "agent-one",
             "provider": "omp",
             "useWorktree": false,
             "prompt": "Fix test",
@@ -486,17 +486,17 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     );
     let w1_out = wait_for_tool_output(&backend.capture, "c3").await;
     assert_eq!(w1_out["ok"], true, "{w1_out}");
-    let w1_id = w1_out["worker"]["id"].as_str().unwrap().to_string();
+    let w1_id = w1_out["agent"]["id"].as_str().unwrap().to_string();
 
-    call_tool(&backend, "c4", "list_workers", json!({}));
+    call_tool(&backend, "c4", "list_agents", json!({}));
     let lw = wait_for_tool_output(&backend.capture, "c4").await;
-    assert_eq!(lw["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(lw["agents"].as_array().unwrap().len(), 1);
 
     call_tool(
         &backend,
         "c5",
-        "dispatch_to_worker",
-        json!({ "worker": "worker-one", "message": "check lib.rs", "mode": "steer" }),
+        "dispatch_to_agent",
+        json!({ "agent": "agent-one", "message": "check lib.rs", "mode": "steer" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c5").await["ok"],
@@ -506,8 +506,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     call_tool(
         &backend,
         "c6",
-        "read_worker_context",
-        json!({ "worker": w1_id }),
+        "read_agent_context",
+        json!({ "agent": w1_id }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c6").await["text"],
@@ -517,17 +517,17 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     call_tool(
         &backend,
         "c8",
-        "control_worker_cli",
-        json!({ "worker": "worker-one", "action": "set_model", "value": "anthropic/claude-opus-5-5" }),
+        "control_agent_cli",
+        json!({ "agent": "agent-one", "action": "set_model", "value": "anthropic/claude-opus-5-5" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c8").await["ok"],
         true
     );
 
-    // Put worker-one into needs_input and answer via WS tool call.
-    let mut w1 = store.get_worker(&w1_id).unwrap().unwrap();
-    w1.status = WorkerStatus::NeedsInput;
+    // Put agent-one into needs_input and answer via WS tool call.
+    let mut w1 = store.get_agent(&w1_id).unwrap().unwrap();
+    w1.status = AgentStatus::NeedsInput;
     w1.pending_question = Some(PendingQuestion {
         request_id: "req-1".into(),
         question: "Keep change?".into(),
@@ -541,24 +541,24 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         raw_html: None,
         created_at: "2026-12-24T00:00:00Z".into(),
     });
-    store.upsert_worker(&w1).unwrap();
+    store.upsert_agent(&w1).unwrap();
 
     call_tool(
         &backend,
         "c9",
-        "dispatch_to_worker",
-        json!({ "worker": "worker-one", "message": "Yes", "option": 1 }),
+        "dispatch_to_agent",
+        json!({ "agent": "agent-one", "message": "Yes", "option": 1 }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c9").await["ok"],
         true
     );
 
-    // Add a second worker directly to test switch_focus & Turn Boundary Briefing.
-    let w2 = Worker {
+    // Add a second agent directly to test switch_focus & Turn Boundary Briefing.
+    let w2 = Agent {
         id: "w-two".into(),
-        cli: WorkerCli::Agy,
-        name: "worker-two".into(),
+        cli: AgentCli::Agy,
+        name: "agent-two".into(),
         adopted: true,
         pid: 8002,
         proc_start_time: Some(123),
@@ -570,7 +570,7 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         worktree_path: None,
         branch_name: None,
         model: None,
-        status: WorkerStatus::Running,
+        status: AgentStatus::Running,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -579,13 +579,13 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         created_at: "2026-12-24T00:00:00Z".into(),
         updated_at: "2026-12-24T00:00:00Z".into(),
     };
-    store.upsert_worker(&w2).unwrap();
+    store.upsert_agent(&w2).unwrap();
 
     call_tool(
         &backend,
         "c10",
         "switch_focus",
-        json!({ "worker": "worker-two" }),
+        json!({ "agent": "agent-two" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c10").await["ok"],
@@ -602,8 +602,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     call_tool(
         &backend,
         "c12",
-        "cancel_worker",
-        json!({ "worker": "worker-one" }),
+        "cancel_agent",
+        json!({ "agent": "agent-one" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c12").await["ok"],
@@ -621,8 +621,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     // WITHOUT triggering response.create.
     let before_count = backend.capture.lock().unwrap().ws_messages.len();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
-            cli: WorkerCli::Agy,
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Agy,
             pid: 8002,
             kitty_focused: Some(true),
             error: None,
@@ -651,13 +651,13 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         "expected summarizer HTTP server to be called"
     );
 
-    // Turn Boundary auto-drain with 1 waiting Worker -> [TURN_BOUNDARY:CONFIRM_NEXT] keeping Focus unchanged.
-    worker_backend.presented_worker_ids.lock().unwrap().clear();
-    let mut w1_ref = store.get_worker(&w1_id).unwrap().unwrap();
+    // Turn Boundary auto-drain with 1 waiting Agent -> [TURN_BOUNDARY:CONFIRM_NEXT] keeping Focus unchanged.
+    agent_backend.presented_agent_ids.lock().unwrap().clear();
+    let mut w1_ref = store.get_agent(&w1_id).unwrap().unwrap();
     w1_ref.last_turn_source = Some(TurnSource::Voice);
-    store.upsert_worker(&w1_ref).unwrap();
+    store.upsert_agent(&w1_ref).unwrap();
     runtime
-        .process_worker_event(WorkerEvent::TurnCompleted {
+        .process_agent_event(AgentEvent::TurnCompleted {
             cli: w1_ref.cli,
             pid: w1_ref.pid,
             kitty_focused: Some(false),
@@ -679,19 +679,19 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     assert!(msgs.iter().any(|m| m["type"] == "response.create"));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-two"));
     assert!(
-        worker_backend
-            .presented_worker_ids
+        agent_backend
+            .presented_agent_ids
             .lock()
             .unwrap()
             .is_empty()
     );
 
-    // Multiple waiting Workers on response.done Turn Boundary -> [TURN_BOUNDARY:BRIEFING] keeping focus unchanged.
+    // Multiple waiting Agents on response.done Turn Boundary -> [TURN_BOUNDARY:BRIEFING] keeping focus unchanged.
     store
         .upsert_attention(&hypersession_core::AttentionItem {
             id: "att-a".into(),
-            worker_id: w1_id.clone(),
-            worker_name: "worker-one".into(),
+            agent_id: w1_id.clone(),
+            agent_name: "agent-one".into(),
             reason: hypersession_core::AttentionReason::NeedsInput,
             summary: "Need approval".into(),
             needs_from_user: Some("yes/no".into()),
@@ -702,8 +702,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     store
         .upsert_attention(&hypersession_core::AttentionItem {
             id: "att-b".into(),
-            worker_id: "w-two".into(),
-            worker_name: "worker-two".into(),
+            agent_id: "w-two".into(),
+            agent_name: "agent-two".into(),
             reason: hypersession_core::AttentionReason::Completed,
             summary: "Ready for review".into(),
             needs_from_user: Some("check diff".into()),
@@ -727,15 +727,15 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     .await;
     assert_eq!(store.get_focus().unwrap(), focus_before_briefing);
 
-    // 13th tool: archive_worker
+    // 13th tool: archive_agent
     call_tool(
         &backend,
         "c13",
-        "archive_worker",
-        json!({ "worker": "worker-one", "force": false }),
+        "archive_agent",
+        json!({ "agent": "agent-one", "force": false }),
     );
     assert_eq!(
-        wait_for_tool_output(&backend.capture, "c13").await["worker"]["status"],
+        wait_for_tool_output(&backend.capture, "c13").await["agent"]["status"],
         "archived"
     );
 
@@ -846,8 +846,8 @@ async fn hands_free_speech_wakes_harness_from_standby_without_ptt() {
 
     let backend = EphemeralBackend::start().await;
     let store = Arc::new(Store::open(&db).unwrap());
-    let worker_backend = Arc::new(FakeWorkerBackend::default());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, worker_backend));
+    let agent_backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, agent_backend));
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let models = build_models(&backend, &cfg);
     let profile: Arc<dyn PromptProfile> = Arc::new(UltraBriefBilingualProfile);
@@ -901,8 +901,8 @@ async fn harness_streams_user_and_assistant_transcript_deltas_live() {
 
     let backend = EphemeralBackend::start().await;
     let store = Arc::new(Store::open(&db).unwrap());
-    let worker_backend = Arc::new(FakeWorkerBackend::default());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, worker_backend));
+    let agent_backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, agent_backend));
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let models = build_models(&backend, &cfg);
     let profile: Arc<dyn PromptProfile> = Arc::new(UltraBriefBilingualProfile);

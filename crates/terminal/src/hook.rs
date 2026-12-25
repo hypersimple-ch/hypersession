@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    CtlRequest, PendingQuestion, QuestionOption, WorkerCli, WorkerEvent, default_socket_path,
+    CtlRequest, PendingQuestion, QuestionOption, AgentCli, AgentEvent, default_socket_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +22,7 @@ const MAX_PPID_HOPS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HookEnv {
-    pub workers_dir: PathBuf,
+    pub agents_dir: PathBuf,
     pub daemon_socket: PathBuf,
     pub proc_root: PathBuf,
     pub kitty_socket: Option<String>,
@@ -64,7 +64,7 @@ impl HookEnv {
             .filter(|&id| id > 0);
 
         Self {
-            workers_dir: state_base.join("hypersession").join("workers"),
+            agents_dir: state_base.join("hypersession").join("agents"),
             daemon_socket,
             proc_root: PathBuf::from("/proc"),
             kitty_socket,
@@ -78,8 +78,8 @@ impl HookEnv {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LockedWorkerDescriptor {
-    pub cli: WorkerCli,
+pub struct LockedAgentDescriptor {
+    pub cli: AgentCli,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_start_time: Option<u64>,
@@ -418,12 +418,12 @@ impl Drop for FlockGuard {
     }
 }
 
-fn read_descriptor(path: &Path) -> Option<LockedWorkerDescriptor> {
+fn read_descriptor(path: &Path) -> Option<LockedAgentDescriptor> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn write_descriptor_atomic(path: &Path, desc: &LockedWorkerDescriptor) -> std::io::Result<()> {
+fn write_descriptor_atomic(path: &Path, desc: &LockedAgentDescriptor) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
@@ -492,15 +492,15 @@ pub fn query_kitty_window_focused_sync(
         .map(|w| w.is_focused)
 }
 
-/// Posts a single NDJSON `CtlRequest::WorkerEvent` to the daemon Unix socket with a short timeout.
+/// Posts a single NDJSON `CtlRequest::AgentEvent` to the daemon Unix socket with a short timeout.
 /// Errors are ignored by callers so hooks never block or fail `agy`.
-pub fn post_worker_event_sync(socket_path: &Path, event: &WorkerEvent, timeout: Duration) -> bool {
+pub fn post_agent_event_sync(socket_path: &Path, event: &AgentEvent, timeout: Duration) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
         return false;
     };
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
-    let req = CtlRequest::WorkerEvent {
+    let req = CtlRequest::AgentEvent {
         event: event.clone(),
     };
     let Ok(mut encoded) = serde_json::to_vec(&req) else {
@@ -530,9 +530,9 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
     let stdout_json = agy_hook_stdout_json(event_name);
 
     let (pid, proc_start_time) = find_enclosing_agy_process(&env.proc_root, env.start_pid);
-    let _ = fs::create_dir_all(&env.workers_dir);
-    let desc_path = env.workers_dir.join(format!("{pid}.json"));
-    let lock_path = env.workers_dir.join(format!(".{pid}.lock"));
+    let _ = fs::create_dir_all(&env.agents_dir);
+    let desc_path = env.agents_dir.join(format!("{pid}.json"));
+    let lock_path = env.agents_dir.join(format!(".{pid}.lock"));
 
     let _guard = FlockGuard::lock_exclusive(&lock_path).ok();
     let existing = read_descriptor(&desc_path);
@@ -588,7 +588,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
         .as_ref()
         .map(|d| d.state.clone())
         .unwrap_or_else(|| "idle".to_string());
-    let mut events_to_send: Vec<WorkerEvent> = Vec::new();
+    let mut events_to_send: Vec<AgentEvent> = Vec::new();
 
     match event_name {
         "PreToolUse" => {
@@ -596,8 +596,8 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
                 state = "waiting".to_string();
                 let question =
                     parse_ask_question_payload(payload.tool_input(), payload.tool_use_id());
-                events_to_send.push(WorkerEvent::NeedsInput {
-                    cli: WorkerCli::Agy,
+                events_to_send.push(AgentEvent::NeedsInput {
+                    cli: AgentCli::Agy,
                     pid,
                     question,
                 });
@@ -606,8 +606,8 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
         "PostToolUse" => {
             if is_ask_question_tool(payload.tool_name()) {
                 state = "working".to_string();
-                events_to_send.push(WorkerEvent::QuestionAnswered {
-                    cli: WorkerCli::Agy,
+                events_to_send.push(AgentEvent::QuestionAnswered {
+                    cli: AgentCli::Agy,
                     pid,
                 });
             }
@@ -642,8 +642,8 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
                             None
                         }
                     });
-                events_to_send.push(WorkerEvent::TurnCompleted {
-                    cli: WorkerCli::Agy,
+                events_to_send.push(AgentEvent::TurnCompleted {
+                    cli: AgentCli::Agy,
                     pid,
                     kitty_focused,
                     error,
@@ -660,8 +660,8 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             .as_ref()
             .is_some_and(|d| d.session_id != session_id);
 
-    let descriptor = LockedWorkerDescriptor {
-        cli: WorkerCli::Agy,
+    let descriptor = LockedAgentDescriptor {
+        cli: AgentCli::Agy,
         pid,
         proc_start_time,
         session_id: session_id.clone(),
@@ -677,8 +677,8 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
     let _ = write_descriptor_atomic(&desc_path, &descriptor);
 
     if is_new_or_changed && !events_to_send.is_empty() {
-        let reg = WorkerEvent::Registered {
-            cli: WorkerCli::Agy,
+        let reg = AgentEvent::Registered {
+            cli: AgentCli::Agy,
             pid,
             proc_start_time,
             cwd,
@@ -688,11 +688,11 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             title: descriptor.title,
             transcript_path: payload.transcript_path(),
         };
-        post_worker_event_sync(&env.daemon_socket, &reg, env.socket_timeout);
+        post_agent_event_sync(&env.daemon_socket, &reg, env.socket_timeout);
     }
 
     for ev in &events_to_send {
-        post_worker_event_sync(&env.daemon_socket, ev, env.socket_timeout);
+        post_agent_event_sync(&env.daemon_socket, ev, env.socket_timeout);
     }
 
     stdout_json

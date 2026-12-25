@@ -16,7 +16,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use hypersession_core::{
     AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
-    OrchestratorRole, RuntimeFrontend, VoiceState, WorkerCli, WorkerStatus,
+    OrchestratorRole, RuntimeFrontend, VoiceState, AgentCli, AgentStatus,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -58,7 +58,7 @@ impl SpawnField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnForm {
     pub project: String,
-    pub cli: WorkerCli,
+    pub cli: AgentCli,
     pub prompt: String,
     pub active_field: SpawnField,
 }
@@ -67,7 +67,7 @@ impl Default for SpawnForm {
     fn default() -> Self {
         Self {
             project: String::new(),
-            cli: WorkerCli::Omp,
+            cli: AgentCli::Omp,
             prompt: String::new(),
             active_field: SpawnField::Project,
         }
@@ -77,8 +77,8 @@ impl Default for SpawnForm {
 impl SpawnForm {
     pub fn toggle_cli(&mut self) {
         self.cli = match self.cli {
-            WorkerCli::Omp => WorkerCli::Agy,
-            WorkerCli::Agy => WorkerCli::Omp,
+            AgentCli::Omp => AgentCli::Agy,
+            AgentCli::Agy => AgentCli::Omp,
         };
     }
 }
@@ -124,9 +124,9 @@ pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOu
                 SpawnField::Prompt => form.prompt.push(c),
                 SpawnField::Cli => {
                     if c == 'o' || c == 'O' {
-                        form.cli = WorkerCli::Omp;
+                        form.cli = AgentCli::Omp;
                     } else if c == 'a' || c == 'A' {
-                        form.cli = WorkerCli::Agy;
+                        form.cli = AgentCli::Agy;
                     }
                 }
             }
@@ -138,7 +138,7 @@ pub fn handle_spawn_key_event(form: &mut SpawnForm, key: KeyEvent) -> SpawnKeyOu
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TuiState {
-    pub selected_worker_index: usize,
+    pub selected_agent_index: usize,
     pub spawn_form: Option<SpawnForm>,
     pub settings: Option<SettingsState>,
     pub status_notice: Option<String>,
@@ -147,33 +147,33 @@ pub struct TuiState {
 }
 
 impl TuiState {
-    pub fn clamp(&mut self, worker_count: usize) {
-        if worker_count == 0 {
-            self.selected_worker_index = 0;
-        } else if self.selected_worker_index >= worker_count {
-            self.selected_worker_index = worker_count - 1;
+    pub fn clamp(&mut self, agent_count: usize) {
+        if agent_count == 0 {
+            self.selected_agent_index = 0;
+        } else if self.selected_agent_index >= agent_count {
+            self.selected_agent_index = agent_count - 1;
         }
     }
 
-    pub fn move_up(&mut self, worker_count: usize) {
-        if worker_count == 0 {
-            self.selected_worker_index = 0;
+    pub fn move_up(&mut self, agent_count: usize) {
+        if agent_count == 0 {
+            self.selected_agent_index = 0;
             return;
         }
-        self.clamp(worker_count);
-        if self.selected_worker_index > 0 {
-            self.selected_worker_index -= 1;
+        self.clamp(agent_count);
+        if self.selected_agent_index > 0 {
+            self.selected_agent_index -= 1;
         }
     }
 
-    pub fn move_down(&mut self, worker_count: usize) {
-        if worker_count == 0 {
-            self.selected_worker_index = 0;
+    pub fn move_down(&mut self, agent_count: usize) {
+        if agent_count == 0 {
+            self.selected_agent_index = 0;
             return;
         }
-        self.clamp(worker_count);
-        if self.selected_worker_index + 1 < worker_count {
-            self.selected_worker_index += 1;
+        self.clamp(agent_count);
+        if self.selected_agent_index + 1 < agent_count {
+            self.selected_agent_index += 1;
         }
     }
 
@@ -196,10 +196,10 @@ impl TuiState {
         }
     }
 
-    pub fn selected_worker_id<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a str> {
+    pub fn selected_agent_id<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a str> {
         snapshot
-            .workers
-            .get(self.selected_worker_index)
+            .agents
+            .get(self.selected_agent_index)
             .map(|w| w.id.as_str())
     }
 }
@@ -207,9 +207,9 @@ impl TuiState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     None,
-    SelectPrevWorker,
-    SelectNextWorker,
-    FocusSelectedWorker,
+    SelectPrevAgent,
+    SelectNextAgent,
+    FocusSelectedAgent,
     OpenSpawnPrompt,
     OpenSettings,
     AcknowledgeAttention,
@@ -237,11 +237,11 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         (KeyCode::PageDown, _) | (KeyCode::Char(']'), KeyModifiers::NONE) => {
             KeyAction::ScrollLogDown
         }
-        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevWorker,
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevAgent,
         (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
-            KeyAction::SelectNextWorker
+            KeyAction::SelectNextAgent
         }
-        (KeyCode::Enter, KeyModifiers::NONE) => KeyAction::FocusSelectedWorker,
+        (KeyCode::Enter, KeyModifiers::NONE) => KeyAction::FocusSelectedAgent,
         _ => KeyAction::None,
     }
 }
@@ -263,7 +263,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
     let res: io::Result<()> = async {
         loop {
             let snapshot = frontend.snapshot();
-            tui_state.clamp(snapshot.workers.len());
+            tui_state.clamp(snapshot.agents.len());
             terminal.draw(|frame| render_snapshot_with_state(frame, &snapshot, &tui_state))?;
 
             tokio::select! {
@@ -321,7 +321,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                             } else {
                                                 Some(submitted.prompt.trim().to_string())
                                             };
-                                            let cmd = FrontendCommand::SpawnWorker {
+                                            let cmd = FrontendCommand::SpawnAgent {
                                                 project,
                                                 name: None,
                                                 model: None,
@@ -333,16 +333,16 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                                 focus: true,
                                             };
                                             match frontend.execute(cmd).await {
-                                                Ok(FrontendOutcome::WorkerSpawned { worker }) => {
+                                                Ok(FrontendOutcome::AgentSpawned { agent }) => {
                                                     tui_state.status_notice =
-                                                        Some(format!("Spawned {}", worker.name));
+                                                        Some(format!("Spawned {}", agent.name));
                                                 }
                                                 Ok(_) => {
                                                     tui_state.status_notice =
-                                                        Some("Spawned worker".to_string());
+                                                        Some("Spawned agent".to_string());
                                                 }
                                                 Err(err) => {
-                                                    error!(%err, "failed to spawn worker from TUI");
+                                                    error!(%err, "failed to spawn agent from TUI");
                                                     tui_state.status_notice =
                                                         Some(format!("Spawn error: {err}"));
                                                 }
@@ -356,21 +356,21 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                             tui_state.status_notice = None;
                             match handle_key_event(key) {
                                 KeyAction::Quit => break,
-                                KeyAction::SelectPrevWorker => {
-                                    tui_state.move_up(snapshot.workers.len());
+                                KeyAction::SelectPrevAgent => {
+                                    tui_state.move_up(snapshot.agents.len());
                                 }
-                                KeyAction::SelectNextWorker => {
-                                    tui_state.move_down(snapshot.workers.len());
+                                KeyAction::SelectNextAgent => {
+                                    tui_state.move_down(snapshot.agents.len());
                                 }
-                                KeyAction::FocusSelectedWorker => {
-                                    if let Some(worker_id) = tui_state.selected_worker_id(&snapshot)
+                                KeyAction::FocusSelectedAgent => {
+                                    if let Some(agent_id) = tui_state.selected_agent_id(&snapshot)
                                         && let Err(err) = frontend
                                             .execute(FrontendCommand::SwitchFocus {
-                                                worker_id: worker_id.to_string(),
+                                                agent_id: agent_id.to_string(),
                                             })
                                             .await
                                     {
-                                        error!(%err, worker_id, "failed to switch focus from TUI");
+                                        error!(%err, agent_id, "failed to switch focus from TUI");
                                         tui_state.status_notice =
                                             Some(format!("Focus error: {err}"));
                                     }
@@ -396,20 +396,20 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                 }
                                 KeyAction::AcknowledgeAttention => {
                                     let target_id = tui_state
-                                        .selected_worker_id(&snapshot)
+                                        .selected_agent_id(&snapshot)
                                         .filter(|id| {
-                                            snapshot.attention.iter().any(|a| a.worker_id == *id)
+                                            snapshot.attention.iter().any(|a| a.agent_id == *id)
                                         })
                                         .or_else(|| {
                                             snapshot
                                                 .attention
                                                 .first()
-                                                .map(|a| a.worker_id.as_str())
+                                                .map(|a| a.agent_id.as_str())
                                         });
                                     if let Some(wid) = target_id {
                                         match frontend
                                             .execute(FrontendCommand::AcknowledgeAttention {
-                                                worker_id: wid.to_string(),
+                                                agent_id: wid.to_string(),
                                             })
                                             .await
                                         {
@@ -418,7 +418,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                                     Some(format!("Acknowledged {wid}"));
                                             }
                                             Err(err) => {
-                                                error!(%err, worker_id = wid, "failed to acknowledge attention");
+                                                error!(%err, agent_id = wid, "failed to acknowledge attention");
                                                 tui_state.status_notice =
                                                     Some(format!("Ack error: {err}"));
                                             }
@@ -532,7 +532,7 @@ pub fn render_snapshot_with_state(
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(chunks[2]);
 
-    render_workers_pane(frame, middle[0], snapshot, state);
+    render_agents_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
     render_orchestrator_pane(frame, chunks[3], snapshot, state);
     render_footer(frame, chunks[4], state);
@@ -816,7 +816,7 @@ fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
             .border_style(Style::default().fg(Color::Cyan))
             .padding(Padding::horizontal(1))
             .title(Span::styled(
-                " Quick Spawn Worker ",
+                " Quick Spawn Agent ",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -890,7 +890,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnaps
         Span::styled(aec_text, Style::default().fg(aec_color)),
         sep(),
         Span::styled(
-            format!("W:{}", st.worker_count),
+            format!("A:{}", st.agent_count),
             Style::default().fg(Color::White),
         ),
         Span::raw(" "),
@@ -900,8 +900,8 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnaps
         ),
     ];
 
-    if let Some(focused_id) = st.focused_worker_id.as_deref()
-        && let Some(w) = snapshot.workers.iter().find(|w| w.id == focused_id)
+    if let Some(focused_id) = st.focused_agent_id.as_deref()
+        && let Some(w) = snapshot.agents.iter().find(|w| w.id == focused_id)
     {
         spans.push(sep());
         spans.push(Span::styled(
@@ -928,39 +928,39 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnaps
     frame.render_widget(bar, area);
 }
 
-fn render_workers_pane(
+fn render_agents_pane(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &FrontendSnapshot,
     state: &TuiState,
 ) {
-    let focused_id = snapshot.status.focused_worker_id.as_deref();
+    let focused_id = snapshot.status.focused_agent_id.as_deref();
     let mut list_state = ListState::default();
-    let items: Vec<ListItem<'_>> = if snapshot.workers.is_empty() {
+    let items: Vec<ListItem<'_>> = if snapshot.agents.is_empty() {
         vec![ListItem::new(Span::styled(
-            "  No active workers — press 'n' to spawn",
+            "  No active agents — press 'n' to spawn",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
-        let clamped = state.selected_worker_index.min(snapshot.workers.len() - 1);
+        let clamped = state.selected_agent_index.min(snapshot.agents.len() - 1);
         list_state.select(Some(clamped));
         snapshot
-            .workers
+            .agents
             .iter()
             .map(|w| {
                 let is_focused = focused_id == Some(w.id.as_str());
                 let marker = if is_focused { "* " } else { "  " };
                 let (status_str, status_color) = match w.status {
-                    WorkerStatus::Idle => ("idle", Color::DarkGray),
-                    WorkerStatus::Running => ("running", Color::Green),
-                    WorkerStatus::NeedsInput => ("needs_input", Color::Yellow),
-                    WorkerStatus::Completed => ("completed", Color::Cyan),
-                    WorkerStatus::Failed => ("failed", Color::Red),
-                    WorkerStatus::Archived => ("archived", Color::DarkGray),
+                    AgentStatus::Idle => ("idle", Color::DarkGray),
+                    AgentStatus::Running => ("running", Color::Green),
+                    AgentStatus::NeedsInput => ("needs_input", Color::Yellow),
+                    AgentStatus::Completed => ("completed", Color::Cyan),
+                    AgentStatus::Failed => ("failed", Color::Red),
+                    AgentStatus::Archived => ("archived", Color::DarkGray),
                 };
                 let cli_color = match w.cli {
-                    WorkerCli::Omp => Color::Cyan,
-                    WorkerCli::Agy => Color::Magenta,
+                    AgentCli::Omp => Color::Cyan,
+                    AgentCli::Agy => Color::Magenta,
                 };
                 let name_style = if is_focused {
                     Style::default()
@@ -1005,11 +1005,11 @@ fn render_workers_pane(
     };
 
     let running_count = snapshot
-        .workers
+        .agents
         .iter()
-        .filter(|w| w.status == WorkerStatus::Running)
+        .filter(|w| w.status == AgentStatus::Running)
         .count();
-    let title = format!(" Workers ({}) ", snapshot.workers.len());
+    let title = format!(" Agents ({}) ", snapshot.agents.len());
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1066,7 +1066,7 @@ fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendS
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{}: ", item.worker_name),
+                    format!("{}: ", item.agent_name),
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),

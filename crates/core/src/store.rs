@@ -7,18 +7,18 @@ use thiserror::Error;
 
 use crate::{
     AppConfig, AttentionItem, AttentionReason, ConfigError, OrchestratorMessage, OrchestratorRole,
-    PendingQuestion, TurnSource, VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    PendingQuestion, TurnSource, VoiceProvider, Agent, AgentCli, AgentStatus,
     config::parse_project_roots,
 };
 
-const FOCUS_KEY: &str = "focused_worker_id";
+const FOCUS_KEY: &str = "focused_agent_id";
 const HISTORY_SUMMARY_KEY: &str = "orchestrator_history_summary";
 const HISTORY_SUMMARY_CURSOR_KEY: &str = "orchestrator_history_summary_cursor";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("a live worker with the same (cli, pid, proc_start_time) already exists")]
-    DuplicateLiveWorker,
+    #[error("a live agent with the same (cli, pid, proc_start_time) already exists")]
+    DuplicateLiveAgent,
     #[error("invalid enum value '{value}' in column '{column}'")]
     InvalidEnum { column: &'static str, value: String },
     #[error("sqlite error: {0}")]
@@ -58,7 +58,7 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(
             r#"
-            CREATE TABLE IF NOT EXISTS workers (
+            CREATE TABLE IF NOT EXISTS agents (
                 id TEXT PRIMARY KEY,
                 cli TEXT NOT NULL,
                 name TEXT NOT NULL,
@@ -83,8 +83,8 @@ impl Store {
                 updated_at TEXT NOT NULL
             );
 
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_live_unique
-                ON workers (cli, pid, COALESCE(proc_start_time, -1))
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_live_unique
+                ON agents (cli, pid, COALESCE(proc_start_time, -1))
                 WHERE status != 'archived';
 
             CREATE TABLE IF NOT EXISTS state (
@@ -94,8 +94,8 @@ impl Store {
 
             CREATE TABLE IF NOT EXISTS attention_queue (
                 id TEXT PRIMARY KEY,
-                worker_id TEXT NOT NULL UNIQUE,
-                worker_name TEXT NOT NULL,
+                agent_id TEXT NOT NULL UNIQUE,
+                agent_name TEXT NOT NULL,
                 reason TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 needs_from_user TEXT,
@@ -131,16 +131,16 @@ impl Store {
         Ok(mode)
     }
 
-    pub fn upsert_worker(&self, worker: &Worker) -> Result<(), StoreError> {
+    pub fn upsert_agent(&self, agent: &Agent) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let pending_json = worker
+        let pending_json = agent
             .pending_question
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
         let res = conn.execute(
             r#"
-            INSERT INTO workers (
+            INSERT INTO agents (
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, transcript_path,
                 repo_path, worktree_path, branch_name, model, status,
@@ -176,34 +176,34 @@ impl Store {
                 updated_at = excluded.updated_at
             "#,
             params![
-                worker.id,
-                worker.cli.as_str(),
-                worker.name,
-                i64::from(worker.adopted),
-                i64::from(worker.pid),
-                worker.proc_start_time.map(|v| v as i64),
-                worker.kitty_socket,
-                worker.kitty_window_id.map(|v| v as i64),
-                worker.session_id,
-                worker
+                agent.id,
+                agent.cli.as_str(),
+                agent.name,
+                i64::from(agent.adopted),
+                i64::from(agent.pid),
+                agent.proc_start_time.map(|v| v as i64),
+                agent.kitty_socket,
+                agent.kitty_window_id.map(|v| v as i64),
+                agent.session_id,
+                agent
                     .transcript_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
-                worker.repo_path.to_string_lossy().into_owned(),
-                worker
+                agent.repo_path.to_string_lossy().into_owned(),
+                agent
                     .worktree_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
-                worker.branch_name,
-                worker.model,
-                worker.status.as_str(),
-                worker.last_summary,
-                worker.needs_from_user,
+                agent.branch_name,
+                agent.model,
+                agent.status.as_str(),
+                agent.last_summary,
+                agent.needs_from_user,
                 pending_json,
-                worker.last_turn_source.map(|s| s.as_str()),
-                worker.last_cursor,
-                worker.created_at,
-                worker.updated_at,
+                agent.last_turn_source.map(|s| s.as_str()),
+                agent.last_cursor,
+                agent.created_at,
+                agent.updated_at,
             ],
         );
         match res {
@@ -212,15 +212,15 @@ impl Store {
                 if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                     && msg
                         .as_deref()
-                        .is_some_and(|m| m.contains("workers.cli") || m.contains("idx_workers_live_unique")) =>
+                        .is_some_and(|m| m.contains("agents.cli") || m.contains("idx_agents_live_unique")) =>
             {
-                Err(StoreError::DuplicateLiveWorker)
+                Err(StoreError::DuplicateLiveAgent)
             }
             Err(err) => Err(StoreError::Sqlite(err)),
         }
     }
 
-    pub fn get_worker(&self, id: &str) -> Result<Option<Worker>, StoreError> {
+    pub fn get_agent(&self, id: &str) -> Result<Option<Agent>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             r#"
@@ -230,17 +230,17 @@ impl Store {
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
-            FROM workers
+            FROM agents
             WHERE id = ?1
             "#,
         )?;
-        stmt.query_row(params![id], row_to_worker)
+        stmt.query_row(params![id], row_to_agent)
             .optional()
             .map_err(Into::into)
             .and_then(|opt| opt.transpose())
     }
 
-    pub fn list_workers(&self, include_archived: bool) -> Result<Vec<Worker>, StoreError> {
+    pub fn list_agents(&self, include_archived: bool) -> Result<Vec<Agent>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let sql = if include_archived {
             r#"
@@ -250,7 +250,7 @@ impl Store {
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
-            FROM workers
+            FROM agents
             ORDER BY created_at ASC, rowid ASC
             "#
         } else {
@@ -261,13 +261,13 @@ impl Store {
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
-            FROM workers
+            FROM agents
             WHERE status != 'archived'
             ORDER BY created_at ASC, rowid ASC
             "#
         };
         let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], row_to_worker)?;
+        let rows = stmt.query_map([], row_to_agent)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
@@ -288,14 +288,14 @@ impl Store {
         Ok(val)
     }
 
-    pub fn set_focus(&self, worker_id: Option<&str>) -> Result<(), StoreError> {
+    pub fn set_focus(&self, agent_id: Option<&str>) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             r#"
             INSERT INTO state (key, value) VALUES (?1, ?2)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
-            params![FOCUS_KEY, worker_id],
+            params![FOCUS_KEY, agent_id],
         )?;
         Ok(())
     }
@@ -305,11 +305,11 @@ impl Store {
         conn.execute(
             r#"
             INSERT INTO attention_queue (
-                id, worker_id, worker_name, reason, summary, needs_from_user, created_at, updated_at
+                id, agent_id, agent_name, reason, summary, needs_from_user, created_at, updated_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT(worker_id) DO UPDATE SET
+            ON CONFLICT(agent_id) DO UPDATE SET
                 id = excluded.id,
-                worker_name = excluded.worker_name,
+                agent_name = excluded.agent_name,
                 reason = excluded.reason,
                 summary = excluded.summary,
                 needs_from_user = excluded.needs_from_user,
@@ -318,8 +318,8 @@ impl Store {
             "#,
             params![
                 item.id,
-                item.worker_id,
-                item.worker_name,
+                item.agent_id,
+                item.agent_name,
                 item.reason.as_str(),
                 item.summary,
                 item.needs_from_user,
@@ -334,7 +334,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, worker_id, worker_name, reason, summary, needs_from_user, created_at, updated_at
+            SELECT id, agent_id, agent_name, reason, summary, needs_from_user, created_at, updated_at
             FROM attention_queue
             ORDER BY created_at ASC, rowid ASC
             "#,
@@ -354,7 +354,7 @@ impl Store {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, worker_id, worker_name, reason_raw, summary, needs_from_user, created_at, updated_at) =
+            let (id, agent_id, agent_name, reason_raw, summary, needs_from_user, created_at, updated_at) =
                 row?;
             let reason = AttentionReason::parse(&reason_raw).ok_or(StoreError::InvalidEnum {
                 column: "reason",
@@ -362,8 +362,8 @@ impl Store {
             })?;
             out.push(AttentionItem {
                 id,
-                worker_id,
-                worker_name,
+                agent_id,
+                agent_name,
                 reason,
                 summary,
                 needs_from_user,
@@ -374,11 +374,11 @@ impl Store {
         Ok(out)
     }
 
-    pub fn remove_attention_for_worker(&self, worker_id: &str) -> Result<bool, StoreError> {
+    pub fn remove_attention_for_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let count = conn.execute(
-            "DELETE FROM attention_queue WHERE worker_id = ?1",
-            params![worker_id],
+            "DELETE FROM attention_queue WHERE agent_id = ?1",
+            params![agent_id],
         )?;
         Ok(count > 0)
     }
@@ -596,11 +596,11 @@ impl Store {
         Ok(row.map(|opt| opt.as_deref().map(parse_project_roots).unwrap_or_default()))
     }
 
-    /// Reads `default_worker_cli` and `default_worker_model` live from the SQLite `settings` table.
+    /// Reads `default_agent_cli` and `default_agent_model` live from the SQLite `settings` table.
     /// Returns `Ok((None, None))` when the rows are absent or empty.
-    pub fn load_default_worker_settings(
+    pub fn load_default_agent_settings(
         &self,
-    ) -> Result<(Option<WorkerCli>, Option<String>), StoreError> {
+    ) -> Result<(Option<AgentCli>, Option<String>), StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let read_opt = |key: &str| -> Result<Option<String>, StoreError> {
             let row: Option<Option<String>> = conn
@@ -615,19 +615,19 @@ impl Store {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()))
         };
-        let cli = match read_opt("default_worker_cli")? {
+        let cli = match read_opt("default_agent_cli")? {
             Some(raw) => {
                 let normalized = raw.to_ascii_lowercase();
-                Some(WorkerCli::parse(&normalized).ok_or(ConfigError::InvalidWorkerCli(raw))?)
+                Some(AgentCli::parse(&normalized).ok_or(ConfigError::InvalidAgentCli(raw))?)
             }
             None => None,
         };
-        let model = read_opt("default_worker_model")?;
+        let model = read_opt("default_agent_model")?;
         Ok((cli, model))
     }
 }
 
-fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, StoreError>> {
+fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, StoreError>> {
     let id: String = row.get(0)?;
     let cli_raw: String = row.get(1)?;
     let name: String = row.get(2)?;
@@ -651,12 +651,12 @@ fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Sto
     let created_at: String = row.get(20)?;
     let updated_at: String = row.get(21)?;
 
-    let parse = || -> Result<Worker, StoreError> {
-        let cli = WorkerCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
+    let parse = || -> Result<Agent, StoreError> {
+        let cli = AgentCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
             column: "cli",
             value: cli_raw,
         })?;
-        let status = WorkerStatus::parse(&status_raw).ok_or(StoreError::InvalidEnum {
+        let status = AgentStatus::parse(&status_raw).ok_or(StoreError::InvalidEnum {
             column: "status",
             value: status_raw,
         })?;
@@ -671,7 +671,7 @@ fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Sto
             })?),
             None => None,
         };
-        Ok(Worker {
+        Ok(Agent {
             id,
             cli,
             name,

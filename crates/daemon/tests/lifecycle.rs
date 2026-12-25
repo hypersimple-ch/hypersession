@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use hypersession_core::{AppConfig, Store, WorkerCli, WorkerStatus};
-use hypersession_daemon::{CreateWorkerParams, DaemonRuntime};
-use support::FakeWorkerBackend;
+use hypersession_core::{AppConfig, Store, AgentCli, AgentStatus};
+use hypersession_daemon::{CreateAgentParams, DaemonRuntime};
+use support::FakeAgentBackend;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -38,7 +38,7 @@ fn init_real_repo(dir: &Path) {
 fn make_runtime(
     root: &Path,
     project_roots: Vec<PathBuf>,
-    backend: Arc<FakeWorkerBackend>,
+    backend: Arc<FakeAgentBackend>,
 ) -> (Arc<DaemonRuntime>, Arc<Store>) {
     let db = root.join("daemon.db");
     let sock = root.join("daemon.sock");
@@ -70,7 +70,7 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
     init_real_repo(&projects_root.join("beta-web"));
     init_real_repo(&projects_root.join("node_modules").join("ignored-pkg"));
 
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     *backend.models.lock().unwrap() = vec![
         "live-provider/custom-live-model".to_string(),
         "anthropic/claude-sonnet-5-5".to_string(),
@@ -79,9 +79,9 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
 
     let now = "2026-12-24T00:00:00Z".to_string();
     store
-        .upsert_worker(&hypersession_core::Worker {
+        .upsert_agent(&hypersession_core::Agent {
             id: "omp-live".into(),
-            cli: WorkerCli::Omp,
+            cli: AgentCli::Omp,
             name: "Live OMP".into(),
             adopted: true,
             pid: 5100,
@@ -94,7 +94,7 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
             worktree_path: None,
             branch_name: None,
             model: None,
-            status: WorkerStatus::Running,
+            status: AgentStatus::Running,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -122,21 +122,21 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
 }
 
 #[tokio::test]
-async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
+async fn create_diff_and_archive_agents_with_automatic_worktree_isolation() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let repo = projects_root.join("my-app");
     init_real_repo(&repo);
     let canonical_repo = std::fs::canonicalize(&repo).unwrap();
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend.clone());
 
-    // First worker spawns directly in the clean unoccupied main checkout on a new branch.
+    // First agent spawns directly in the clean unoccupied main checkout on a new branch.
     let w1 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "my-app".into(),
-            cli: Some(WorkerCli::Agy),
+            cli: Some(AgentCli::Agy),
             name: Some("Primary".into()),
             model: Some("gemini-4-neon-high".into()),
             prompt: Some("inspect repo".into()),
@@ -153,7 +153,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     assert_eq!(w1.kitty_window_id, Some(100));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
     assert_eq!(
-        *backend.presented_worker_ids.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec![w1.id.clone()]
     );
 
@@ -162,17 +162,17 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         let spawned = backend.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0].cwd, canonical_repo);
-        assert_eq!(spawned[0].cli, WorkerCli::Agy);
+        assert_eq!(spawned[0].cli, AgentCli::Agy);
         assert_eq!(spawned[0].model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(spawned[0].prompt.as_deref(), Some("inspect repo"));
         assert_eq!(spawned[0].name.as_deref(), Some("Primary"));
     }
 
-    // Second worker on same repo creates a new sibling slot my-app-1.
+    // Second agent on same repo creates a new sibling slot my-app-1.
     let w2 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "my-app".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("Auth Fix".into()),
             model: Some("claude-sonnet-5-5".into()),
             prompt: Some("fix login".into()),
@@ -194,7 +194,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         let spawned = backend.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 2);
         assert_eq!(spawned[1].cwd, wt2);
-        assert_eq!(spawned[1].cli, WorkerCli::Omp);
+        assert_eq!(spawned[1].cli, AgentCli::Omp);
         assert_eq!(spawned[1].model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(spawned[1].prompt.as_deref(), Some("fix login"));
     }
@@ -202,7 +202,7 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     // Make uncommitted changes in w2 worktree and check truncated diff.
     std::fs::write(wt2.join("main.rs"), format!("fn main() {{ /* {} */ }}\n", "a".repeat(2000))).unwrap();
     std::fs::write(wt2.join("new_file.txt"), "draft\n").unwrap();
-    let diff = runtime.get_worker_diff(&w2.id, 300).unwrap();
+    let diff = runtime.get_agent_diff(&w2.id, 300).unwrap();
     assert!(diff.contains("main.rs"));
     assert!(diff.contains("new_file.txt"));
     assert!(diff.len() <= 300);
@@ -214,8 +214,8 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     store
         .upsert_attention(&hypersession_core::AttentionItem {
             id: "att-w2".into(),
-            worker_id: w2.id.clone(),
-            worker_name: w2.name.clone(),
+            agent_id: w2.id.clone(),
+            agent_name: w2.name.clone(),
             reason: hypersession_core::AttentionReason::Completed,
             summary: "Done".into(),
             needs_from_user: None,
@@ -224,26 +224,26 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
         })
         .unwrap();
 
-    runtime.archive_worker(&w2.id, false).await.unwrap();
+    runtime.archive_agent(&w2.id, false).await.unwrap();
     assert!(wt2.exists(), "worktree must be retained on normal archive");
     assert_eq!(
-        store.get_worker(&w2.id).unwrap().unwrap().status,
-        WorkerStatus::Archived
+        store.get_agent(&w2.id).unwrap().unwrap().status,
+        AgentStatus::Archived
     );
     assert!(
-        backend.closed_worker_ids.lock().unwrap().contains(&w2.id),
-        "archive_worker must ask backend to close the underlying surface"
+        backend.closed_agent_ids.lock().unwrap().contains(&w2.id),
+        "archive_agent must ask backend to close the underlying surface"
     );
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(store.get_focus().unwrap(), None);
     assert!(git(&canonical_repo, &["branch", "--list", &br2]).contains(&br2));
     assert!(!canonical_repo.join("new_file.txt").exists());
 
-    // Third worker with explicit branch sees dirty retained my-app-1 and creates my-app-2.
+    // Third agent with explicit branch sees dirty retained my-app-1 and creates my-app-2.
     let w3 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "my-app".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("Clean Task".into()),
             model: None,
             prompt: None,
@@ -261,18 +261,18 @@ async fn create_diff_and_archive_workers_with_automatic_worktree_isolation() {
     git(&wt3, &["commit", "-m", "clean task commit"]);
 
     // Archiving w3 retains wt3 on disk and preserves its branch without auto-merging.
-    runtime.archive_worker(&w3.id, false).await.unwrap();
+    runtime.archive_agent(&w3.id, false).await.unwrap();
     assert!(wt3.exists(), "worktree must be retained on normal archive");
     assert_eq!(
-        store.get_worker(&w3.id).unwrap().unwrap().status,
-        WorkerStatus::Archived
+        store.get_agent(&w3.id).unwrap().unwrap().status,
+        AgentStatus::Archived
     );
     assert!(git(&canonical_repo, &["branch", "--list", "feat/clean-task"]).contains("feat/clean-task"));
     assert!(!canonical_repo.join("clean_only.txt").exists());
 }
 
 #[tokio::test]
-async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logical_name() {
+async fn list_projects_excludes_linked_worktrees_and_create_agent_resolves_logical_name() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let project_parent = projects_root.join("hypersession");
@@ -288,7 +288,7 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
             "worktree",
             "add",
             "-b",
-            "worker/existing-1",
+            "agent/existing-1",
             &linked_wt_1.to_string_lossy(),
         ],
     );
@@ -298,12 +298,12 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
             "worktree",
             "add",
             "-b",
-            "worker/existing-2",
+            "agent/existing-2",
             &linked_wt_2.to_string_lossy(),
         ],
     );
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, _store) = make_runtime(tmp.path(), vec![projects_root], backend);
 
     let listed = runtime.list_projects(None).unwrap();
@@ -316,10 +316,10 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].name, "hypersession");
 
-    let worker = runtime
-        .create_worker(CreateWorkerParams {
+    let agent = runtime
+        .create_agent(CreateAgentParams {
             project: "hypersession".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("SlotCheck".into()),
             model: None,
             prompt: None,
@@ -330,8 +330,8 @@ async fn list_projects_excludes_linked_worktrees_and_create_worker_resolves_logi
         })
         .await
         .unwrap();
-    assert_eq!(worker.repo_path, canonical_main);
-    assert!(worker.worktree_path.is_none());
+    assert_eq!(agent.repo_path, canonical_main);
+    assert!(agent.worktree_path.is_none());
 }
 
 #[tokio::test]
@@ -356,7 +356,7 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
     git(
         &main_repo,
-        &["worktree", "add", "-b", "worker/ext", &ext_wt.to_string_lossy()],
+        &["worktree", "add", "-b", "agent/ext", &ext_wt.to_string_lossy()],
     );
 
     // One dirty sibling worktree (staged change) and one clean sibling worktree.
@@ -364,26 +364,26 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     let wt_clean = proj_parent.join("demo-2");
     git(
         &main_repo,
-        &["worktree", "add", "-b", "worker/old-1", &wt_dirty.to_string_lossy()],
+        &["worktree", "add", "-b", "agent/old-1", &wt_dirty.to_string_lossy()],
     );
     std::fs::write(wt_dirty.join("staged.txt"), "staged\n").unwrap();
     git(&wt_dirty, &["add", "staged.txt"]);
 
     git(
         &main_repo,
-        &["worktree", "add", "-b", "worker/old-2", &wt_clean.to_string_lossy()],
+        &["worktree", "add", "-b", "agent/old-2", &wt_clean.to_string_lossy()],
     );
     let canonical_clean = std::fs::canonicalize(&wt_clean).unwrap();
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend.clone());
 
-    // 1. First worker skips dirty demo-1 and external .paseo, picks clean sibling demo-2,
+    // 1. First agent skips dirty demo-1 and external .paseo, picks clean sibling demo-2,
     //    and branches from explicit baseBranch feat/base.
     let w1 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "demo".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("First".into()),
             base_branch: Some("feat/base".into()),
             focus: false,
@@ -394,11 +394,11 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     assert_eq!(w1.worktree_path, Some(canonical_clean.clone()));
     assert!(canonical_clean.join("base.txt").exists());
 
-    // 2. Second worker skips dirty demo-1 and occupied demo-2, falls back to clean main checkout.
+    // 2. Second agent skips dirty demo-1 and occupied demo-2, falls back to clean main checkout.
     let w2 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "demo".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("Second".into()),
             focus: false,
             ..Default::default()
@@ -409,11 +409,11 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     assert_eq!(w2.repo_path, canonical_main);
     assert!(!canonical_main.join("base.txt").exists());
 
-    // 3. Third worker creates new sibling slot demo-3 (demo-1 dirty, demo-2 and main occupied, .paseo ignored).
+    // 3. Third agent creates new sibling slot demo-3 (demo-1 dirty, demo-2 and main occupied, .paseo ignored).
     let w3 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "demo".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("Third".into()),
             focus: false,
             ..Default::default()
@@ -424,24 +424,24 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     assert_eq!(w3.worktree_path, Some(expected_slot3.clone()));
     assert!(expected_slot3.exists());
 
-    // 4. Reconciliation archives exited worker w3 (reported dead by backend)
+    // 4. Reconciliation archives exited agent w3 (reported dead by backend)
     //    and retains demo-3 on disk in the pool.
-    backend.dead_worker_ids.lock().unwrap().push(w3.id.clone());
-    let report = runtime.reconcile_workers().await.unwrap();
+    backend.dead_agent_ids.lock().unwrap().push(w3.id.clone());
+    let report = runtime.reconcile_agents().await.unwrap();
     assert!(report.archived.contains(&w3.id));
     assert_eq!(
-        store.get_worker(&w3.id).unwrap().unwrap().status,
-        WorkerStatus::Archived
+        store.get_agent(&w3.id).unwrap().unwrap().status,
+        AgentStatus::Archived
     );
     assert!(expected_slot3.exists());
 
     // 5. Archiving w1 normally also retains demo-2 on disk, allowing reuse.
-    runtime.archive_worker(&w1.id, false).await.unwrap();
+    runtime.archive_agent(&w1.id, false).await.unwrap();
     assert!(canonical_clean.exists());
     let w4 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "demo".into(),
-            cli: Some(WorkerCli::Omp),
+            cli: Some(AgentCli::Omp),
             name: Some("Reuse".into()),
             focus: false,
             ..Default::default()
@@ -456,72 +456,72 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
 }
 
 #[tokio::test]
-async fn create_worker_auto_names_fictional_characters_uses_worker_branch_and_collision_suffix() {
+async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_collision_suffix() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let repo = projects_root.join("alpha");
     init_real_repo(&repo);
     let canonical_repo = std::fs::canonicalize(&repo).unwrap();
 
-    // Pre-create worker/milou so the first auto-named worker (Milou) hits a git branch collision.
-    git(&canonical_repo, &["branch", "worker/milou"]);
+    // Pre-create agent/milou so the first auto-named agent (Milou) hits a git branch collision.
+    git(&canonical_repo, &["branch", "agent/milou"]);
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend.clone());
 
-    // First auto-named worker gets Milou; branch gets a short disambiguating suffix because worker/milou exists.
+    // First auto-named agent gets Milou; branch gets a short disambiguating suffix because agent/milou exists.
     let c1 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             focus: false,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(c1.worker.name, "Milou");
+    assert_eq!(c1.agent.name, "Milou");
     assert_eq!(c1.base_branch, "main");
-    let b1 = c1.worker.branch_name.as_deref().unwrap();
+    let b1 = c1.agent.branch_name.as_deref().unwrap();
     assert!(
-        b1.starts_with("worker/milou-") && b1.len() > "worker/milou-".len(),
+        b1.starts_with("agent/milou-") && b1.len() > "agent/milou-".len(),
         "expected collision suffix on {b1}"
     );
 
-    // Second auto-named worker gets next unused fictional name (Paf) with clean worker/paf branch.
+    // Second auto-named agent gets next unused fictional name (Paf) with clean agent/paf branch.
     let c2 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             focus: false,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(c2.worker.name, "Paf");
-    assert_eq!(c2.worker.branch_name.as_deref(), Some("worker/paf"));
+    assert_eq!(c2.agent.name, "Paf");
+    assert_eq!(c2.agent.branch_name.as_deref(), Some("agent/paf"));
     assert_eq!(c2.base_branch, "main");
 
-    // Case-insensitive collision check: an active worker named "JACK" skips Jack and picks Groot.
-    let mut manual = c2.worker.clone();
+    // Case-insensitive collision check: an active agent named "JACK" skips Jack and picks Groot.
+    let mut manual = c2.agent.clone();
     manual.id = "manual-jack".into();
     manual.name = "JACK".into();
     manual.pid = 7777;
     manual.kitty_window_id = Some(999);
     manual.worktree_path = Some(tmp.path().join("fake-jack"));
-    store.upsert_worker(&manual).unwrap();
+    store.upsert_agent(&manual).unwrap();
 
     let c3 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             focus: false,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(c3.worker.name, "Groot");
-    assert_eq!(c3.worker.branch_name.as_deref(), Some("worker/groot"));
+    assert_eq!(c3.agent.name, "Groot");
+    assert_eq!(c3.agent.branch_name.as_deref(), Some("agent/groot"));
 
-    // Explicit name overrides auto-naming and uses worker/<slug>.
+    // Explicit name overrides auto-naming and uses agent/<slug>.
     let c4 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             name: Some("Custom Bot".into()),
             focus: false,
@@ -529,10 +529,10 @@ async fn create_worker_auto_names_fictional_characters_uses_worker_branch_and_co
         })
         .await
         .unwrap();
-    assert_eq!(c4.worker.name, "Custom Bot");
-    assert_eq!(c4.worker.branch_name.as_deref(), Some("worker/custom-bot"));
+    assert_eq!(c4.agent.name, "Custom Bot");
+    assert_eq!(c4.agent.branch_name.as_deref(), Some("agent/custom-bot"));
 
-    // Backend spawn requests receive the resolved worker names.
+    // Backend spawn requests receive the resolved agent names.
     let spawned = backend.spawned.lock().unwrap();
     assert_eq!(spawned[0].name.as_deref(), Some("Milou"));
     assert_eq!(spawned[1].name.as_deref(), Some("Paf"));
@@ -541,24 +541,24 @@ async fn create_worker_auto_names_fictional_characters_uses_worker_branch_and_co
 }
 
 #[tokio::test]
-async fn create_worker_reads_default_cli_and_model_live_from_sqlite() {
+async fn create_agent_reads_default_cli_and_model_live_from_sqlite() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let repo = projects_root.join("beta");
     init_real_repo(&repo);
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root.clone()], backend.clone());
 
     // Configure initial SQLite defaults: agy + gemini-4-neon-high.
     let mut cfg = AppConfig::defaults(tmp.path().join("daemon.db"), tmp.path().join("daemon.sock"));
     cfg.project_roots = vec![projects_root];
-    cfg.default_worker_cli = WorkerCli::Agy;
-    cfg.default_worker_model = Some("gemini-4-neon-high".into());
+    cfg.default_agent_cli = AgentCli::Agy;
+    cfg.default_agent_model = Some("gemini-4-neon-high".into());
     store.save_settings(&cfg).unwrap();
 
     let w1 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "beta".into(),
             cli: None,
             model: None,
@@ -567,21 +567,21 @@ async fn create_worker_reads_default_cli_and_model_live_from_sqlite() {
         })
         .await
         .unwrap();
-    assert_eq!(w1.cli, WorkerCli::Agy);
+    assert_eq!(w1.cli, AgentCli::Agy);
     assert_eq!(w1.model.as_deref(), Some("gemini-4-neon-high"));
     {
         let spawned = backend.spawned.lock().unwrap();
-        assert_eq!(spawned[0].cli, WorkerCli::Agy);
+        assert_eq!(spawned[0].cli, AgentCli::Agy);
         assert_eq!(spawned[0].model.as_deref(), Some("gemini-4-neon-high"));
     }
 
     // Update defaults live in SQLite without recreating DaemonRuntime.
-    cfg.default_worker_cli = WorkerCli::Omp;
-    cfg.default_worker_model = Some("anthropic/claude-opus-5-5".into());
+    cfg.default_agent_cli = AgentCli::Omp;
+    cfg.default_agent_model = Some("anthropic/claude-opus-5-5".into());
     store.save_settings(&cfg).unwrap();
 
     let w2 = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "beta".into(),
             cli: None,
             model: None,
@@ -590,32 +590,32 @@ async fn create_worker_reads_default_cli_and_model_live_from_sqlite() {
         })
         .await
         .unwrap();
-    assert_eq!(w2.cli, WorkerCli::Omp);
+    assert_eq!(w2.cli, AgentCli::Omp);
     assert_eq!(w2.model.as_deref(), Some("anthropic/claude-opus-5-5"));
     {
         let spawned = backend.spawned.lock().unwrap();
-        assert_eq!(spawned[1].cli, WorkerCli::Omp);
+        assert_eq!(spawned[1].cli, AgentCli::Omp);
         assert_eq!(spawned[1].model.as_deref(), Some("anthropic/claude-opus-5-5"));
     }
 }
 
 #[tokio::test]
-async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhausted() {
+async fn create_agent_auto_name_falls_back_to_numeric_suffix_when_list_exhausted() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let repo = projects_root.join("gamma");
     init_real_repo(&repo);
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend);
 
-    // Mark every curated default name as occupied by an active non-archived worker.
+    // Mark every curated default name as occupied by an active non-archived agent.
     let now = "2026-12-24T00:00:00Z".to_string();
-    for (idx, name) in hypersession_daemon::DEFAULT_WORKER_NAMES.iter().enumerate() {
+    for (idx, name) in hypersession_daemon::DEFAULT_AGENT_NAMES.iter().enumerate() {
         store
-            .upsert_worker(&hypersession_core::Worker {
+            .upsert_agent(&hypersession_core::Agent {
                 id: format!("occ-{idx}"),
-                cli: WorkerCli::Omp,
+                cli: AgentCli::Omp,
                 name: name.to_lowercase(),
                 adopted: false,
                 pid: 8000 + idx as u32,
@@ -626,9 +626,9 @@ async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhauste
                 transcript_path: None,
                 repo_path: repo.clone(),
                 worktree_path: Some(tmp.path().join(format!("fake-wt-{idx}"))),
-                branch_name: Some(format!("worker/occ-{idx}")),
+                branch_name: Some(format!("agent/occ-{idx}")),
                 model: None,
-                status: WorkerStatus::Idle,
+                status: AgentStatus::Idle,
                 last_summary: None,
                 needs_from_user: None,
                 pending_question: None,
@@ -641,7 +641,7 @@ async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhauste
     }
 
     let w = runtime
-        .create_worker(CreateWorkerParams {
+        .create_agent(CreateAgentParams {
             project: "gamma".into(),
             focus: false,
             ..Default::default()
@@ -649,11 +649,11 @@ async fn create_worker_auto_name_falls_back_to_numeric_suffix_when_list_exhauste
         .await
         .unwrap();
     assert_eq!(w.name, "Milou-2");
-    assert_eq!(w.branch_name.as_deref(), Some("worker/milou-2"));
+    assert_eq!(w.branch_name.as_deref(), Some("agent/milou-2"));
 }
 
 #[tokio::test]
-async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree() {
+async fn create_agent_can_spawn_directly_on_main_with_pool_and_without_worktree() {
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let proj_parent = projects_root.join("alpha");
@@ -666,16 +666,16 @@ async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree
     let wt1 = proj_parent.join("alpha-1");
     git(
         &main_repo,
-        &["worktree", "add", "-b", "worker/existing", &wt1.to_string_lossy()],
+        &["worktree", "add", "-b", "agent/existing", &wt1.to_string_lossy()],
     );
     let canonical_wt1 = std::fs::canonicalize(&wt1).unwrap();
 
-    let backend = Arc::new(FakeWorkerBackend::default().with_kitty_spawn());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, _store) = make_runtime(tmp.path(), vec![projects_root], backend);
 
     // 1. Pooled spawn with branch_name = "main" reuses main_repo even when a clean sibling exists.
     let c1 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             branch_name: Some("main".into()),
             focus: false,
@@ -683,16 +683,16 @@ async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree
         })
         .await
         .unwrap();
-    assert_eq!(c1.worker.worktree_path, None);
-    assert_eq!(c1.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(c1.agent.worktree_path, None);
+    assert_eq!(c1.agent.branch_name.as_deref(), Some("main"));
     assert_eq!(c1.base_branch, "main");
-    runtime.archive_worker(&c1.worker.id, false).await.unwrap();
+    runtime.archive_agent(&c1.agent.id, false).await.unwrap();
 
     // 2. When main is not checked out anywhere and all existing worktrees are occupied,
     //    spawning on main creates a new sibling slot (alpha-2) on existing main.
-    git(&canonical_main, &["checkout", "-b", "worker/other"]);
+    git(&canonical_main, &["checkout", "-b", "agent/other"]);
     let w_main_occ = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             use_worktree: Some(false),
             focus: false,
@@ -700,21 +700,21 @@ async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree
         })
         .await
         .unwrap();
-    assert_eq!(w_main_occ.worker.branch_name.as_deref(), Some("worker/other"));
+    assert_eq!(w_main_occ.agent.branch_name.as_deref(), Some("agent/other"));
 
     let w_wt1_occ = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
-            branch_name: Some("worker/existing".into()),
+            branch_name: Some("agent/existing".into()),
             focus: false,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(w_wt1_occ.worker.worktree_path, Some(canonical_wt1));
+    assert_eq!(w_wt1_occ.agent.worktree_path, Some(canonical_wt1));
 
     let c2 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             branch_name: Some("main".into()),
             focus: false,
@@ -723,18 +723,18 @@ async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree
         .await
         .unwrap();
     let expected_slot2 = canonical_parent.join("alpha-2");
-    assert_eq!(c2.worker.worktree_path, Some(expected_slot2.clone()));
-    assert_eq!(c2.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(c2.agent.worktree_path, Some(expected_slot2.clone()));
+    assert_eq!(c2.agent.branch_name.as_deref(), Some("main"));
     assert_eq!(
         git(&expected_slot2, &["branch", "--show-current"]).trim(),
         "main"
     );
 
     // 3. Remove slot 2 so main is free again, then test use_worktree = false + branch_name = "main".
-    runtime.archive_worker(&c2.worker.id, false).await.unwrap();
+    runtime.archive_agent(&c2.agent.id, false).await.unwrap();
     git(&canonical_main, &["worktree", "remove", &expected_slot2.to_string_lossy()]);
     let c3 = runtime
-        .create_worker_detailed(CreateWorkerParams {
+        .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
             use_worktree: Some(false),
             branch_name: Some("main".into()),
@@ -743,8 +743,8 @@ async fn create_worker_can_spawn_directly_on_main_with_pool_and_without_worktree
         })
         .await
         .unwrap();
-    assert_eq!(c3.worker.worktree_path, None);
-    assert_eq!(c3.worker.branch_name.as_deref(), Some("main"));
+    assert_eq!(c3.agent.worktree_path, None);
+    assert_eq!(c3.agent.branch_name.as_deref(), Some("main"));
     assert_eq!(c3.base_branch, "main");
     assert_eq!(
         git(&canonical_main, &["branch", "--show-current"]).trim(),

@@ -12,15 +12,15 @@ pub mod transcripts;
 pub mod transport;
 
 pub use adapters::{
-    CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
+    CliControlAction, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
     dispatch_omp, dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
-    KittyWorkerBackend, SpawnWorkerRequest, SpawnedWorkerHandle, WorkerBackend, WorkerContext,
-    WorkerLivenessReport, resolve_transcript_path,
+    KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, AgentBackend, AgentContext,
+    AgentLivenessReport, resolve_transcript_path,
 };
 pub use discovery::{
-    DescriptorSource, DiscoveredWorker, DiscoveryPaths, discover_workers,
+    DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,
 };
 pub use git::{
     AcquiredWorktree, DEFAULT_DIFF_MAX_BYTES, GitError, GitMetadata, WorktreeInfo,
@@ -32,8 +32,8 @@ pub use git::{
     worktree_base_name,
 };
 pub use hook::{
-    HookEnv, LockedWorkerDescriptor, agy_hook_stdout_json, find_enclosing_agy_process,
-    handle_agy_hook, parse_ask_question_payload, post_worker_event_sync,
+    HookEnv, LockedAgentDescriptor, agy_hook_stdout_json, find_enclosing_agy_process,
+    handle_agy_hook, parse_ask_question_payload, post_agent_event_sync,
     query_kitty_window_focused_sync,
 };
 pub use installer::{
@@ -51,7 +51,7 @@ pub use proc::{
 };
 pub use questions::{
     AnswerDeliveryMethod, AnswerQuestionResult, MatchedOption, answer_agy_question,
-    answer_omp_question, answer_worker_question_with_cli, is_other_option, match_question_option,
+    answer_omp_question, answer_agent_question_with_cli, is_other_option, match_question_option,
     screen_shows_question,
 };
 pub use skills::{

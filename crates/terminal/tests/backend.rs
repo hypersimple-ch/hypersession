@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, Worker, WorkerCli, WorkerStatus};
+use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, Agent, AgentCli, AgentStatus};
 use hypersession_terminal::{
     AnswerDeliveryMethod, CliControlAction, DiscoveryPaths, KittyForegroundProcess,
-    KittyWindowInfo, KittyWorkerBackend, OmpIpcRequest, OmpIpcResponse, SpawnWorkerRequest,
-    TerminalTransport, TransportError, WorkerBackend, WorkerContext,
+    KittyWindowInfo, KittyAgentBackend, OmpIpcRequest, OmpIpcResponse, SpawnAgentRequest,
+    TerminalTransport, TransportError, AgentBackend, AgentContext,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,8 +158,8 @@ impl TerminalTransport for RecordingTransport {
     }
 }
 
-fn sample_worker(id: &str, cli: WorkerCli, pid: u32, socket: Option<&str>, wid: Option<u64>) -> Worker {
-    Worker {
+fn sample_agent(id: &str, cli: AgentCli, pid: u32, socket: Option<&str>, wid: Option<u64>) -> Agent {
+    Agent {
         id: id.to_string(),
         cli,
         name: id.to_string(),
@@ -174,7 +174,7 @@ fn sample_worker(id: &str, cli: WorkerCli, pid: u32, socket: Option<&str>, wid: 
         worktree_path: None,
         branch_name: None,
         model: None,
-        status: WorkerStatus::Idle,
+        status: AgentStatus::Idle,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -206,10 +206,10 @@ fn sample_window(socket: &str, window_id: u64, pid: u32, focused: bool) -> Kitty
 #[tokio::test]
 async fn dispatch_cancel_and_control_route_by_cli() {
     let transport = RecordingTransport::with_omp_ipc();
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
 
-    let omp = sample_worker("omp-1", WorkerCli::Omp, 100, Some("unix:/tmp/k"), Some(1));
-    let agy = sample_worker("agy-1", WorkerCli::Agy, 200, Some("unix:/tmp/k"), Some(2));
+    let omp = sample_agent("omp-1", AgentCli::Omp, 100, Some("unix:/tmp/k"), Some(1));
+    let agy = sample_agent("agy-1", AgentCli::Agy, 200, Some("unix:/tmp/k"), Some(2));
 
     backend.dispatch(&omp, "hello omp", DispatchMode::Steer).await.unwrap();
     backend.dispatch(&agy, "hello agy", DispatchMode::Interrupt).await.unwrap();
@@ -282,7 +282,7 @@ async fn dispatch_cancel_and_control_route_by_cli() {
 }
 
 #[tokio::test]
-async fn spawn_worker_builds_cli_command_and_extracts_foreground_pid() {
+async fn spawn_agent_builds_cli_command_and_extracts_foreground_pid() {
     let transport = Arc::new(RecordingTransport::default());
     *transport.sockets.lock().unwrap() = vec!["unix:/tmp/kitty-1".to_string()];
     let mut win = sample_window("unix:/tmp/kitty-1", 42, 500, false);
@@ -293,12 +293,12 @@ async fn spawn_worker_builds_cli_command_and_extracts_foreground_pid() {
     });
     *transport.windows.lock().unwrap() = vec![win];
 
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
     let handle = backend
-        .spawn_worker(&SpawnWorkerRequest {
-            cli: WorkerCli::Agy,
+        .spawn_agent(&SpawnAgentRequest {
+            cli: AgentCli::Agy,
             cwd: PathBuf::from("/tmp/repo"),
-            name: Some("worker-a".to_string()),
+            name: Some("agent-a".to_string()),
             model: Some("gemini-4-neon-high".to_string()),
             prompt: Some("fix tests".to_string()),
         })
@@ -315,7 +315,7 @@ async fn spawn_worker_builds_cli_command_and_extracts_foreground_pid() {
         Call::LaunchTab {
             socket: "unix:/tmp/kitty-1".to_string(),
             cwd: PathBuf::from("/tmp/repo"),
-            title: Some("worker-a".to_string()),
+            title: Some("agent-a".to_string()),
             cmd: vec![
                 "agy".to_string(),
                 "--model".to_string(),
@@ -328,18 +328,18 @@ async fn spawn_worker_builds_cli_command_and_extracts_foreground_pid() {
 }
 
 #[tokio::test]
-async fn list_models_queries_only_live_omp_workers() {
+async fn list_models_queries_only_live_omp_agents() {
     let transport = RecordingTransport::with_omp_ipc();
     *transport.omp_models.lock().unwrap() = vec!["custom/model-a".to_string()];
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
 
-    let workers = vec![
-        sample_worker("omp-live", WorkerCli::Omp, 111, Some("unix:/tmp/k"), Some(1)),
-        sample_worker("omp-no-pid", WorkerCli::Omp, 0, Some("unix:/tmp/k"), Some(2)),
-        sample_worker("agy-live", WorkerCli::Agy, 222, Some("unix:/tmp/k"), Some(3)),
+    let agents = vec![
+        sample_agent("omp-live", AgentCli::Omp, 111, Some("unix:/tmp/k"), Some(1)),
+        sample_agent("omp-no-pid", AgentCli::Omp, 0, Some("unix:/tmp/k"), Some(2)),
+        sample_agent("agy-live", AgentCli::Agy, 222, Some("unix:/tmp/k"), Some(3)),
     ];
 
-    let models = backend.list_models(&workers).await.unwrap();
+    let models = backend.list_models(&agents).await.unwrap();
     assert_eq!(models, vec!["custom/model-a".to_string()]);
     assert_eq!(
         transport.take_calls(),
@@ -351,21 +351,21 @@ async fn list_models_queries_only_live_omp_workers() {
 }
 
 #[tokio::test]
-async fn present_worker_and_focus_check_handle_non_kitty_workers() {
+async fn present_agent_and_focus_check_handle_non_kitty_agents() {
     let transport = Arc::new(RecordingTransport::default());
     *transport.windows.lock().unwrap() = vec![sample_window("unix:/tmp/k", 7, 100, true)];
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
 
-    let kitty_worker = sample_worker("k-1", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(7));
-    let non_kitty_worker = sample_worker("nk-1", WorkerCli::Omp, 200, None, None);
+    let kitty_agent = sample_agent("k-1", AgentCli::Agy, 100, Some("unix:/tmp/k"), Some(7));
+    let non_kitty_agent = sample_agent("nk-1", AgentCli::Omp, 200, None, None);
 
-    backend.present_worker(&non_kitty_worker).await.unwrap();
+    backend.present_agent(&non_kitty_agent).await.unwrap();
     assert!(transport.take_calls().is_empty());
 
-    assert_eq!(backend.is_worker_focused(&non_kitty_worker).await, None);
-    assert_eq!(backend.is_worker_focused(&kitty_worker).await, Some(true));
+    assert_eq!(backend.is_agent_focused(&non_kitty_agent).await, None);
+    assert_eq!(backend.is_agent_focused(&kitty_agent).await, Some(true));
 
-    backend.present_worker(&kitty_worker).await.unwrap();
+    backend.present_agent(&kitty_agent).await.unwrap();
     assert_eq!(
         transport.take_calls(),
         vec![Call::FocusWindow {
@@ -379,13 +379,13 @@ async fn present_worker_and_focus_check_handle_non_kitty_workers() {
 async fn read_context_falls_back_to_screen_text() {
     let transport = Arc::new(RecordingTransport::default());
     *transport.screen_text.lock().unwrap() = "hello screen".to_string();
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
 
-    let worker = sample_worker("agy-1", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(3));
-    let ctx = backend.read_context(&worker, 5).await.unwrap();
+    let agent = sample_agent("agy-1", AgentCli::Agy, 100, Some("unix:/tmp/k"), Some(3));
+    let ctx = backend.read_context(&agent, 5).await.unwrap();
     assert_eq!(
         ctx,
-        WorkerContext::ScreenText {
+        AgentContext::ScreenText {
             text: "hello screen".to_string(),
         }
     );
@@ -403,9 +403,9 @@ async fn read_context_falls_back_to_screen_text() {
 async fn answer_question_delivers_via_kitty_adapter() {
     let transport = Arc::new(RecordingTransport::default());
     *transport.screen_text.lock().unwrap() = "Working...".to_string();
-    let backend = KittyWorkerBackend::new(transport.clone(), DiscoveryPaths::default_paths());
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths());
 
-    let worker = sample_worker("agy-q", WorkerCli::Agy, 100, Some("unix:/tmp/k"), Some(9));
+    let agent = sample_agent("agy-q", AgentCli::Agy, 100, Some("unix:/tmp/k"), Some(9));
     let q = PendingQuestion {
         request_id: "r1".into(),
         question: "Pick one".into(),
@@ -428,7 +428,7 @@ async fn answer_question_delivers_via_kitty_adapter() {
         created_at: "2026-01-01T00:00:00Z".into(),
     };
 
-    let result = backend.answer_question(&worker, &q, "Beta").await.unwrap();
+    let result = backend.answer_question(&agent, &q, "Beta").await.unwrap();
     assert_eq!(result.delivery_method, AnswerDeliveryMethod::OptionKeypress);
 }
 
@@ -441,7 +441,7 @@ async fn discover_for_reconcile_reports_closed_kitty_windows() {
     std::fs::write(pid_dir.join("stat"), "1234 (agy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99999\n").unwrap();
 
     let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("hs_workers"),
+        hypersession_agents_dir: tmp.path().join("hs_agents"),
         session_bridge_dir: tmp.path().join("omp_bridge"),
         proc_root,
     };
@@ -451,28 +451,28 @@ async fn discover_for_reconcile_reports_closed_kitty_windows() {
     // Socket reachable, but window 55 is NOT in list_windows.
     *transport.windows.lock().unwrap() = vec![];
 
-    let backend = KittyWorkerBackend::new(transport, paths);
-    let mut existing = sample_worker("w-closed", WorkerCli::Agy, 1234, Some("unix:/tmp/k"), Some(55));
+    let backend = KittyAgentBackend::new(transport, paths);
+    let mut existing = sample_agent("w-closed", AgentCli::Agy, 1234, Some("unix:/tmp/k"), Some(55));
     existing.proc_start_time = Some(99999);
 
     let report = backend.discover_for_reconcile(&[existing]).await.unwrap();
     assert!(report.discovered.is_empty());
-    assert_eq!(report.dead_worker_ids, vec!["w-closed".to_string()]);
+    assert_eq!(report.dead_agent_ids, vec!["w-closed".to_string()]);
 }
 
 #[tokio::test]
-async fn close_worker_closes_kitty_window_when_present_and_noops_otherwise() {
+async fn close_agent_closes_kitty_window_when_present_and_noops_otherwise() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = DiscoveryPaths {
-        hypersession_workers_dir: tmp.path().join("hs_workers"),
+        hypersession_agents_dir: tmp.path().join("hs_agents"),
         session_bridge_dir: tmp.path().join("omp_bridge"),
         proc_root: tmp.path().join("proc"),
     };
     let transport = Arc::new(RecordingTransport::default());
-    let backend = KittyWorkerBackend::new(transport.clone(), paths);
+    let backend = KittyAgentBackend::new(transport.clone(), paths);
 
-    let with_kitty = sample_worker("w-kitty", WorkerCli::Agy, 1111, Some("unix:/tmp/k"), Some(77));
-    backend.close_worker(&with_kitty).await.unwrap();
+    let with_kitty = sample_agent("w-kitty", AgentCli::Agy, 1111, Some("unix:/tmp/k"), Some(77));
+    backend.close_agent(&with_kitty).await.unwrap();
     assert_eq!(
         transport.take_calls(),
         vec![Call::CloseWindow {
@@ -481,13 +481,13 @@ async fn close_worker_closes_kitty_window_when_present_and_noops_otherwise() {
         }]
     );
 
-    let without_kitty = sample_worker("w-headless", WorkerCli::Omp, 2222, None, None);
-    backend.close_worker(&without_kitty).await.unwrap();
+    let without_kitty = sample_agent("w-headless", AgentCli::Omp, 2222, None, None);
+    backend.close_agent(&without_kitty).await.unwrap();
     assert!(transport.take_calls().is_empty());
 }
 
 #[tokio::test]
-async fn spawn_worker_auto_trusts_agy_workspace_only() {
+async fn spawn_agent_auto_trusts_agy_workspace_only() {
     let tmp = tempfile::tempdir().unwrap();
     let agy_settings = tmp.path().join("settings.json");
     let agy_cwd = tmp.path().join("wt-agy");
@@ -498,15 +498,15 @@ async fn spawn_worker_auto_trusts_agy_workspace_only() {
     let transport = Arc::new(RecordingTransport::default());
     *transport.sockets.lock().unwrap() = vec!["unix:/tmp/k".to_string()];
 
-    let backend = KittyWorkerBackend::new(transport, DiscoveryPaths::default_paths())
+    let backend = KittyAgentBackend::new(transport, DiscoveryPaths::default_paths())
         .with_agy_settings_path(Some(agy_settings.clone()));
 
     // Spawning omp must not create/modify AGY settings.json
     backend
-        .spawn_worker(&SpawnWorkerRequest {
-            cli: WorkerCli::Omp,
+        .spawn_agent(&SpawnAgentRequest {
+            cli: AgentCli::Omp,
             cwd: omp_cwd,
-            name: Some("omp-worker".into()),
+            name: Some("omp-agent".into()),
             model: None,
             prompt: None,
         })
@@ -516,10 +516,10 @@ async fn spawn_worker_auto_trusts_agy_workspace_only() {
 
     // Spawning agy adds cwd to trustedWorkspaces
     backend
-        .spawn_worker(&SpawnWorkerRequest {
-            cli: WorkerCli::Agy,
+        .spawn_agent(&SpawnAgentRequest {
+            cli: AgentCli::Agy,
             cwd: agy_cwd.clone(),
-            name: Some("agy-worker".into()),
+            name: Some("agy-agent".into()),
             model: Some("gemini-pro-orchestrator-neon".into()),
             prompt: None,
         })

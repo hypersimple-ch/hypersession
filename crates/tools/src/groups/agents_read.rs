@@ -2,19 +2,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hypersession_core::ToolSpec;
-use hypersession_daemon::{DaemonRuntime, WorkerContext};
+use hypersession_daemon::{DaemonRuntime, AgentContext};
 use serde_json::{Value, json};
 
-use crate::groups::helpers::{compact_worker_json, opt_str, resolve_optional_worker_id};
+use crate::groups::helpers::{compact_agent_json, opt_str, resolve_optional_agent_id};
 use crate::{Tool, ToolContext};
 
-pub const GROUP_WORKERS_READ: &str = "workers.read";
+pub const GROUP_AGENTS_READ: &str = "agents.read";
 pub const MAX_CONTEXT_ENTRY_CHARS: usize = 600;
 pub const MAX_CONTEXT_TOTAL_CHARS: usize = 4_000;
 
 pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(ListWorkersTool {
+        Arc::new(ListAgentsTool {
             runtime: runtime.clone(),
         }),
         Arc::new(ListProjectsTool {
@@ -23,25 +23,25 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(ListModelsTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(ReadWorkerContextTool { runtime }),
+        Arc::new(ReadAgentContextTool { runtime }),
     ]
 }
 
-struct ListWorkersTool {
+struct ListAgentsTool {
     runtime: Arc<DaemonRuntime>,
 }
 
 #[async_trait]
-impl Tool for ListWorkersTool {
+impl Tool for ListAgentsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "list_workers".to_string(),
-            group: GROUP_WORKERS_READ.to_string(),
-            description: "List active (or all) Workers with status, branch, Focus, summary, and needsFromUser.".to_string(),
+            name: "list_agents".to_string(),
+            group: GROUP_AGENTS_READ.to_string(),
+            description: "List active (or all) Agents with status, branch, Focus, summary, and needsFromUser.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "includeArchived": { "type": "boolean", "description": "Include archived Workers." }
+                    "includeArchived": { "type": "boolean", "description": "Include archived Agents." }
                 },
                 "required": []
             }),
@@ -53,20 +53,20 @@ impl Tool for ListWorkersTool {
             .get("includeArchived")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let workers = self
+        let agents = self
             .runtime
             .store()
-            .list_workers(include_archived)
+            .list_agents(include_archived)
             .map_err(|e| e.to_string())?;
         let focused = self
             .runtime
             .store()
             .get_focus()
             .map_err(|e| e.to_string())?;
-        let compact_workers: Vec<Value> = workers.iter().map(compact_worker_json).collect();
+        let compact_agents: Vec<Value> = agents.iter().map(compact_agent_json).collect();
         Ok(json!({
-            "focusedWorkerId": focused,
-            "workers": compact_workers,
+            "focusedAgentId": focused,
+            "agents": compact_agents,
         }))
     }
 }
@@ -80,8 +80,8 @@ impl Tool for ListProjectsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_projects".to_string(),
-            group: GROUP_WORKERS_READ.to_string(),
-            description: "List configured local git repos available for spawning Workers."
+            group: GROUP_AGENTS_READ.to_string(),
+            description: "List configured local git repos available for spawning Agents."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -109,8 +109,8 @@ impl Tool for ListModelsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_models".to_string(),
-            group: GROUP_WORKERS_READ.to_string(),
-            description: "List available models for agy or omp Workers.".to_string(),
+            group: GROUP_AGENTS_READ.to_string(),
+            description: "List available models for agy or omp Agents.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -141,21 +141,21 @@ impl Tool for ListModelsTool {
     }
 }
 
-struct ReadWorkerContextTool {
+struct ReadAgentContextTool {
     runtime: Arc<DaemonRuntime>,
 }
 
 #[async_trait]
-impl Tool for ReadWorkerContextTool {
+impl Tool for ReadAgentContextTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "read_worker_context".to_string(),
-            group: GROUP_WORKERS_READ.to_string(),
-            description: "Read recent transcript messages and tool calls for a Worker.".to_string(),
+            name: "read_agent_context".to_string(),
+            group: GROUP_AGENTS_READ.to_string(),
+            description: "Read recent transcript messages and tool calls for an Agent.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "agent": { "type": "string", "description": "Target Agent id or name (defaults to Focus)." },
                     "limit": { "type": "number", "description": "Number of entries to read (default 15, max 50)." }
                 },
                 "required": []
@@ -164,7 +164,7 @@ impl Tool for ReadWorkerContextTool {
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -172,11 +172,11 @@ impl Tool for ReadWorkerContextTool {
             .clamp(1, 50) as usize;
         let ctx = self
             .runtime
-            .read_worker_context(worker_id.as_deref(), limit)
+            .read_agent_context(agent_id.as_deref(), limit)
             .await
             .map_err(|e| e.to_string())?;
         match ctx {
-            WorkerContext::Transcript { entries, .. } => {
+            AgentContext::Transcript { entries, .. } => {
                 let mut total_chars = 0usize;
                 let mut truncated = false;
                 let mut kept_rev = Vec::new();
@@ -214,7 +214,7 @@ impl Tool for ReadWorkerContextTool {
                 }
                 Ok(out)
             }
-            WorkerContext::ScreenText { text } => {
+            AgentContext::ScreenText { text } => {
                 const TRUNCATION_PREFIX: &str = "… [truncated]\n";
                 let char_count = text.chars().count();
                 if char_count > MAX_CONTEXT_TOTAL_CHARS {

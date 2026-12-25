@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, FrontendCommand, FrontendOutcome,
-    OrchestratorRole, RuntimeFrontend, Store, Worker, WorkerCli, WorkerStatus,
+    OrchestratorRole, RuntimeFrontend, Store, Agent, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::OrchestratorController;
 use hypersession_terminal::DiscoveryPaths;
-use hypersession_tools::{GROUP_ATTENTION, GROUP_WORKERS_READ, builtin_tool_registry};
+use hypersession_tools::{GROUP_ATTENTION, GROUP_AGENTS_READ, builtin_tool_registry};
 
 mod support;
 
@@ -18,7 +18,7 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let transport = Arc::new(support::NoopTransport);
     let paths = DiscoveryPaths {
-        hypersession_workers_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-ctrl"),
+        hypersession_agents_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-ctrl"),
         session_bridge_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-ctrl-omp"),
         proc_root: PathBuf::from("/proc"),
     };
@@ -31,10 +31,10 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     (runtime, store)
 }
 
-fn sample_worker(id: &str, name: &str) -> Worker {
-    Worker {
+fn sample_agent(id: &str, name: &str) -> Agent {
+    Agent {
         id: id.to_string(),
-        cli: WorkerCli::Omp,
+        cli: AgentCli::Omp,
         name: name.to_string(),
         adopted: false,
         pid: 4242,
@@ -47,7 +47,7 @@ fn sample_worker(id: &str, name: &str) -> Worker {
         worktree_path: None,
         branch_name: Some("main".to_string()),
         model: None,
-        status: WorkerStatus::Running,
+        status: AgentStatus::Running,
         last_summary: Some("Working".to_string()),
         needs_from_user: None,
         pending_question: None,
@@ -64,13 +64,13 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime.clone(), registry.clone());
 
-    let w = sample_worker("w1", "Auth");
-    store.upsert_worker(&w).unwrap();
+    let w = sample_agent("w1", "Auth");
+    store.upsert_agent(&w).unwrap();
     store
         .upsert_attention(&AttentionItem {
             id: "a1".to_string(),
-            worker_id: "w1".to_string(),
-            worker_name: "Auth".to_string(),
+            agent_id: "w1".to_string(),
+            agent_name: "Auth".to_string(),
             reason: AttentionReason::NeedsInput,
             summary: "Need approval".to_string(),
             needs_from_user: Some("OK?".to_string()),
@@ -81,7 +81,7 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     runtime.append_streaming_delta(OrchestratorRole::Assistant, Some("s1"), "On it");
 
     let snap = controller.snapshot();
-    assert_eq!(snap.workers.len(), 1);
+    assert_eq!(snap.agents.len(), 1);
     assert_eq!(snap.attention.len(), 1);
     assert_eq!(snap.tools.len(), 13);
     assert!(snap.tools.iter().all(|t| t.enabled));
@@ -98,7 +98,7 @@ async fn controller_executes_tool_toggles_and_notifies_subscribers() {
 
     controller
         .execute(FrontendCommand::SetToolEnabled {
-            name: "list_workers".to_string(),
+            name: "list_agents".to_string(),
             enabled: false,
         })
         .await
@@ -110,13 +110,13 @@ async fn controller_executes_tool_toggles_and_notifies_subscribers() {
         .unwrap();
 
     let snap = controller.snapshot();
-    let list_workers = snap
+    let list_agents = snap
         .tools
         .iter()
-        .find(|t| t.name == "list_workers")
-        .expect("list_workers summary");
-    assert!(!list_workers.enabled);
-    assert!(!registry.is_tool_enabled("list_workers"));
+        .find(|t| t.name == "list_agents")
+        .expect("list_agents summary");
+    assert!(!list_agents.enabled);
+    assert!(!registry.is_tool_enabled("list_agents"));
 
     controller
         .execute(FrontendCommand::SetToolGroupEnabled {
@@ -126,7 +126,7 @@ async fn controller_executes_tool_toggles_and_notifies_subscribers() {
         .await
         .unwrap();
     assert!(!registry.is_group_enabled(GROUP_ATTENTION));
-    assert!(registry.is_group_enabled(GROUP_WORKERS_READ));
+    assert!(registry.is_group_enabled(GROUP_AGENTS_READ));
 
     let err = controller
         .execute(FrontendCommand::SetToolEnabled {
@@ -144,13 +144,13 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime, registry);
 
-    let w = sample_worker("w1", "Nav");
-    store.upsert_worker(&w).unwrap();
+    let w = sample_agent("w1", "Nav");
+    store.upsert_agent(&w).unwrap();
     store
         .upsert_attention(&AttentionItem {
             id: "a1".to_string(),
-            worker_id: "w1".to_string(),
-            worker_name: "Nav".to_string(),
+            agent_id: "w1".to_string(),
+            agent_name: "Nav".to_string(),
             reason: AttentionReason::Completed,
             summary: "Done".to_string(),
             needs_from_user: None,
@@ -170,12 +170,12 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
 
     controller
         .execute(FrontendCommand::SwitchFocus {
-            worker_id: "w1".to_string(),
+            agent_id: "w1".to_string(),
         })
         .await
         .unwrap();
     assert_eq!(
-        controller.snapshot().status.focused_worker_id.as_deref(),
+        controller.snapshot().status.focused_agent_id.as_deref(),
         Some("w1")
     );
     assert!(controller.snapshot().attention.is_empty());
@@ -183,8 +183,8 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
     store
         .upsert_attention(&AttentionItem {
             id: "a2".to_string(),
-            worker_id: "w1".to_string(),
-            worker_name: "Nav".to_string(),
+            agent_id: "w1".to_string(),
+            agent_name: "Nav".to_string(),
             reason: AttentionReason::NeedsInput,
             summary: "Question".to_string(),
             needs_from_user: Some("Yes or no?".to_string()),
@@ -195,7 +195,7 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
 
     let ack = controller
         .execute(FrontendCommand::AcknowledgeAttention {
-            worker_id: "w1".to_string(),
+            agent_id: "w1".to_string(),
         })
         .await
         .unwrap();
@@ -259,8 +259,8 @@ async fn controller_loads_and_saves_settings_in_sqlite() {
     assert_eq!(config.socket_path, sock_path);
 
     // Save updated settings and reload.
-    config.default_worker_cli = WorkerCli::Agy;
-    config.default_worker_model = Some("gemini-4-neon-high".into());
+    config.default_agent_cli = AgentCli::Agy;
+    config.default_agent_model = Some("gemini-4-neon-high".into());
     config.gemini_api_key = Some("sk-gem-test".into());
     let saved = controller
         .execute(FrontendCommand::SaveSettings {
@@ -277,7 +277,7 @@ async fn controller_loads_and_saves_settings_in_sqlite() {
     let FrontendOutcome::SettingsLoaded { config: got } = reloaded else {
         panic!("expected SettingsLoaded, got {reloaded:?}");
     };
-    assert_eq!(got.default_worker_cli, WorkerCli::Agy);
-    assert_eq!(got.default_worker_model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(got.default_agent_cli, AgentCli::Agy);
+    assert_eq!(got.default_agent_model.as_deref(), Some("gemini-4-neon-high"));
     assert_eq!(got.gemini_api_key.as_deref(), Some("sk-gem-test"));
 }

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, Store, TurnBoundaryDecision, WorkerCli, WorkerStatus,
+    AppConfig, AttentionItem, AttentionReason, Store, TurnBoundaryDecision, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
-use hypersession_terminal::{DescriptorSource, DiscoveredWorker};
-use support::FakeWorkerBackend;
+use hypersession_terminal::{DescriptorSource, DiscoveredAgent};
+use support::FakeAgentBackend;
 
 #[tokio::test]
 async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
@@ -17,34 +17,34 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
     let db = dir.path().join("daemon.db");
     let sock = dir.path().join("daemon.sock");
 
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     *backend.discovered.lock().unwrap() = vec![
-        DiscoveredWorker {
-            cli: WorkerCli::Omp,
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
             pid: 2001,
             proc_start_time: Some(1111),
-            name: "worker-one".into(),
+            name: "agent-one".into(),
             cwd: PathBuf::from("/tmp/one"),
             kitty_socket: Some("unix:/tmp/k1".into()),
             kitty_window_id: Some(10),
             kitty_focused: Some(false),
             ipc_socket: None,
             session_id: None,
-            status: WorkerStatus::Running,
+            status: AgentStatus::Running,
             source: DescriptorSource::Hypersession,
         },
-        DiscoveredWorker {
-            cli: WorkerCli::Agy,
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
             pid: 2002,
             proc_start_time: Some(2222),
-            name: "WorkerTwo".into(),
+            name: "AgentTwo".into(),
             cwd: PathBuf::from("/tmp/two"),
             kitty_socket: Some("unix:/tmp/k1".into()),
             kitty_window_id: Some(20),
             kitty_focused: Some(true),
             ipc_socket: None,
             session_id: Some("conv-2".into()),
-            status: WorkerStatus::NeedsInput,
+            status: AgentStatus::NeedsInput,
             source: DescriptorSource::SessionBridge,
         },
     ];
@@ -63,26 +63,26 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
         backend.clone(),
     ));
 
-    // Initial reconciliation adopts both live workers.
-    let rep1 = runtime.reconcile_workers().await.unwrap();
+    // Initial reconciliation adopts both live agents.
+    let rep1 = runtime.reconcile_agents().await.unwrap();
     assert_eq!(rep1.adopted.len(), 2);
     assert!(rep1.archived.is_empty());
 
-    let workers = store.list_workers(false).unwrap();
-    assert_eq!(workers.len(), 2);
-    let w1 = workers.iter().find(|w| w.cli == WorkerCli::Omp).unwrap().clone();
-    let w2 = workers.iter().find(|w| w.cli == WorkerCli::Agy).unwrap().clone();
-    assert_eq!(w1.name, "worker-one");
-    assert_eq!(w1.status, WorkerStatus::Running);
-    assert_eq!(w2.name, "WorkerTwo");
-    assert_eq!(w2.status, WorkerStatus::NeedsInput);
+    let agents = store.list_agents(false).unwrap();
+    assert_eq!(agents.len(), 2);
+    let w1 = agents.iter().find(|w| w.cli == AgentCli::Omp).unwrap().clone();
+    let w2 = agents.iter().find(|w| w.cli == AgentCli::Agy).unwrap().clone();
+    assert_eq!(w1.name, "agent-one");
+    assert_eq!(w1.status, AgentStatus::Running);
+    assert_eq!(w2.name, "AgentTwo");
+    assert_eq!(w2.status, AgentStatus::NeedsInput);
 
     // Queue attention for w1 and shift Focus to w1.
     store
         .upsert_attention(&AttentionItem {
             id: "att-1".into(),
-            worker_id: w1.id.clone(),
-            worker_name: w1.name.clone(),
+            agent_id: w1.id.clone(),
+            agent_name: w1.name.clone(),
             reason: AttentionReason::NeedsInput,
             summary: "Need approval".into(),
             needs_from_user: None,
@@ -95,29 +95,29 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(
-        *backend.presented_worker_ids.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec![w1.id.clone()]
     );
 
     // Reconcile reports w2 dead -> w2 archived; Focus stays on w1.
     backend.discovered.lock().unwrap().retain(|d| d.pid != 2002);
-    *backend.dead_worker_ids.lock().unwrap() = vec![w2.id.clone()];
-    let rep2 = runtime.reconcile_workers().await.unwrap();
+    *backend.dead_agent_ids.lock().unwrap() = vec![w2.id.clone()];
+    let rep2 = runtime.reconcile_agents().await.unwrap();
     assert_eq!(rep2.archived, vec![w2.id.clone()]);
     assert_eq!(
-        store.get_worker(&w2.id).unwrap().unwrap().status,
-        WorkerStatus::Archived
+        store.get_agent(&w2.id).unwrap().unwrap().status,
+        AgentStatus::Archived
     );
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
 }
 
 #[tokio::test]
-async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
+async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("daemon.db");
     let sock = dir.path().join("daemon.sock");
 
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let mut env = std::collections::HashMap::new();
     env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
     env.insert(
@@ -134,14 +134,14 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
     let mut rev_rx = runtime.subscribe();
     let rev_before = *rev_rx.borrow();
 
-    // Non-Kitty worker: kitty_socket = None, kitty_window_id = None.
-    let worker = support::sample_worker("headless-1", WorkerCli::Omp, 9001);
-    store.upsert_worker(&worker).unwrap();
+    // Non-Kitty agent: kitty_socket = None, kitty_window_id = None.
+    let agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    store.upsert_agent(&agent).unwrap();
     store
         .upsert_attention(&AttentionItem {
             id: "att-nk-1".into(),
-            worker_id: worker.id.clone(),
-            worker_name: worker.name.clone(),
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
             reason: AttentionReason::Completed,
             summary: "Finished cleanly".into(),
             needs_from_user: None,
@@ -150,12 +150,12 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
         })
         .unwrap();
 
-    // switch_focus persists Focus, clears Attention Queue, notifies subscribers, calls present_worker.
-    runtime.switch_focus(&worker.id).await.unwrap();
+    // switch_focus persists Focus, clears Attention Queue, notifies subscribers, calls present_agent.
+    runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(
-        *backend.presented_worker_ids.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
     );
     rev_rx.changed().await.unwrap();
@@ -164,12 +164,12 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
     // Clear Focus, re-enqueue attention, and verify Turn Boundary ConfirmNext keeps Focus unchanged
     // until switch_focus is explicitly called after confirmation.
     store.set_focus(None).unwrap();
-    backend.presented_worker_ids.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     store
         .upsert_attention(&AttentionItem {
             id: "att-nk-2".into(),
-            worker_id: worker.id.clone(),
-            worker_name: worker.name.clone(),
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
             reason: AttentionReason::NeedsInput,
             summary: "Needs answer".into(),
             needs_from_user: Some("Pick option A or B".into()),
@@ -183,14 +183,14 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
     assert!(prompt.is_some());
     assert!(store.get_focus().unwrap().is_none());
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(backend.presented_worker_ids.lock().unwrap().is_empty());
+    assert!(backend.presented_agent_ids.lock().unwrap().is_empty());
 
-    // After confirmation, switch_focus shifts Focus, clears the queue, and presents the worker.
-    runtime.switch_focus(&worker.id).await.unwrap();
+    // After confirmation, switch_focus shifts Focus, clears the queue, and presents the agent.
+    runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(
-        *backend.presented_worker_ids.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
     );
 }
@@ -226,39 +226,39 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
     run_git(&main_repo, &["add", "README.md"]);
     run_git(&main_repo, &["commit", "-m", "init"]);
     let wt_str = linked_wt.to_string_lossy().into_owned();
-    run_git(&main_repo, &["worktree", "add", "-b", "worker/feat-1", &wt_str]);
+    run_git(&main_repo, &["worktree", "add", "-b", "agent/feat-1", &wt_str]);
 
     let canonical_main = std::fs::canonicalize(&main_repo).unwrap();
     let canonical_wt = std::fs::canonicalize(&linked_wt).unwrap();
 
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     *backend.discovered.lock().unwrap() = vec![
-        DiscoveredWorker {
-            cli: WorkerCli::Omp,
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
             pid: 3001,
             proc_start_time: Some(3333),
-            name: "wt-worker".into(),
+            name: "wt-agent".into(),
             cwd: linked_wt.clone(),
             kitty_socket: Some("unix:/tmp/k1".into()),
             kitty_window_id: Some(31),
             kitty_focused: Some(false),
             ipc_socket: None,
             session_id: None,
-            status: WorkerStatus::Idle,
+            status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
-        DiscoveredWorker {
-            cli: WorkerCli::Agy,
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
             pid: 3002,
             proc_start_time: Some(4444),
-            name: "main-worker".into(),
+            name: "main-agent".into(),
             cwd: main_repo.clone(),
             kitty_socket: Some("unix:/tmp/k1".into()),
             kitty_window_id: Some(32),
             kitty_focused: Some(true),
             ipc_socket: None,
             session_id: Some("conv-main".into()),
-            status: WorkerStatus::Idle,
+            status: AgentStatus::Idle,
             source: DescriptorSource::SessionBridge,
         },
     ];
@@ -273,28 +273,28 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
     let store = Arc::new(Store::open(&db).unwrap());
     let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend);
 
-    let report = runtime.reconcile_workers().await.unwrap();
+    let report = runtime.reconcile_agents().await.unwrap();
     assert_eq!(report.adopted.len(), 2);
 
-    let workers = store.list_workers(false).unwrap();
-    let wt_worker = workers.iter().find(|w| w.pid == 3001).unwrap();
-    assert_eq!(wt_worker.repo_path, canonical_main);
-    assert_eq!(wt_worker.worktree_path, Some(canonical_wt));
-    assert_eq!(wt_worker.branch_name.as_deref(), Some("worker/feat-1"));
+    let agents = store.list_agents(false).unwrap();
+    let wt_agent = agents.iter().find(|w| w.pid == 3001).unwrap();
+    assert_eq!(wt_agent.repo_path, canonical_main);
+    assert_eq!(wt_agent.worktree_path, Some(canonical_wt));
+    assert_eq!(wt_agent.branch_name.as_deref(), Some("agent/feat-1"));
 
-    let main_worker = workers.iter().find(|w| w.pid == 3002).unwrap();
-    assert_eq!(main_worker.repo_path, canonical_main);
-    assert_eq!(main_worker.worktree_path, None);
-    assert_eq!(main_worker.branch_name.as_deref(), Some("main"));
+    let main_agent = agents.iter().find(|w| w.pid == 3002).unwrap();
+    assert_eq!(main_agent.repo_path, canonical_main);
+    assert_eq!(main_agent.worktree_path, None);
+    assert_eq!(main_agent.branch_name.as_deref(), Some("main"));
 }
 
 #[tokio::test]
-async fn reconcile_does_not_readopt_archived_worker_still_tearing_down() {
+async fn reconcile_does_not_readopt_archived_agent_still_tearing_down() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("daemon.db");
     let sock = dir.path().join("daemon.sock");
 
-    let backend = Arc::new(FakeWorkerBackend::default());
+    let backend = Arc::new(FakeAgentBackend::default());
     let mut env = std::collections::HashMap::new();
     env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
     env.insert(
@@ -305,17 +305,17 @@ async fn reconcile_does_not_readopt_archived_worker_still_tearing_down() {
     let store = Arc::new(Store::open(&db).unwrap());
     let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
 
-    let mut archived = support::sample_worker("agy-milou", WorkerCli::Agy, 4242);
+    let mut archived = support::sample_agent("agy-milou", AgentCli::Agy, 4242);
     archived.name = "Milou".into();
     archived.proc_start_time = Some(77777);
     archived.kitty_socket = Some("unix:/tmp/k1".into());
     archived.kitty_window_id = Some(88);
-    archived.status = WorkerStatus::Archived;
-    store.upsert_worker(&archived).unwrap();
+    archived.status = AgentStatus::Archived;
+    store.upsert_agent(&archived).unwrap();
 
     // Same exact process is still reported during teardown: must NOT be re-adopted.
-    *backend.discovered.lock().unwrap() = vec![DiscoveredWorker {
-        cli: WorkerCli::Agy,
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
         pid: 4242,
         proc_start_time: Some(77777),
         name: "Milou".into(),
@@ -325,16 +325,16 @@ async fn reconcile_does_not_readopt_archived_worker_still_tearing_down() {
         kitty_focused: Some(false),
         ipc_socket: None,
         session_id: None,
-        status: WorkerStatus::Idle,
+        status: AgentStatus::Idle,
         source: DescriptorSource::SessionBridge,
     }];
 
-    let rep1 = runtime.reconcile_workers().await.unwrap();
-    assert!(rep1.adopted.is_empty(), "archived worker must not be re-adopted");
-    assert!(store.list_workers(false).unwrap().is_empty());
+    let rep1 = runtime.reconcile_agents().await.unwrap();
+    assert!(rep1.adopted.is_empty(), "archived agent must not be re-adopted");
+    assert!(store.list_agents(false).unwrap().is_empty());
 
     // A genuinely new process reusing PID 4242 with a different proc_start_time IS adopted.
     backend.discovered.lock().unwrap()[0].proc_start_time = Some(88888);
-    let rep2 = runtime.reconcile_workers().await.unwrap();
+    let rep2 = runtime.reconcile_agents().await.unwrap();
     assert_eq!(rep2.adopted.len(), 1);
 }

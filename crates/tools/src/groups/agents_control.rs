@@ -7,15 +7,15 @@ use hypersession_terminal::CliControlAction;
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{
-    compact_worker_json, opt_str, req_str, resolve_optional_worker_id, resolve_worker_id,
+    compact_agent_json, opt_str, req_str, resolve_optional_agent_id, resolve_agent_id,
 };
 use crate::{Tool, ToolContext};
 
-pub const GROUP_WORKERS_CONTROL: &str = "workers.control";
+pub const GROUP_AGENTS_CONTROL: &str = "agents.control";
 
 pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(DispatchToWorkerTool {
+        Arc::new(DispatchToAgentTool {
             runtime: runtime.clone(),
         }),
         Arc::new(CallSkillTool {
@@ -24,30 +24,30 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(SwitchFocusTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(ControlWorkerCliTool { runtime }),
+        Arc::new(ControlAgentCliTool { runtime }),
     ]
 }
 
-struct DispatchToWorkerTool {
+struct DispatchToAgentTool {
     runtime: Arc<DaemonRuntime>,
 }
 
 #[async_trait]
-impl Tool for DispatchToWorkerTool {
+impl Tool for DispatchToAgentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "dispatch_to_worker".to_string(),
-            group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Send a directive to the focused Worker (by default when no worker is specified), an immediate mid-turn follow-up, or a reply to a Worker's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
+            name: "dispatch_to_agent".to_string(),
+            group: GROUP_AGENTS_CONTROL.to_string(),
+            description: "Send a directive to the focused Agent (by default when no agent is specified), an immediate mid-turn follow-up, or a reply to an Agent's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Full, faithful directive, follow-up clarification, or reply to a pending question for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
-                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "message": { "type": "string", "description": "Full, faithful directive, follow-up clarification, or reply to a pending question for the Agent. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
+                    "agent": { "type": "string", "description": "Target Agent id or name (defaults to Focus)." },
                     "option": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional 1-based option index (e.g. 1, 2, 3) when replying to a Worker whose status is needs_input with listed pending_question options and the user picks one of those options cleanly without extra free-text constraints. Omit for free-text ('Other') replies, when adding extra constraints beyond the option label, or for normal dispatches."
+                        "description": "Optional 1-based option index (e.g. 1, 2, 3) when replying to an Agent whose status is needs_input with listed pending_question options and the user picks one of those options cleanly without extra free-text constraints. Omit for free-text ('Other') replies, when adding extra constraints beyond the option label, or for normal dispatches."
                     },
                     "mode": {
                         "type": "string",
@@ -62,7 +62,7 @@ impl Tool for DispatchToWorkerTool {
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let message = req_str(&args, "message")?;
-        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let option = match args.get("option") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -89,10 +89,10 @@ impl Tool for DispatchToWorkerTool {
         };
         let result = self
             .runtime
-            .dispatch_to_worker_detailed(worker_id.as_deref(), message, mode, option)
+            .dispatch_to_agent_detailed(agent_id.as_deref(), message, mode, option)
             .await
             .map_err(|e| e.to_string())?;
-        let mut out = json!({ "worker": compact_worker_json(&result.worker), "mode": mode });
+        let mut out = json!({ "agent": compact_agent_json(&result.agent), "mode": mode });
         if let Some(delivery) = result.answer_delivery {
             out["delivery"] = serde_json::to_value(delivery).map_err(|e| e.to_string())?;
         }
@@ -109,8 +109,8 @@ impl Tool for CallSkillTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "call_skill".to_string(),
-            group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Resolve a CLI skill or custom slash command by name for the focused Worker (by default when no worker is specified) and dispatch it with an optional faithfully preserved prompt. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
+            group: GROUP_AGENTS_CONTROL.to_string(),
+            description: "Resolve a CLI skill or custom slash command by name for the focused Agent (by default when no agent is specified) and dispatch it with an optional faithfully preserved prompt. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -122,9 +122,9 @@ impl Tool for CallSkillTool {
                         "type": "string",
                         "description": "Optional full, faithful directive or context appended after the skill slash command. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity."
                     },
-                    "worker": {
+                    "agent": {
                         "type": "string",
-                        "description": "Target Worker id or name (defaults to Focus)."
+                        "description": "Target Agent id or name (defaults to Focus)."
                     },
                     "mode": {
                         "type": "string",
@@ -140,7 +140,7 @@ impl Tool for CallSkillTool {
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let skill = req_str(&args, "skill")?;
         let prompt = opt_str(&args, "prompt");
-        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let mode = match opt_str(&args, "mode") {
             Some("steer") => DispatchMode::Steer,
             Some("queue") => DispatchMode::Queue,
@@ -154,14 +154,14 @@ impl Tool for CallSkillTool {
         };
         let result = self
             .runtime
-            .call_skill(worker_id.as_deref(), skill, prompt, mode)
+            .call_skill(agent_id.as_deref(), skill, prompt, mode)
             .await
             .map_err(|e| e.to_string())?;
         let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let is_dispatched = matches!(result, CallSkillResult::Dispatched { .. });
         if let Some(obj) = value.as_object_mut() {
-            if let CallSkillResult::Dispatched { ref worker, .. } = result {
-                obj.insert("worker".to_string(), compact_worker_json(worker));
+            if let CallSkillResult::Dispatched { ref agent, .. } = result {
+                obj.insert("agent".to_string(), compact_agent_json(agent));
             }
             obj.insert("ok".to_string(), Value::Bool(is_dispatched));
         }
@@ -178,45 +178,45 @@ impl Tool for SwitchFocusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "switch_focus".to_string(),
-            group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Switch Focus to a Worker and clear it from the Attention Queue.".to_string(),
+            group: GROUP_AGENTS_CONTROL.to_string(),
+            description: "Switch Focus to an Agent and clear it from the Attention Queue.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "worker": { "type": "string", "description": "Target Worker id or name." }
+                    "agent": { "type": "string", "description": "Target Agent id or name." }
                 },
-                "required": ["worker"]
+                "required": ["agent"]
             }),
         }
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let target = req_str(&args, "worker")?;
-        let worker_id = resolve_worker_id(&self.runtime, target)?;
-        let worker = self
+        let target = req_str(&args, "agent")?;
+        let agent_id = resolve_agent_id(&self.runtime, target)?;
+        let agent = self
             .runtime
-            .switch_focus(&worker_id)
+            .switch_focus(&agent_id)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": compact_worker_json(&worker) }))
+        Ok(json!({ "agent": compact_agent_json(&agent) }))
     }
 }
 
-struct ControlWorkerCliTool {
+struct ControlAgentCliTool {
     runtime: Arc<DaemonRuntime>,
 }
 
 #[async_trait]
-impl Tool for ControlWorkerCliTool {
+impl Tool for ControlAgentCliTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "control_worker_cli".to_string(),
-            group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Drive CLI-native controls for a Worker: set_model, set_effort, set_plan_mode, compact, or clear.".to_string(),
+            name: "control_agent_cli".to_string(),
+            group: GROUP_AGENTS_CONTROL.to_string(),
+            description: "Drive CLI-native controls for an Agent: set_model, set_effort, set_plan_mode, compact, or clear.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "agent": { "type": "string", "description": "Target Agent id or name (defaults to Focus)." },
                     "action": {
                         "type": "string",
                         "enum": ["set_model", "set_effort", "set_plan_mode", "compact", "clear"],
@@ -230,7 +230,7 @@ impl Tool for ControlWorkerCliTool {
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let action_str = req_str(&args, "action")?;
         let value = opt_str(&args, "value");
         let action = match action_str {
@@ -249,13 +249,13 @@ impl Tool for ControlWorkerCliTool {
             "set_plan_mode" | "toggle_plan" => CliControlAction::TogglePlan,
             "compact" => CliControlAction::Compact,
             "clear" => CliControlAction::Clear,
-            other => return Err(format!("unknown control_worker_cli action '{other}'")),
+            other => return Err(format!("unknown control_agent_cli action '{other}'")),
         };
-        let worker = self
+        let agent = self
             .runtime
-            .control_worker_cli(worker_id.as_deref(), action)
+            .control_agent_cli(agent_id.as_deref(), action)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": compact_worker_json(&worker) }))
+        Ok(json!({ "agent": compact_agent_json(&agent) }))
     }
 }

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use hypersession_core::WorkerCli;
+use hypersession_core::AgentCli;
 use hypersession_terminal::{
     SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,
     discover_omp_skills, discover_skills, format_skill_invocation, match_skill,
@@ -265,7 +265,7 @@ fn omp_discovery_respects_precedence_disabled_providers_and_command_syntax() {
     );
 
     let entries = discover_omp_skills(&repo, &paths);
-    let via_dispatch = discover_skills(WorkerCli::Omp, &repo, &paths);
+    let via_dispatch = discover_skills(AgentCli::Omp, &repo, &paths);
     assert_eq!(entries, via_dispatch);
 
     let find = |name: &str| entries.iter().find(|e| e.name == name);

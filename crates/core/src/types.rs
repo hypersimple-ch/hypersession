@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkerCli {
+pub enum AgentCli {
     Agy,
     Omp,
 }
 
-impl WorkerCli {
+impl AgentCli {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Agy => "agy",
@@ -28,7 +28,7 @@ impl WorkerCli {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkerStatus {
+pub enum AgentStatus {
     Idle,
     Running,
     NeedsInput,
@@ -37,7 +37,7 @@ pub enum WorkerStatus {
     Archived,
 }
 
-impl WorkerStatus {
+impl AgentStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -202,9 +202,9 @@ pub struct PendingQuestion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Worker {
+pub struct Agent {
     pub id: String,
-    pub cli: WorkerCli,
+    pub cli: AgentCli,
     pub name: String,
     pub adopted: bool,
     pub pid: u32,
@@ -217,7 +217,7 @@ pub struct Worker {
     pub worktree_path: Option<PathBuf>,
     pub branch_name: Option<String>,
     pub model: Option<String>,
-    pub status: WorkerStatus,
+    pub status: AgentStatus,
     pub last_summary: Option<String>,
     pub needs_from_user: Option<String>,
     pub pending_question: Option<PendingQuestion>,
@@ -230,8 +230,8 @@ pub struct Worker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
     pub id: String,
-    pub worker_id: String,
-    pub worker_name: String,
+    pub agent_id: String,
+    pub agent_name: String,
     pub reason: AttentionReason,
     pub summary: String,
     pub needs_from_user: Option<String>,
@@ -291,9 +291,9 @@ pub struct OrchestratorMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkerEvent {
+pub enum AgentEvent {
     Registered {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
         proc_start_time: Option<u64>,
         cwd: PathBuf,
@@ -304,21 +304,21 @@ pub enum WorkerEvent {
         transcript_path: Option<PathBuf>,
     },
     TurnStarted {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
         source: Option<TurnSource>,
     },
     NeedsInput {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
         question: PendingQuestion,
     },
     QuestionAnswered {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
     },
     TurnCompleted {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
         kitty_focused: Option<bool>,
         error: Option<String>,
@@ -326,7 +326,7 @@ pub enum WorkerEvent {
         session_id: Option<String>,
     },
     Shutdown {
-        cli: WorkerCli,
+        cli: AgentCli,
         pid: u32,
     },
 }
@@ -364,8 +364,8 @@ pub struct DaemonStatus {
     pub muted: bool,
     pub ptt_active: bool,
     pub aec_enabled: bool,
-    pub focused_worker_id: Option<String>,
-    pub worker_count: usize,
+    pub focused_agent_id: Option<String>,
+    pub agent_count: usize,
     pub attention_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
@@ -386,8 +386,8 @@ pub enum CtlRequest {
         provider: Option<VoiceProvider>,
     },
     Status,
-    WorkerEvent {
-        event: WorkerEvent,
+    AgentEvent {
+        event: AgentEvent,
     },
 }
 

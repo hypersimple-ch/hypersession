@@ -6,11 +6,11 @@ use std::sync::Mutex;
 use chrono::Utc;
 use hypersession_core::{
     AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
-    SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer, Worker,
-    WorkerCli, WorkerEvent, WorkerStatus, evaluate_turn_boundary, format_silent_context_sync,
+    SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer, Agent,
+    AgentCli, AgentEvent, AgentStatus, evaluate_turn_boundary, format_silent_context_sync,
     format_turn_boundary_prompt,
 };
-use hypersession_terminal::{TranscriptRole, WorkerContext, resolve_git_metadata};
+use hypersession_terminal::{TranscriptRole, AgentContext, resolve_git_metadata};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -19,12 +19,12 @@ use crate::{DaemonError, DaemonRuntime};
 const SUMMARY_TRANSCRIPT_TAIL_LIMIT: usize = 8;
 
 /// Events broadcast to runtime subscribers (e.g. voice orchestrator, TUI) when
-/// worker lifecycle events produce silent context syncs or attention updates.
+/// agent lifecycle events produce silent context syncs or attention updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeEvent {
     SilentContextSync {
-        worker_id: String,
-        worker_name: String,
+        agent_id: String,
+        agent_name: String,
         text: String,
     },
     AttentionEnqueued {
@@ -37,14 +37,14 @@ pub enum RuntimeEvent {
 }
 
 /// Optional transcript/error lookup hook for summarizing turns; defaults to
-/// reading the worker's last known summary or pending question text.
+/// reading the agent's last known summary or pending question text.
 pub fn build_summary_input(
-    worker: &Worker,
+    agent: &Agent,
     reason: AttentionReason,
     error_message: Option<String>,
     transcript: Vec<TranscriptExcerpt>,
 ) -> SummaryInput {
-    let pending_question_text = worker.pending_question.as_ref().map(|q| {
+    let pending_question_text = agent.pending_question.as_ref().map(|q| {
         if q.options.is_empty() {
             q.question.clone()
         } else {
@@ -61,7 +61,7 @@ pub fn build_summary_input(
 
     let mut excerpts = transcript;
     if excerpts.is_empty()
-        && let Some(prev) = worker
+        && let Some(prev) = agent
             .last_summary
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -73,7 +73,7 @@ pub fn build_summary_input(
     }
 
     SummaryInput {
-        worker_name: worker.name.clone(),
+        agent_name: agent.name.clone(),
         reason,
         pending_question_text,
         error_message,
@@ -81,7 +81,7 @@ pub fn build_summary_input(
     }
 }
 
-fn default_worker_name(title: Option<&str>, cwd: &Path, cli: WorkerCli, pid: u32) -> String {
+fn default_agent_name(title: Option<&str>, cwd: &Path, cli: AgentCli, pid: u32) -> String {
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         return t.trim_start_matches("✦ ").trim().to_string();
     }
@@ -95,16 +95,16 @@ fn default_worker_name(title: Option<&str>, cwd: &Path, cli: WorkerCli, pid: u32
     format!("{}-{pid}", cli.as_str())
 }
 
-fn find_worker_for_event(workers: &[Worker], cli: WorkerCli, pid: u32) -> Option<Worker> {
-    workers
+fn find_agent_for_event(agents: &[Agent], cli: AgentCli, pid: u32) -> Option<Agent> {
+    agents
         .iter()
-        .find(|w| w.cli == cli && w.pid == pid && w.status != WorkerStatus::Archived)
+        .find(|w| w.cli == cli && w.pid == pid && w.status != AgentStatus::Archived)
         .cloned()
 }
 
 pub struct EventProcessor {
     summarizer: TurnSummarizer,
-    active_turn_sources: Mutex<HashMap<(WorkerCli, u32), TurnSource>>,
+    active_turn_sources: Mutex<HashMap<(AgentCli, u32), TurnSource>>,
 }
 
 impl EventProcessor {
@@ -115,14 +115,14 @@ impl EventProcessor {
         }
     }
 
-    pub fn set_turn_source(&self, cli: WorkerCli, pid: u32, source: TurnSource) {
+    pub fn set_turn_source(&self, cli: AgentCli, pid: u32, source: TurnSource) {
         self.active_turn_sources
             .lock()
             .expect("turn source mutex poisoned")
             .insert((cli, pid), source);
     }
 
-    fn take_turn_source(&self, cli: WorkerCli, pid: u32, fallback: Option<TurnSource>) -> TurnSource {
+    fn take_turn_source(&self, cli: AgentCli, pid: u32, fallback: Option<TurnSource>) -> TurnSource {
         let recorded = self
             .active_turn_sources
             .lock()
@@ -137,17 +137,17 @@ impl EventProcessor {
 }
 
 impl DaemonRuntime {
-    /// Applies a `WorkerEvent` asynchronously, invoking `TurnSummarizer` on completed,
+    /// Applies a `AgentEvent` asynchronously, invoking `TurnSummarizer` on completed,
     /// blocked, or failed turns and routing according to ADR-0003.
-    pub async fn process_worker_event(
+    pub async fn process_agent_event(
         &self,
-        event: WorkerEvent,
+        event: AgentEvent,
     ) -> Result<Option<RuntimeEvent>, DaemonError> {
         let now = Utc::now().to_rfc3339();
-        let workers = self.store.list_workers(false)?;
+        let agents = self.store.list_agents(false)?;
 
         match event {
-            WorkerEvent::Registered {
+            AgentEvent::Registered {
                 cli,
                 pid,
                 proc_start_time,
@@ -158,11 +158,11 @@ impl DaemonRuntime {
                 title,
                 transcript_path,
             } => {
-                let name = default_worker_name(title.as_deref(), &cwd, cli, pid);
+                let name = default_agent_name(title.as_deref(), &cwd, cli, pid);
                 let git_meta = resolve_git_metadata(&cwd);
-                let existing = find_worker_for_event(&workers, cli, pid);
+                let existing = find_agent_for_event(&agents, cli, pid);
                 let is_existing = existing.is_some();
-                let mut worker = existing.unwrap_or_else(|| {
+                let mut agent = existing.unwrap_or_else(|| {
                     let (repo_path, worktree_path, branch_name) = match &git_meta {
                         Some(meta) => (
                             meta.repo_path.clone(),
@@ -171,7 +171,7 @@ impl DaemonRuntime {
                         ),
                         None => (cwd.clone(), None, None),
                     };
-                    Worker {
+                    Agent {
                         id: format!("{}-{}", cli.as_str(), Uuid::new_v4().simple()),
                         cli,
                         name: name.clone(),
@@ -186,7 +186,7 @@ impl DaemonRuntime {
                         worktree_path,
                         branch_name,
                         model: None,
-                        status: WorkerStatus::Idle,
+                        status: AgentStatus::Idle,
                         last_summary: None,
                         needs_from_user: None,
                         pending_question: None,
@@ -197,82 +197,82 @@ impl DaemonRuntime {
                     }
                 });
 
-                worker.proc_start_time = proc_start_time.or(worker.proc_start_time);
+                agent.proc_start_time = proc_start_time.or(agent.proc_start_time);
                 if let Some(meta) = git_meta {
-                    worker.repo_path = meta.repo_path;
-                    worker.worktree_path = meta.worktree_path;
-                    worker.branch_name = meta.branch_name;
+                    agent.repo_path = meta.repo_path;
+                    agent.worktree_path = meta.worktree_path;
+                    agent.branch_name = meta.branch_name;
                 } else if !is_existing {
-                    worker.repo_path = cwd;
+                    agent.repo_path = cwd;
                 }
-                worker.kitty_socket = kitty_socket.or(worker.kitty_socket);
-                worker.kitty_window_id = kitty_window_id.or(worker.kitty_window_id);
-                worker.session_id = session_id.or(worker.session_id);
-                worker.transcript_path = transcript_path.or(worker.transcript_path);
+                agent.kitty_socket = kitty_socket.or(agent.kitty_socket);
+                agent.kitty_window_id = kitty_window_id.or(agent.kitty_window_id);
+                agent.session_id = session_id.or(agent.session_id);
+                agent.transcript_path = transcript_path.or(agent.transcript_path);
                 if title.is_some() {
-                    worker.name = name;
+                    agent.name = name;
                 }
-                worker.updated_at = now;
-                self.store.upsert_worker(&worker)?;
+                agent.updated_at = now;
+                self.store.upsert_agent(&agent)?;
                 self.notify_changed();
                 Ok(None)
             }
-            WorkerEvent::TurnStarted { cli, pid, source } => {
-                let Some(mut worker) = find_worker_for_event(&workers, cli, pid) else {
-                    debug!(?cli, pid, "ignoring TurnStarted for unknown worker");
+            AgentEvent::TurnStarted { cli, pid, source } => {
+                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
+                    debug!(?cli, pid, "ignoring TurnStarted for unknown agent");
                     return Ok(None);
                 };
-                worker.status = WorkerStatus::Running;
-                worker.pending_question = None;
+                agent.status = AgentStatus::Running;
+                agent.pending_question = None;
                 if let Some(src) = source {
-                    worker.last_turn_source = Some(src);
+                    agent.last_turn_source = Some(src);
                     self.events.set_turn_source(cli, pid, src);
                 }
-                worker.updated_at = now;
-                self.store.upsert_worker(&worker)?;
+                agent.updated_at = now;
+                self.store.upsert_agent(&agent)?;
                 self.notify_changed();
                 Ok(None)
             }
-            WorkerEvent::NeedsInput { cli, pid, question } => {
-                let mut worker = find_worker_for_event(&workers, cli, pid).unwrap_or_else(|| {
-                    ensure_placeholder_worker(cli, pid, WorkerStatus::NeedsInput, &now)
+            AgentEvent::NeedsInput { cli, pid, question } => {
+                let mut agent = find_agent_for_event(&agents, cli, pid).unwrap_or_else(|| {
+                    ensure_placeholder_agent(cli, pid, AgentStatus::NeedsInput, &now)
                 });
-                worker.status = WorkerStatus::NeedsInput;
-                worker.pending_question = Some(question);
-                worker.updated_at = now.clone();
-                self.store.upsert_worker(&worker)?;
+                agent.status = AgentStatus::NeedsInput;
+                agent.pending_question = Some(question);
+                agent.updated_at = now.clone();
+                self.store.upsert_agent(&agent)?;
 
-                let transcript = self.read_summary_transcript(&worker).await;
+                let transcript = self.read_summary_transcript(&agent).await;
                 let input =
-                    build_summary_input(&worker, AttentionReason::NeedsInput, None, transcript);
+                    build_summary_input(&agent, AttentionReason::NeedsInput, None, transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
-                worker.last_summary = Some(summary.summary.clone());
-                worker.needs_from_user = summary.needs_from_user.clone();
-                worker.updated_at = Utc::now().to_rfc3339();
-                self.store.upsert_worker(&worker)?;
+                agent.last_summary = Some(summary.summary.clone());
+                agent.needs_from_user = summary.needs_from_user.clone();
+                agent.updated_at = Utc::now().to_rfc3339();
+                self.store.upsert_agent(&agent)?;
 
-                let item = enqueue_attention(&self.store, &worker, AttentionReason::NeedsInput, &summary.summary, summary.needs_from_user.clone())?;
+                let item = enqueue_attention(&self.store, &agent, AttentionReason::NeedsInput, &summary.summary, summary.needs_from_user.clone())?;
                 let ev = RuntimeEvent::AttentionEnqueued { item };
                 self.emit_runtime_event(ev.clone());
                 self.notify_changed();
                 Ok(Some(ev))
             }
-            WorkerEvent::QuestionAnswered { cli, pid } => {
-                let Some(mut worker) = find_worker_for_event(&workers, cli, pid) else {
+            AgentEvent::QuestionAnswered { cli, pid } => {
+                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                worker.pending_question = None;
-                worker.needs_from_user = None;
-                if worker.status == WorkerStatus::NeedsInput {
-                    worker.status = WorkerStatus::Running;
+                agent.pending_question = None;
+                agent.needs_from_user = None;
+                if agent.status == AgentStatus::NeedsInput {
+                    agent.status = AgentStatus::Running;
                 }
-                worker.updated_at = now;
-                self.store.upsert_worker(&worker)?;
-                let _ = self.store.remove_attention_for_worker(&worker.id)?;
+                agent.updated_at = now;
+                self.store.upsert_agent(&agent)?;
+                let _ = self.store.remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
                 Ok(None)
             }
-            WorkerEvent::TurnCompleted {
+            AgentEvent::TurnCompleted {
                 cli,
                 pid,
                 kitty_focused,
@@ -280,38 +280,38 @@ impl DaemonRuntime {
                 canceled,
                 session_id,
             } => {
-                let mut worker = find_worker_for_event(&workers, cli, pid).unwrap_or_else(|| {
-                    ensure_placeholder_worker(cli, pid, WorkerStatus::Completed, &now)
+                let mut agent = find_agent_for_event(&agents, cli, pid).unwrap_or_else(|| {
+                    ensure_placeholder_agent(cli, pid, AgentStatus::Completed, &now)
                 });
                 if let Some(sid) = session_id {
-                    worker.session_id = Some(sid);
+                    agent.session_id = Some(sid);
                 }
 
-                let turn_source = self.events.take_turn_source(cli, pid, worker.last_turn_source);
-                worker.last_turn_source = Some(turn_source);
-                worker.pending_question = None;
+                let turn_source = self.events.take_turn_source(cli, pid, agent.last_turn_source);
+                agent.last_turn_source = Some(turn_source);
+                agent.pending_question = None;
 
                 let has_error = error.as_deref().is_some_and(|e| !e.trim().is_empty());
                 let (next_status, reason) = if has_error {
-                    (WorkerStatus::Failed, AttentionReason::Failed)
+                    (AgentStatus::Failed, AttentionReason::Failed)
                 } else {
-                    (WorkerStatus::Completed, AttentionReason::Completed)
+                    (AgentStatus::Completed, AttentionReason::Completed)
                 };
-                worker.status = next_status;
-                worker.updated_at = now.clone();
-                self.store.upsert_worker(&worker)?;
+                agent.status = next_status;
+                agent.updated_at = now.clone();
+                self.store.upsert_agent(&agent)?;
 
-                let transcript = self.read_summary_transcript(&worker).await;
-                let input = build_summary_input(&worker, reason, error.clone(), transcript);
+                let transcript = self.read_summary_transcript(&agent).await;
+                let input = build_summary_input(&agent, reason, error.clone(), transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
-                worker.last_summary = Some(summary.summary.clone());
-                worker.needs_from_user = summary.needs_from_user.clone();
-                worker.updated_at = Utc::now().to_rfc3339();
-                self.store.upsert_worker(&worker)?;
+                agent.last_summary = Some(summary.summary.clone());
+                agent.needs_from_user = summary.needs_from_user.clone();
+                agent.updated_at = Utc::now().to_rfc3339();
+                self.store.upsert_agent(&agent)?;
 
                 let resolved_kitty_focused = match kitty_focused {
                     Some(focused) => Some(focused),
-                    None => self.backend.is_worker_focused(&worker).await,
+                    None => self.backend.is_agent_focused(&agent).await,
                 };
 
                 // ADR-0003 routing:
@@ -327,7 +327,7 @@ impl DaemonRuntime {
 
                 let ev = if is_silent_keyboard_completion {
                     let text = format_silent_context_sync(
-                        &worker.name,
+                        &agent.name,
                         &summary.summary,
                         summary.needs_from_user.as_deref(),
                     );
@@ -338,18 +338,18 @@ impl DaemonRuntime {
                         tool_name: None,
                         tool_ok: None,
                         provider: None,
-                        created_at: worker.updated_at.clone(),
-                        updated_at: worker.updated_at.clone(),
+                        created_at: agent.updated_at.clone(),
+                        updated_at: agent.updated_at.clone(),
                     });
                     RuntimeEvent::SilentContextSync {
-                        worker_id: worker.id.clone(),
-                        worker_name: worker.name.clone(),
+                        agent_id: agent.id.clone(),
+                        agent_name: agent.name.clone(),
                         text,
                     }
                 } else {
                     let item = enqueue_attention(
                         &self.store,
-                        &worker,
+                        &agent,
                         summary.status,
                         &summary.summary,
                         summary.needs_from_user.clone(),
@@ -361,15 +361,15 @@ impl DaemonRuntime {
                 self.notify_changed();
                 Ok(Some(ev))
             }
-            WorkerEvent::Shutdown { cli, pid } => {
-                let Some(mut worker) = find_worker_for_event(&workers, cli, pid) else {
+            AgentEvent::Shutdown { cli, pid } => {
+                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                worker.status = WorkerStatus::Archived;
-                worker.pending_question = None;
-                worker.updated_at = now;
-                self.store.upsert_worker(&worker)?;
-                let _ = self.store.remove_attention_for_worker(&worker.id)?;
+                agent.status = AgentStatus::Archived;
+                agent.pending_question = None;
+                agent.updated_at = now;
+                self.store.upsert_agent(&agent)?;
+                let _ = self.store.remove_attention_for_agent(&agent.id)?;
                 self.events.take_turn_source(cli, pid, None);
                 self.notify_changed();
                 Ok(None)
@@ -380,7 +380,7 @@ impl DaemonRuntime {
     /// Evaluates the Attention Queue at a Turn Boundary:
     /// - 0 waiting -> `TurnBoundaryDecision::None`
     /// - 1 waiting -> `ConfirmNext` while keeping Focus unchanged and the item queued
-    /// - >1 waiting -> `Briefing` of every waiting Worker while keeping Focus unchanged
+    /// - >1 waiting -> `Briefing` of every waiting Agent while keeping Focus unchanged
     pub async fn drain_attention_queue(
         &self,
     ) -> Result<(TurnBoundaryDecision, Option<String>), DaemonError> {
@@ -399,7 +399,7 @@ impl DaemonRuntime {
     }
 
     /// Marks the active turn source for `(cli, pid)` (used by Orchestrator dispatch).
-    pub fn record_turn_source(&self, cli: WorkerCli, pid: u32, source: TurnSource) {
+    pub fn record_turn_source(&self, cli: AgentCli, pid: u32, source: TurnSource) {
         self.events.set_turn_source(cli, pid, source);
     }
 
@@ -408,13 +408,13 @@ impl DaemonRuntime {
         self.event_tx.subscribe()
     }
 
-    async fn read_summary_transcript(&self, worker: &Worker) -> Vec<TranscriptExcerpt> {
+    async fn read_summary_transcript(&self, agent: &Agent) -> Vec<TranscriptExcerpt> {
         match self
             .backend
-            .read_context(worker, SUMMARY_TRANSCRIPT_TAIL_LIMIT)
+            .read_context(agent, SUMMARY_TRANSCRIPT_TAIL_LIMIT)
             .await
         {
-            Ok(WorkerContext::Transcript { entries, .. }) => {
+            Ok(AgentContext::Transcript { entries, .. }) => {
                 let excerpts: Vec<TranscriptExcerpt> = entries
                     .into_iter()
                     .filter_map(|entry| {
@@ -439,7 +439,7 @@ impl DaemonRuntime {
                     return excerpts;
                 }
             }
-            Ok(WorkerContext::ScreenText { text }) => {
+            Ok(AgentContext::ScreenText { text }) => {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return vec![TranscriptExcerpt {
@@ -459,8 +459,8 @@ impl DaemonRuntime {
     }
 }
 
-fn ensure_placeholder_worker(cli: WorkerCli, pid: u32, status: WorkerStatus, now: &str) -> Worker {
-    Worker {
+fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &str) -> Agent {
+    Agent {
         id: format!("{}-{}", cli.as_str(), Uuid::new_v4().simple()),
         cli,
         name: format!("{}-{pid}", cli.as_str()),
@@ -488,7 +488,7 @@ fn ensure_placeholder_worker(cli: WorkerCli, pid: u32, status: WorkerStatus, now
 
 fn enqueue_attention(
     store: &hypersession_core::Store,
-    worker: &Worker,
+    agent: &Agent,
     reason: AttentionReason,
     summary: &str,
     needs_from_user: Option<String>,
@@ -496,8 +496,8 @@ fn enqueue_attention(
     let now = Utc::now().to_rfc3339();
     let item = AttentionItem {
         id: format!("att-{}", Uuid::new_v4().simple()),
-        worker_id: worker.id.clone(),
-        worker_name: worker.name.clone(),
+        agent_id: agent.id.clone(),
+        agent_name: agent.name.clone(),
         reason,
         summary: summary.to_string(),
         needs_from_user,

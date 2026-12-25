@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use hypersession_core::{WorkerCli, WorkerStatus};
+use hypersession_core::{AgentCli, AgentStatus};
 use hypersession_terminal::{
-    DescriptorSource, DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, discover_workers,
+    DescriptorSource, DiscoveryPaths, KittyForegroundProcess, KittyWindowInfo, discover_agents,
     is_pid_alive_with_start_time, parse_proc_stat,
 };
 
@@ -25,10 +25,10 @@ fn write_proc_entry(proc_root: &std::path::Path, pid: u32, comm: &str, state: ch
 
 #[test]
 fn parse_proc_stat_handles_spaces_and_parens_in_comm() {
-    let line = fake_stat(4242, "my (worker) cli", 'S', 100, 8158036);
+    let line = fake_stat(4242, "my (agent) cli", 'S', 100, 8158036);
     let parsed = parse_proc_stat(&line).unwrap();
     assert_eq!(parsed.pid, 4242);
-    assert_eq!(parsed.comm, "my (worker) cli");
+    assert_eq!(parsed.comm, "my (agent) cli");
     assert_eq!(parsed.state, 'S');
     assert_eq!(parsed.ppid, 100);
     assert_eq!(parsed.start_time, 8158036);
@@ -41,7 +41,7 @@ fn parse_proc_stat_handles_spaces_and_parens_in_comm() {
 #[test]
 fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read_only() {
     let dir = tempfile::tempdir().unwrap();
-    let hs_dir = dir.path().join("hypersession-workers");
+    let hs_dir = dir.path().join("hypersession-agents");
     let sb_dir = dir.path().join("session-bridge");
     let proc_root = dir.path().join("proc");
     std::fs::create_dir_all(&hs_dir).unwrap();
@@ -57,7 +57,7 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
             "pid": 1001,
             "proc_start_time": 5000,
             "session_id": "hs-sess-1",
-            "title": "auth-worker",
+            "title": "auth-agent",
             "cwd": "/tmp/auth",
             "kitty_socket": "unix:/tmp/kitty-1",
             "kitty_window_id": 10,
@@ -141,28 +141,28 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
     ];
 
     let paths = DiscoveryPaths {
-        hypersession_workers_dir: hs_dir,
+        hypersession_agents_dir: hs_dir,
         session_bridge_dir: sb_dir.clone(),
         proc_root,
     };
 
-    let discovered = discover_workers(&paths, &kitty_windows);
+    let discovered = discover_agents(&paths, &kitty_windows);
     assert_eq!(discovered.len(), 2);
 
     let omp = discovered.iter().find(|w| w.pid == 1001).unwrap();
     assert_eq!(omp.source, DescriptorSource::Hypersession);
-    assert_eq!(omp.cli, WorkerCli::Omp);
-    assert_eq!(omp.name, "auth-worker");
-    assert_eq!(omp.status, WorkerStatus::Running);
+    assert_eq!(omp.cli, AgentCli::Omp);
+    assert_eq!(omp.name, "auth-agent");
+    assert_eq!(omp.status, AgentStatus::Running);
     assert_eq!(omp.kitty_focused, Some(true));
     assert_eq!(omp.ipc_socket, Some(PathBuf::from("/tmp/hypersession-omp-1001.sock")));
 
     let agy = discovered.iter().find(|w| w.pid == 1002).unwrap();
     assert_eq!(agy.source, DescriptorSource::SessionBridge);
-    assert_eq!(agy.cli, WorkerCli::Agy);
+    assert_eq!(agy.cli, AgentCli::Agy);
     assert_eq!(agy.name, "Fix invoice rounding");
     assert_eq!(agy.session_id.as_deref(), Some("conv-abc-123"));
-    assert_eq!(agy.status, WorkerStatus::NeedsInput);
+    assert_eq!(agy.status, AgentStatus::NeedsInput);
 
     // Confirm session-bridge files are completely untouched (strictly read-only).
     assert_eq!(std::fs::read_to_string(sb_dir.join("1001.json")).unwrap(), sb_dup_content);

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hypersession_core::{CtlRequest, CtlResponse, WorkerEvent};
+use hypersession_core::{CtlRequest, CtlResponse, AgentEvent};
 use hypersession_terminal::{
     HookEnv, handle_agy_hook, parse_ask_question_payload,
 };
@@ -26,7 +26,7 @@ fn write_proc(proc_root: &Path, pid: u32, ppid: u32, comm: &str, state: char, st
     .unwrap();
 }
 
-fn spawn_fake_ctl_server(socket_path: &Path) -> (Arc<Mutex<Vec<WorkerEvent>>>, std::thread::JoinHandle<()>) {
+fn spawn_fake_ctl_server(socket_path: &Path) -> (Arc<Mutex<Vec<AgentEvent>>>, std::thread::JoinHandle<()>) {
     let listener = UnixListener::bind(socket_path).unwrap();
     listener.set_nonblocking(false).unwrap();
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -40,7 +40,7 @@ fn spawn_fake_ctl_server(socket_path: &Path) -> (Arc<Mutex<Vec<WorkerEvent>>>, s
             let mut line = String::new();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                if let Ok(CtlRequest::WorkerEvent { event }) = serde_json::from_str(line.trim()) {
+                if let Ok(CtlRequest::AgentEvent { event }) = serde_json::from_str(line.trim()) {
                     received_clone.lock().unwrap().push(event);
                 }
                 let ack = serde_json::to_string(&CtlResponse::Ok {
@@ -88,7 +88,7 @@ fn parse_ask_question_supports_both_array_and_json_encoded_string() {
 #[test]
 fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
     let tmp = tempfile::tempdir().unwrap();
-    let workers_dir = tmp.path().join("workers");
+    let agents_dir = tmp.path().join("agents");
     let proc_root = tmp.path().join("proc");
     let sock_path = tmp.path().join("hs.sock");
 
@@ -97,7 +97,7 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
 
     // First test with daemon OFFLINE: must still allow and write descriptor
     let offline_env = HookEnv {
-        workers_dir: workers_dir.clone(),
+        agents_dir: agents_dir.clone(),
         daemon_socket: sock_path.clone(),
         proc_root: proc_root.clone(),
         kitty_socket: Some("unix:/tmp/kitty-1".into()),
@@ -120,7 +120,7 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
     .to_string();
 
     assert_eq!(handle_agy_hook(&pre_json, &offline_env), "{\"decision\":\"allow\"}");
-    let desc_raw = std::fs::read_to_string(workers_dir.join("500.json")).unwrap();
+    let desc_raw = std::fs::read_to_string(agents_dir.join("500.json")).unwrap();
     let desc: serde_json::Value = serde_json::from_str(&desc_raw).unwrap();
     assert_eq!(desc["pid"], 500);
     assert_eq!(desc["session_id"], "conv-primary");
@@ -136,7 +136,7 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
     .to_string();
     assert_eq!(handle_agy_hook(&subagent_json, &offline_env), "{\"decision\":\"allow\"}");
     let desc_after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("500.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("500.json")).unwrap())
             .unwrap();
     assert_eq!(desc_after["session_id"], "conv-primary");
 
@@ -183,11 +183,11 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
     assert_eq!(handle_agy_hook(&stop_json, &online_env), "{}");
 
     let events = received.lock().unwrap();
-    assert!(events.iter().any(|e| matches!(e, WorkerEvent::QuestionAnswered { pid: 500, .. })));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::QuestionAnswered { pid: 500, .. })));
     let completed = events
         .iter()
         .find_map(|e| match e {
-            WorkerEvent::TurnCompleted {
+            AgentEvent::TurnCompleted {
                 pid: 500,
                 kitty_focused,
                 canceled,
@@ -203,7 +203,7 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
 #[test]
 fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
     let tmp = tempfile::tempdir().unwrap();
-    let workers_dir = tmp.path().join("workers");
+    let agents_dir = tmp.path().join("agents");
     let proc_root = tmp.path().join("proc");
     let sock_path = tmp.path().join("hs.sock");
 
@@ -213,7 +213,7 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
     let (received, _server) = spawn_fake_ctl_server(&sock_path);
 
     let env = HookEnv {
-        workers_dir: workers_dir.clone(),
+        agents_dir: agents_dir.clone(),
         daemon_socket: sock_path,
         proc_root,
         kitty_socket: Some("unix:/tmp/kitty-2".into()),
@@ -242,7 +242,7 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
 
     assert_eq!(handle_agy_hook(&pre_json, &env), "{\"decision\":\"allow\"}");
     let desc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("700.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("700.json")).unwrap())
             .unwrap();
     assert_eq!(desc["state"], "waiting");
     assert_eq!(desc["session_id"], "conv-proto");
@@ -263,14 +263,14 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
 
     assert_eq!(handle_agy_hook(&post_json, &env), "{}");
     let desc_after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("700.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("700.json")).unwrap())
             .unwrap();
     assert_eq!(desc_after["state"], "working");
 
     let events = received.lock().unwrap();
     assert!(events.iter().any(|e| matches!(
         e,
-        WorkerEvent::Registered {
+        AgentEvent::Registered {
             pid: 700,
             transcript_path: Some(p),
             ..
@@ -279,7 +279,7 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
     let question = events
         .iter()
         .find_map(|e| match e {
-            WorkerEvent::NeedsInput {
+            AgentEvent::NeedsInput {
                 pid: 700, question, ..
             } => Some(question),
             _ => None,
@@ -294,14 +294,14 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, WorkerEvent::QuestionAnswered { pid: 700, .. }))
+            .any(|e| matches!(e, AgentEvent::QuestionAnswered { pid: 700, .. }))
     );
 }
 
 #[test]
 fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
     let tmp = tempfile::tempdir().unwrap();
-    let workers_dir = tmp.path().join("workers");
+    let agents_dir = tmp.path().join("agents");
     let proc_root = tmp.path().join("proc");
     let sock_path = tmp.path().join("hs.sock");
 
@@ -311,7 +311,7 @@ fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
     let (received, _server) = spawn_fake_ctl_server(&sock_path);
 
     let env = HookEnv {
-        workers_dir: workers_dir.clone(),
+        agents_dir: agents_dir.clone(),
         daemon_socket: sock_path,
         proc_root,
         kitty_socket: Some("unix:/tmp/kitty-3".into()),
@@ -336,7 +336,7 @@ fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
 
     assert_eq!(handle_agy_hook(&pre_json, &env), "{\"decision\":\"allow\"}");
     let desc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(workers_dir.join("800.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("800.json")).unwrap())
             .unwrap();
     assert_eq!(desc["state"], "waiting");
 
@@ -344,7 +344,7 @@ fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
     let question = events
         .iter()
         .find_map(|e| match e {
-            WorkerEvent::NeedsInput {
+            AgentEvent::NeedsInput {
                 pid: 800, question, ..
             } => Some(question),
             _ => None,

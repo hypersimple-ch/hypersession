@@ -7,10 +7,10 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
-pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Worker names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
+pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Agent turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
+pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Agent names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
 pub const MAX_COMPACTED_HISTORY_CHARS: usize = 800;
-pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "You transform raw spoken transcripts (and optional intervening Orchestrator clarifying questions) into a clear, self-contained coding Worker prompt. Restructure hesitant or rambling speech into clear, coherent prose strictly in the user's original language: never translate. Preserve 100% of domain terms, technical identifiers, file and symbol names, constraints, nuances, examples, and loose hint keywords. Strip fillers, hesitations, verbal connectors, repetitions, Orchestrator addressing prefixes (such as \"dis lui de\", \"transmets au worker\", \"tell the worker to\"), meta Q&A framing, and target routing or project selection framing. Merge clarifying exchanges into one unified prompt without inventing requirements or summarizing away detail. Follow the target mode instructions: for Dispatch, strip addressing and routing framing; for Skill, strip skill invocation framing and keep only the prompt arguments; for InlineWorkerCreate, strip project, model, provider, branch, and Worker naming setup phrasing and keep only the task instructions. Output only the refined Worker prompt as plain text, with no preamble, quotes, or commentary.";
+pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "You transform raw spoken transcripts (and optional intervening Orchestrator clarifying questions) into a clear, self-contained coding Agent prompt. Restructure hesitant or rambling speech into clear, coherent prose strictly in the user's original language: never translate. Preserve 100% of domain terms, technical identifiers, file and symbol names, constraints, nuances, examples, and loose hint keywords. Strip fillers, hesitations, verbal connectors, repetitions, Orchestrator addressing prefixes, meta Q&A framing, and target routing or project selection framing. Merge clarifying exchanges into one unified prompt without inventing requirements or summarizing away detail. Follow the target mode instructions: for Dispatch, strip addressing and routing framing; for Skill, strip skill invocation framing and keep only the prompt arguments; for InlineAgentCreate, strip project, model, provider, branch, and Agent naming setup phrasing and keep only the task instructions. Output only the refined Agent prompt as plain text, with no preamble, quotes, or commentary.";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -26,7 +26,7 @@ pub struct TranscriptExcerpt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryInput {
-    pub worker_name: String,
+    pub agent_name: String,
     pub reason: AttentionReason,
     pub pending_question_text: Option<String>,
     pub error_message: Option<String>,
@@ -59,7 +59,7 @@ pub struct PromptDialogueTurn {
 pub enum PromptRefinementMode {
     Dispatch,
     Skill { skill_name: String },
-    InlineWorkerCreate,
+    InlineAgentCreate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +236,7 @@ impl TurnSummarizer {
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "worker_turn_summary",
+                    "name": "agent_turn_summary",
                     "strict": true,
                     "schema": {
                         "type": "object",
@@ -248,7 +248,7 @@ impl TurnSummarizer {
                             },
                             "summary": {
                                 "type": "string",
-                                "description": "1 ultra-short sentence (max 15 words) of what the Worker did or hit."
+                                "description": "1 ultra-short sentence (max 15 words) of what the Agent did or hit."
                             },
                             "needs_from_user": {
                                 "type": ["string", "null"],
@@ -396,15 +396,15 @@ impl TurnSummarizer {
 fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, ()> {
     let mode_line = match &input.mode {
         PromptRefinementMode::Dispatch => {
-            "Target mode: Dispatch to the focused Worker. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
+            "Target mode: Dispatch to the focused Agent. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
         }
         PromptRefinementMode::Skill { skill_name } => {
             format!(
                 "Target mode: Skill prompt for '{skill_name}'. Strip skill invocation framing and keep only the prompt arguments for the skill."
             )
         }
-        PromptRefinementMode::InlineWorkerCreate => {
-            "Target mode: Inline Worker creation prompt. Strip project, model, provider, branch, and Worker naming setup phrasing and keep only the task instructions for the new Worker.".to_string()
+        PromptRefinementMode::InlineAgentCreate => {
+            "Target mode: Inline Agent creation prompt. Strip project, model, provider, branch, and Agent naming setup phrasing and keep only the task instructions for the new Agent.".to_string()
         }
     };
 
@@ -439,7 +439,7 @@ fn normalize_api_key(api_key: Option<String>) -> Option<String> {
 
 pub fn build_user_prompt(input: &SummaryInput) -> String {
     let mut parts = Vec::new();
-    parts.push(format!("Worker: {}", input.worker_name));
+    parts.push(format!("Agent: {}", input.agent_name));
     parts.push(format!("Event reason: {}", input.reason.as_str()));
 
     if let Some(q) = input
@@ -505,7 +505,7 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
             let summary = compact_text(
                 &format!(
                     "{} failed: {}",
-                    input.worker_name,
+                    input.agent_name,
                     compact_text(err_text, MAX_FALLBACK_CHARS)
                 ),
                 MAX_SUMMARY_CHARS,
@@ -527,7 +527,7 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
                 .filter(|s| !s.trim().is_empty())
                 .or(last_assistant)
                 .or(last_any)
-                .unwrap_or("Worker needs clarification to proceed.");
+                .unwrap_or("Agent needs clarification to proceed.");
             let text = compact_text(q, MAX_FALLBACK_CHARS);
             SummaryResult {
                 status: AttentionReason::NeedsInput,
@@ -537,7 +537,7 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
             }
         }
         AttentionReason::Completed => {
-            let fallback_default = format!("{} completed its turn.", input.worker_name);
+            let fallback_default = format!("{} completed its turn.", input.agent_name);
             let raw = last_assistant.or(last_any).unwrap_or(&fallback_default);
             let text = compact_text(raw, MAX_FALLBACK_CHARS);
             let needs_from_user = if text.ends_with('?') {

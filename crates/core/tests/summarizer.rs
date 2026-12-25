@@ -82,7 +82,7 @@ async fn summarizer_sends_strict_json_schema_and_parses_response() {
     let summarizer = TurnSummarizer::new(url, Some("sk-test".into()), "gpt-4.1-mini".into());
 
     let input = SummaryInput {
-        worker_name: "Auth".into(),
+        agent_name: "Auth".into(),
         reason: AttentionReason::NeedsInput,
         pending_question_text: Some("Which callback URL?".into()),
         error_message: None,
@@ -114,7 +114,7 @@ async fn summarizer_sends_strict_json_schema_and_parses_response() {
     assert_eq!(payload["response_format"]["type"], "json_schema");
     assert_eq!(
         payload["response_format"]["json_schema"]["name"],
-        "worker_turn_summary"
+        "agent_turn_summary"
     );
     assert_eq!(payload["response_format"]["json_schema"]["strict"], true);
     let schema = &payload["response_format"]["json_schema"]["schema"];
@@ -122,13 +122,13 @@ async fn summarizer_sends_strict_json_schema_and_parses_response() {
     assert!(payload["messages"][1]["content"]
         .as_str()
         .unwrap()
-        .contains("Worker: Auth"));
+        .contains("Agent: Auth"));
 }
 
 #[tokio::test]
 async fn summarizer_falls_back_deterministically_on_missing_key_http_error_bad_json_and_unreachable() {
     let input_failed = SummaryInput {
-        worker_name: "Build".into(),
+        agent_name: "Build".into(),
         reason: AttentionReason::Failed,
         pending_question_text: None,
         error_message: Some("cargo   build   failed\nwith exit 101".into()),
@@ -151,7 +151,7 @@ async fn summarizer_falls_back_deterministically_on_missing_key_http_error_bad_j
     let (err_url, _, h1) = spawn_http_server("500 Internal Server Error", "{}".into()).await;
     let http_err = TurnSummarizer::new(err_url, Some("sk-test".into()), "gpt-4.1-mini".into());
     let input_completed = SummaryInput {
-        worker_name: "Nav".into(),
+        agent_name: "Nav".into(),
         reason: AttentionReason::Completed,
         pending_question_text: None,
         error_message: None,
@@ -183,7 +183,7 @@ async fn summarizer_falls_back_deterministically_on_missing_key_http_error_bad_j
     let (bad_url, _, h2) = spawn_http_server("200 OK", bad_body).await;
     let bad_json = TurnSummarizer::new(bad_url, Some("sk-test".into()), "gpt-4.1-mini".into());
     let input_needs = SummaryInput {
-        worker_name: "Db".into(),
+        agent_name: "Db".into(),
         reason: AttentionReason::NeedsInput,
         pending_question_text: Some("Run migration now?".into()),
         error_message: None,
@@ -254,8 +254,8 @@ async fn summarizer_compacts_conversation_history_via_http_endpoint() {
         sample_msg(
             "m2",
             OrchestratorRole::Tool,
-            "list_workers ok",
-            Some("list_workers"),
+            "list_agents ok",
+            Some("list_agents"),
             Some(true),
         ),
         sample_msg(
@@ -292,7 +292,7 @@ async fn summarizer_compacts_conversation_history_via_http_endpoint() {
     let user_content = payload["messages"][1]["content"].as_str().unwrap();
     assert!(user_content.contains("Previous summary:\nEarlier: kicked off Auth."));
     assert!(user_content.contains("[User] How is Nav?"));
-    assert!(user_content.contains("[Tool] list_workers ok"));
+    assert!(user_content.contains("[Tool] list_agents ok"));
     assert!(user_content.contains("[Orchestrator] Nav is done; Auth needs JWT decision."));
 }
 
@@ -303,8 +303,8 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
         sample_msg(
             "m2",
             OrchestratorRole::Tool,
-            "list_workers ok",
-            Some("list_workers"),
+            "list_agents ok",
+            Some("list_agents"),
             Some(true),
         ),
         sample_msg(
@@ -328,7 +328,7 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
     assert!(fb.contains("Init"));
     assert!(fb.contains("U: Check Auth"));
     assert!(fb.contains("O: Auth waiting on OAuth URL."));
-    assert!(!fb.contains("list_workers ok"));
+    assert!(!fb.contains("list_agents ok"));
     assert!(fb.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
 
     // HTTP 500 error also falls back deterministically.
@@ -344,12 +344,12 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
     let tool_only = vec![sample_msg(
         "t1",
         OrchestratorRole::Tool,
-        "list_workers ok",
-        Some("list_workers"),
+        "list_agents ok",
+        Some("list_agents"),
         Some(true),
     )];
     let compact_tool = deterministic_compact_history(None, &tool_only, MAX_COMPACTED_HISTORY_CHARS);
-    assert!(compact_tool.contains("T: list_workers ok"));
+    assert!(compact_tool.contains("T: list_agents ok"));
 
     // When conversational turns exist, bare "<tool> ok" lines are dropped
     // while enriched tool logs with "(" / ":" context are preserved.
@@ -358,15 +358,15 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
         sample_msg(
             "t1",
             OrchestratorRole::Tool,
-            "list_workers ok",
-            Some("list_workers"),
+            "list_agents ok",
+            Some("list_agents"),
             Some(true),
         ),
         sample_msg(
             "t2",
             OrchestratorRole::Tool,
-            "dispatch_to_worker(Nav): ok",
-            Some("dispatch_to_worker"),
+            "dispatch_to_agent(Nav): ok",
+            Some("dispatch_to_agent"),
             Some(true),
         ),
         sample_msg(
@@ -379,9 +379,9 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
     ];
     let compact_mixed =
         deterministic_compact_history(None, &mixed_tools, MAX_COMPACTED_HISTORY_CHARS);
-    assert!(!compact_mixed.contains("list_workers ok"), "{compact_mixed}");
+    assert!(!compact_mixed.contains("list_agents ok"), "{compact_mixed}");
     assert!(
-        compact_mixed.contains("dispatch_to_worker(Nav): ok"),
+        compact_mixed.contains("dispatch_to_agent(Nav): ok"),
         "{compact_mixed}"
     );
     assert!(
@@ -452,7 +452,7 @@ async fn summarizer_applies_config_and_settings_entries_live_across_clones() {
     let clone = summarizer.clone();
 
     let input = SummaryInput {
-        worker_name: "Nav".into(),
+        agent_name: "Nav".into(),
         reason: AttentionReason::Completed,
         pending_question_text: None,
         error_message: None,
@@ -546,7 +546,7 @@ async fn summarizer_apply_settings_entries_ignores_invalid_unrelated_fields() {
     summarizer.apply_settings_entries(&entries);
 
     let input = SummaryInput {
-        worker_name: "Nav".into(),
+        agent_name: "Nav".into(),
         reason: AttentionReason::Completed,
         pending_question_text: None,
         error_message: None,
@@ -584,9 +584,7 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         "hint",
         "filler",
         "repetition",
-        "dis lui de",
-        "transmets au worker",
-        "tell the worker to",
+        "orchestrator addressing prefixes",
         "without inventing",
         "dispatch",
         "skill",
@@ -594,7 +592,7 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         "model",
         "provider",
         "branch",
-        "worker naming",
+        "agent naming",
     ] {
         assert!(
             sys_lower.contains(needle),
@@ -620,14 +618,14 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
             vec!["grill-me"],
         ),
         (
-            PromptRefinementMode::InlineWorkerCreate,
+            PromptRefinementMode::InlineAgentCreate,
             vec![
-                "inline worker creation",
+                "inline agent creation",
                 "project",
                 "model",
                 "provider",
                 "branch",
-                "worker naming",
+                "agent naming",
             ],
         ),
     ] {

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, DaemonStatus, DispatchMode, PendingQuestion,
-    QuestionOption, TurnSource, VoiceProvider, VoiceState, WorkerCli, WorkerEvent, default_db_path,
+    QuestionOption, TurnSource, VoiceProvider, VoiceState, AgentCli, AgentEvent, default_db_path,
 };
 
 #[test]
@@ -15,9 +15,9 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
     assert_eq!(json, r#"{"type":"switch_provider","provider":"openai"}"#);
     assert_eq!(serde_json::from_str::<CtlRequest>(&json).unwrap(), req);
 
-    let event_req = CtlRequest::WorkerEvent {
-        event: WorkerEvent::NeedsInput {
-            cli: WorkerCli::Agy,
+    let event_req = CtlRequest::AgentEvent {
+        event: AgentEvent::NeedsInput {
+            cli: AgentCli::Agy,
             pid: 4242,
             question: PendingQuestion {
                 request_id: "req-1".into(),
@@ -51,8 +51,8 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
             muted: true,
             ptt_active: false,
             aec_enabled: true,
-            focused_worker_id: Some("w-1".into()),
-            worker_count: 2,
+            focused_agent_id: Some("w-1".into()),
+            agent_count: 2,
             attention_count: 1,
             context_usage: None,
         }),
@@ -93,8 +93,8 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     );
     assert_eq!(cfg.summarizer_model, "gemini-3.5-flash-lite");
-    assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
-    assert_eq!(cfg.default_worker_model, None);
+    assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
+    assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
     assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
@@ -123,16 +123,16 @@ fn default_db_path_uses_xdg_state_home_or_local_state_fallback() {
 
     let mut env = HashMap::new();
     env.insert("XDG_STATE_HOME".into(), "/custom/state".into());
-    env.insert("DEFAULT_WORKER_CLI".into(), "agy".into());
-    env.insert("DEFAULT_WORKER_MODEL".into(), "gemini-4-neon-high".into());
+    env.insert("DEFAULT_AGENT_CLI".into(), "agy".into());
+    env.insert("DEFAULT_AGENT_MODEL".into(), "gemini-4-neon-high".into());
     let cfg = AppConfig::from_map(&env).unwrap();
     assert_eq!(
         cfg.db_path,
         PathBuf::from("/custom/state/hypersession/hypersession.db")
     );
-    assert_eq!(cfg.default_worker_cli, WorkerCli::Agy);
+    assert_eq!(cfg.default_agent_cli, AgentCli::Agy);
     assert_eq!(
-        cfg.default_worker_model.as_deref(),
+        cfg.default_agent_model.as_deref(),
         Some("gemini-4-neon-high")
     );
 }

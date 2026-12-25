@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use hypersession_core::{PendingQuestion, QuestionOption};
 use hypersession_terminal::{
     AnswerDeliveryMethod, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
-    TransportError, WorkerTarget, answer_agy_question, answer_omp_question, match_question_option,
+    TransportError, AgentTarget, answer_agy_question, answer_omp_question, match_question_option,
 };
 
 #[derive(Default)]
@@ -117,8 +117,8 @@ impl TerminalTransport for RecordingTransport {
     }
 }
 
-fn target(pid: u32) -> WorkerTarget<'static> {
-    WorkerTarget {
+fn target(pid: u32) -> AgentTarget<'static> {
+    AgentTarget {
         pid,
         kitty_socket: Some("unix:/tmp/kitty-1"),
         kitty_window_id: Some(7),

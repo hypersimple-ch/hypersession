@@ -150,7 +150,7 @@ async fn runtime_apply_settings_config_updates_summarizer_live_and_notifies() {
     let res = runtime
         .summarizer()
         .summarize(&SummaryInput {
-            worker_name: "Api".into(),
+            agent_name: "Api".into(),
             reason: AttentionReason::Completed,
             pending_question_text: None,
             error_message: None,

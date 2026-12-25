@@ -7,7 +7,7 @@ use chrono::Utc;
 use hypersession_core::{
     ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole, PromptDialogueTurn,
     PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, TurnSummarizer,
-    VoiceProvider, VoiceState, WorkerStatus,
+    VoiceProvider, VoiceState, AgentStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
@@ -230,10 +230,10 @@ fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) ->
     if arguments.get("option").is_some_and(|v| !v.is_null()) {
         return true;
     }
-    let worker_arg = arguments.get("worker").and_then(Value::as_str);
+    let agent_arg = arguments.get("agent").and_then(Value::as_str);
     runtime
-        .find_target_worker(worker_arg)
-        .is_some_and(|w| w.status == WorkerStatus::NeedsInput && w.pending_question.is_some())
+        .find_target_agent(agent_arg)
+        .is_some_and(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
 }
 
 fn plan_tool_transcript(
@@ -247,7 +247,7 @@ fn plan_tool_transcript(
         return ToolTranscriptPlan::None;
     }
     match name {
-        "dispatch_to_worker" => {
+        "dispatch_to_agent" => {
             if defer_focus_check {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::DeferredDispatch {
@@ -273,10 +273,10 @@ fn plan_tool_transcript(
                 }
             }
         }
-        "create_worker" if has_non_empty_str_arg(arguments, "prompt") => {
+        "create_agent" if has_non_empty_str_arg(arguments, "prompt") => {
             let (dialogue, watermark) = transcript_buffer.snapshot();
             ToolTranscriptPlan::Refine {
-                mode: PromptRefinementMode::InlineWorkerCreate,
+                mode: PromptRefinementMode::InlineAgentCreate,
                 target_field: "prompt",
                 summarizer: runtime.summarizer().clone(),
                 dialogue,
@@ -307,22 +307,22 @@ fn plan_tool_transcript(
                 }
             }
         }
-        "answer_worker_question" => {
+        "answer_agent_question" => {
             let (_, watermark) = transcript_buffer.snapshot();
             ToolTranscriptPlan::ClearOnly {
                 watermark,
                 clear_on_error: false,
             }
         }
-        "read_worker_context"
-        | "get_worker_diff"
-        | "list_workers"
+        "read_agent_context"
+        | "get_agent_diff"
+        | "list_agents"
         | "list_projects"
         | "list_models"
-        | "cancel_worker"
-        | "archive_worker"
-        | "reset_worker_branch"
-        | "control_worker_cli"
+        | "cancel_agent"
+        | "archive_agent"
+        | "reset_agent_branch"
+        | "control_agent_cli"
         | "drain_attention_queue" => {
             let (_, watermark) = transcript_buffer.snapshot();
             ToolTranscriptPlan::ClearOnly {
@@ -721,7 +721,7 @@ impl OrchestratorHarness {
         self.standby.seed_wake_audio_from_pre_roll();
         let wake_audio = self.standby.wake_audio.drain_all();
         // When resuming, build_session_config already loaded persisted SQLite history
-        // and live Worker state, so pending silent syncs would duplicate context.
+        // and live Agent state, so pending silent syncs would duplicate context.
         let silent_syncs: Vec<String> = if resumed {
             self.standby.pending_silent_syncs.clear();
             Vec::new()
@@ -1323,7 +1323,7 @@ impl OrchestratorHarness {
                     obj.remove("prompt");
                 }
                 let pending_focus_waits: Vec<watch::Receiver<bool>> =
-                    if matches!(name.as_str(), "dispatch_to_worker" | "call_skill") {
+                    if matches!(name.as_str(), "dispatch_to_agent" | "call_skill") {
                         self.in_flight_tools
                             .values()
                             .filter(|t| t.changes_focus && !t.cancelled)
@@ -1334,7 +1334,7 @@ impl OrchestratorHarness {
                     };
                 let changes_focus = match name.as_str() {
                     "switch_focus" => true,
-                    "create_worker" => arguments
+                    "create_agent" => arguments
                         .get("focus")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
@@ -1508,15 +1508,15 @@ fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
     let ok = output.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let mut ctx_parts: Vec<&str> = Vec::new();
 
-    if let Some(worker) = output
-        .pointer("/worker/name")
+    if let Some(agent) = output
+        .pointer("/agent/name")
         .and_then(Value::as_str)
-        .or_else(|| args.get("worker").and_then(Value::as_str))
-        .or_else(|| output.get("workerId").and_then(Value::as_str))
+        .or_else(|| args.get("agent").and_then(Value::as_str))
+        .or_else(|| output.get("agentId").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        ctx_parts.push(worker);
+        ctx_parts.push(agent);
     }
 
     match name {
@@ -1532,7 +1532,7 @@ fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
                 ctx_parts.push(skill);
             }
         }
-        "control_worker_cli" => {
+        "control_agent_cli" => {
             if let Some(action) = args
                 .get("action")
                 .and_then(Value::as_str)
@@ -1542,7 +1542,7 @@ fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
                 ctx_parts.push(action);
             }
         }
-        "reset_worker_branch" => {
+        "reset_agent_branch" => {
             if let Some(base_branch) = args
                 .get("baseBranch")
                 .and_then(Value::as_str)

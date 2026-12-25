@@ -18,7 +18,7 @@ use hypersession_orchestrator::{
     UltraBriefBilingualProfile,
 };
 use hypersession_terminal::{
-    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyWorkerBackend, WorkerBackend,
+    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyAgentBackend, AgentBackend,
     handle_agy_hook, install,
 };
 use hypersession_tools::builtin_tool_registry;
@@ -227,7 +227,7 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         &process_env,
     )
     .context("failed to bootstrap configuration from SQLite")?;
-    let backend: Arc<dyn WorkerBackend> = Arc::new(KittyWorkerBackend::new(
+    let backend: Arc<dyn AgentBackend> = Arc::new(KittyAgentBackend::new(
         Arc::new(KittyOmpTransport::new()),
         DiscoveryPaths::default_paths(),
     ));

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, Store, TurnSource, VoiceProvider, VoiceState, WorkerCli,
-    WorkerEvent,
+    AppConfig, CtlRequest, CtlResponse, Store, TurnSource, VoiceProvider, VoiceState, AgentCli,
+    AgentEvent,
 };
 use hypersession_daemon::{DaemonError, DaemonRuntime, send_ctl_request, start_ctl_server};
 use tokio::net::UnixListener;
@@ -19,7 +19,7 @@ fn test_config(socket: std::path::PathBuf, db: std::path::PathBuf) -> AppConfig 
 }
 
 #[tokio::test]
-async fn ctl_server_handles_all_actions_and_worker_event_roundtrip() {
+async fn ctl_server_handles_all_actions_and_agent_event_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("hs.sock");
     let db = dir.path().join("hs.db");
@@ -154,12 +154,12 @@ async fn ctl_server_handles_all_actions_and_worker_event_roundtrip() {
     };
     assert_eq!(st.provider, VoiceProvider::Elevenlabs);
 
-    // WorkerEvent placeholder accept/ack
+    // AgentEvent placeholder accept/ack
     let ev_resp = send_ctl_request(
         &sock,
-        &CtlRequest::WorkerEvent {
-            event: WorkerEvent::TurnStarted {
-                cli: WorkerCli::Omp,
+        &CtlRequest::AgentEvent {
+            event: AgentEvent::TurnStarted {
+                cli: AgentCli::Omp,
                 pid: 9999,
                 source: Some(TurnSource::Keyboard),
             },
