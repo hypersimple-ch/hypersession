@@ -3,13 +3,57 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hypersession_core::{DispatchMode, ToolSpec};
 use hypersession_daemon::{CallSkillResult, DaemonRuntime};
-use hypersession_terminal::CliControlAction;
+use hypersession_terminal::{CliControlAction, QuestionAnswerInput};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{
     compact_agent_json, opt_str, req_str, resolve_optional_agent_id, resolve_agent_id,
 };
 use crate::{Tool, ToolContext};
+
+fn parse_one_based_index_value(v: &Value) -> Result<usize, String> {
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| "invalid option index (expected positive 1-based integer)".to_string())
+}
+
+fn parse_options_array(v: &Value) -> Result<Vec<usize>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "invalid 'options' parameter (expected array of 1-based integers)".to_string())?;
+    arr.iter().map(parse_one_based_index_value).collect()
+}
+
+fn parse_answers_array(v: &Value) -> Result<Vec<QuestionAnswerInput>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "invalid 'answers' parameter (expected array of answer objects)".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "invalid entry in 'answers' (expected object)".to_string())?;
+        let text = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let options = if let Some(opts_val) = obj.get("options").filter(|v| !v.is_null()) {
+            parse_options_array(opts_val)?
+        } else if let Some(opt_val) = obj.get("option").filter(|v| !v.is_null()) {
+            vec![parse_one_based_index_value(opt_val)?]
+        } else {
+            Vec::new()
+        };
+        if options.is_empty() && text.is_empty() {
+            return Err("each entry in 'answers' must include 'option', 'options', or 'message'".to_string());
+        }
+        out.push(QuestionAnswerInput { text, options });
+    }
+    Ok(out)
+}
 
 pub const GROUP_AGENTS_CONTROL: &str = "agents.control";
 
@@ -38,44 +82,71 @@ impl Tool for DispatchToAgentTool {
         ToolSpec {
             name: "dispatch_to_agent".to_string(),
             group: GROUP_AGENTS_CONTROL.to_string(),
-            description: "Send a directive to the focused Agent (by default when no agent is specified), an immediate mid-turn follow-up, or a reply to an Agent's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
+            description: "Send a directive to the focused Agent (by default when no agent is specified), an immediate mid-turn follow-up, or a reply to an Agent's pending question (automatically selects single/multi-select TUI options or submits free-text when status == needs_input, without cancelling active turns). Supports advancing question by question or answering multiple consecutive questions in one call via 'answers'.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Full, faithful directive, follow-up clarification, or reply to a pending question for the Agent. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
+                    "message": { "type": "string", "description": "Full, faithful directive, follow-up clarification, or reply to a pending question for the Agent. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity. Optional when replying via 'option', 'options', or 'answers'." },
                     "agent": { "type": "string", "description": "Target Agent id or name (defaults to Focus)." },
                     "option": {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional 1-based option index (e.g. 1, 2, 3) when replying to an Agent whose status is needs_input with listed pending_question options and the user picks one of those options cleanly without extra free-text constraints. Omit for free-text ('Other') replies, when adding extra constraints beyond the option label, or for normal dispatches."
                     },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Optional list of 1-based option indices for a multi_select pending_question (e.g. [1, 3])."
+                    },
+                    "answers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "option": { "type": "integer", "description": "1-based option index for single-select." },
+                                "options": {
+                                    "type": "array",
+                                    "items": { "type": "integer" },
+                                    "description": "1-based option indices for multi_select."
+                                },
+                                "message": { "type": "string", "description": "Free-text ('Other') answer or spoken answer text." }
+                            }
+                        },
+                        "description": "Optional ordered list of answers for consecutive pending_question items (starting from the current active question) when the user answers multiple questions in one turn."
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
-                        "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy without waiting for task end or cancelling). Use 'queue' only to defer after current turn on omp, and 'interrupt' only on explicit user stop/override request."
+                        "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy after the current step without waiting for turn end or cancelling). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
                     }
                 },
-                "required": ["message"]
+                "required": []
             }),
         }
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let message = req_str(&args, "message")?;
+        let message = opt_str(&args, "message");
         let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let option = match args.get("option") {
             None | Some(Value::Null) => None,
-            Some(v) => {
-                let idx = v
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| {
-                        "invalid option index (expected positive 1-based integer)".to_string()
-                    })?;
-                Some(idx)
-            }
+            Some(v) => Some(parse_one_based_index_value(v)?),
         };
+        let options = match args.get("options") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_options_array(v)?),
+        };
+        let answers = match args.get("answers") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_answers_array(v)?),
+        };
+        if message.is_none()
+            && option.is_none()
+            && options.as_ref().is_none_or(Vec::is_empty)
+            && answers.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Err("missing required parameter 'message' (or 'option'/'options'/'answers' for a pending question)".to_string());
+        }
         let mode = match opt_str(&args, "mode") {
             Some("steer") => DispatchMode::Steer,
             Some("queue") => DispatchMode::Queue,
@@ -89,7 +160,14 @@ impl Tool for DispatchToAgentTool {
         };
         let result = self
             .runtime
-            .dispatch_to_agent_detailed(agent_id.as_deref(), message, mode, option)
+            .dispatch_to_agent_with_answers(
+                agent_id.as_deref(),
+                message,
+                mode,
+                option,
+                options,
+                answers,
+            )
             .await
             .map_err(|e| e.to_string())?;
         let mut out = json!({ "agent": compact_agent_json(&result.agent), "mode": mode });
@@ -129,7 +207,7 @@ impl Tool for CallSkillTool {
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
-                        "description": "Delivery mode (defaults to steer/queue; interrupt only on explicit request)."
+                        "description": "Delivery mode: default 'steer' (delivers mid-turn without cancelling on both omp and agy). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
                     }
                 },
                 "required": ["skill"]

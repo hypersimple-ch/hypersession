@@ -12,8 +12,10 @@ pub mod transcripts;
 pub mod transport;
 
 pub use adapters::{
-    CliControlAction, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp, dispatch_slash_command, list_omp_models,
+    AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
+    DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, cancel_agy, cancel_omp, control_agy, control_omp,
+    dispatch_agy, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
+    dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
     KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, AgentBackend, AgentContext,
@@ -50,9 +52,11 @@ pub use proc::{
     read_proc_stat_from,
 };
 pub use questions::{
-    AnswerDeliveryMethod, AnswerQuestionResult, MatchedOption, answer_agy_question,
-    answer_omp_question, answer_agent_question_with_cli, is_other_option, match_question_option,
-    screen_shows_question,
+    AnswerDeliveryMethod, AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, MatchedOption,
+    QuestionAnswerInput, answer_agent_question_with_cli, answer_agent_questions_with_cli,
+    answer_agent_questions_with_delay, answer_agy_question, answer_omp_question, is_other_option,
+    match_item_multi_options, match_item_option, match_question_option, screen_shows_item,
+    screen_shows_question, screen_shows_submit_confirmation,
 };
 pub use skills::{
     SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,

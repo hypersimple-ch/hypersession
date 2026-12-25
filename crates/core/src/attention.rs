@@ -1,4 +1,6 @@
-use crate::{AttentionItem, Store, StoreError, TurnBoundaryDecision};
+use std::collections::HashMap;
+
+use crate::{AttentionItem, AttentionReason, PendingQuestion, Store, StoreError, TurnBoundaryDecision};
 
 /// Evaluates the SQLite Attention Queue at a Turn Boundary:
 /// - 0 waiting -> `TurnBoundaryDecision::None`
@@ -19,6 +21,15 @@ pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, Sto
 /// Formats a Turn Boundary decision into the Orchestrator prompt text.
 /// Returns `None` for `TurnBoundaryDecision::None`.
 pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<String> {
+    format_turn_boundary_prompt_with_questions(decision, &HashMap::new())
+}
+
+/// Formats a Turn Boundary decision into the Orchestrator prompt text, embedding all
+/// remaining structured questions and numbered options for `NeedsInput` Agents when provided.
+pub fn format_turn_boundary_prompt_with_questions(
+    decision: &TurnBoundaryDecision,
+    pending_by_agent: &HashMap<String, PendingQuestion>,
+) -> Option<String> {
     match decision {
         TurnBoundaryDecision::None => None,
         TurnBoundaryDecision::ConfirmNext { item } => {
@@ -29,13 +40,20 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
                 .filter(|s| !s.is_empty())
                 .map(|s| format!(" Besoin : {s}."))
                 .unwrap_or_default();
-            Some(format!(
+            let mut text = format!(
                 "[TURN_BOUNDARY:CONFIRM_NEXT] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre, signale brièvement que l'Agent \"{}\" est maintenant \"{}\" ({}),{} puis demande confirmation avant de passer à la suite. Une fois confirmé, appelle `switch_focus` et redonne le contexte (nom de l'Agent et état actuel) avant d'aborder le point.",
                 item.agent_name,
                 item.reason.as_str(),
                 item.summary,
                 needs,
-            ))
+            );
+            if item.reason == AttentionReason::NeedsInput
+                && let Some(pq) = pending_by_agent.get(&item.agent_id)
+            {
+                text.push('\n');
+                text.push_str(&pq.format_remaining_for_context());
+            }
+            Some(text)
         }
         TurnBoundaryDecision::Briefing { items } => {
             let mut lines = Vec::with_capacity(items.len() + 1);
@@ -51,10 +69,19 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
                     .filter(|s| !s.is_empty())
                     .map(|s| format!(" — besoin : {s}"))
                     .unwrap_or_default();
+                let count_note = if item.reason == AttentionReason::NeedsInput
+                    && let Some(pq) = pending_by_agent.get(&item.agent_id)
+                    && pq.total_questions() > 1
+                {
+                    format!(" ({} questions)", pq.total_questions())
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "- {} [{}]: {}{}",
+                    "- {} [{}]{}: {}{}",
                     item.agent_name,
                     item.reason.as_str(),
+                    count_note,
                     item.summary,
                     needs,
                 ));

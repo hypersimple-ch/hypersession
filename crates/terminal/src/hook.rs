@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    CtlRequest, PendingQuestion, QuestionOption, AgentCli, AgentEvent, default_socket_path,
+    AgentCli, AgentEvent, CtlRequest, PendingQuestion, QuestionItem, QuestionOption,
+    default_socket_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -228,8 +229,9 @@ pub fn find_enclosing_agy_process(proc_root: &Path, start_pid: u32) -> (u32, Opt
     }
 }
 
-/// Parses `ask_question` payloads where `questions` (or the root value) may be
-/// either a raw JSON array or a JSON-encoded string containing an array.
+/// Parses `ask_question` / `ask` payloads where `questions` (or the root value) may be
+/// either a raw JSON array or a JSON-encoded string containing an array. Captures all
+/// questions in the payload.
 pub fn parse_ask_question_payload(
     tool_input: Option<&Value>,
     request_id: Option<&str>,
@@ -249,6 +251,9 @@ pub fn parse_ask_question_payload(
                 question: "User input requested".to_string(),
                 options: Vec::new(),
                 multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
                 raw_html: None,
                 created_at,
             };
@@ -271,42 +276,77 @@ pub fn parse_ask_question_payload(
         None
     };
 
-    if let Some(Value::Array(items)) = questions_val
-        && let Some(first) = items.first()
-        && let Some(obj) = first.as_object()
-    {
-        let question = obj
-            .get("question")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("User input requested")
-            .to_string();
-        let multi_select = obj
-            .get("is_multi_select")
-            .or_else(|| obj.get("multi_select"))
-            .or_else(|| obj.get("multiSelect"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let options = obj
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .filter_map(|(idx, opt)| parse_question_option(idx, opt))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+    if let Some(Value::Array(items)) = questions_val {
+        let parsed_questions: Vec<QuestionItem> = items
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let header = obj
+                    .get("header")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let question = obj
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("User input requested")
+                    .to_string();
+                let multi_select = obj
+                    .get("is_multi_select")
+                    .or_else(|| obj.get("multi_select"))
+                    .or_else(|| obj.get("multiSelect"))
+                    .or_else(|| obj.get("multi"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let options = obj
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .filter_map(|(idx, opt)| parse_question_option(idx, opt))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let recommended = obj
+                    .get("recommended")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&idx| idx < options.len());
 
-        return PendingQuestion {
-            request_id: req_id,
-            question,
-            options,
-            multi_select,
-            raw_html: None,
-            created_at,
-        };
+                Some(QuestionItem {
+                    id,
+                    header,
+                    question,
+                    options,
+                    multi_select,
+                    recommended,
+                })
+            })
+            .collect();
+
+        if let Some(first) = parsed_questions.first() {
+            return PendingQuestion {
+                request_id: req_id,
+                question: first.question.clone(),
+                options: first.options.clone(),
+                multi_select: first.multi_select,
+                questions: parsed_questions,
+                current_index: 0,
+                answered: Vec::new(),
+                raw_html: None,
+                created_at,
+            };
+        }
     }
 
     let fallback_q = input
@@ -322,6 +362,9 @@ pub fn parse_ask_question_payload(
         question: fallback_q,
         options: Vec::new(),
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at,
     }

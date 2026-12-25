@@ -4,9 +4,11 @@ use std::sync::Mutex;
 
 use hypersession_core::DispatchMode;
 use hypersession_terminal::{
-    CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
-    TransportError, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp, dispatch_slash_command, list_omp_models,
+    AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
+    DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
+    TerminalTransport, TransportError, cancel_agy, cancel_omp, control_agy, control_omp,
+    dispatch_agy, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
+    dispatch_slash_command, list_omp_models,
 };
 
 #[derive(Default)]
@@ -201,8 +203,26 @@ async fn omp_adapter_does_not_fallback_to_kitty_on_ipc_timeout_or_post_write_err
 }
 
 #[tokio::test]
-async fn agy_adapter_queues_with_bracketed_paste_and_escapes_only_on_interrupt() {
+async fn agy_adapter_steers_with_alt_m_queues_with_enter_and_escapes_only_on_interrupt() {
     let t = RecordingTransport::default();
+    dispatch_agy(&t, target(200), "steer me", DispatchMode::Steer)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_texts.lock().unwrap(),
+        vec![("unix:/tmp/kitty-1".into(), 7, "steer me".into(), true)]
+    );
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![(
+            "unix:/tmp/kitty-1".into(),
+            7,
+            vec![DEFAULT_AGY_ALTERNATE_SUBMIT_KEY.into()],
+        )]
+    );
+
+    t.sent_keys.lock().unwrap().clear();
+    t.sent_texts.lock().unwrap().clear();
     dispatch_agy(&t, target(200), "queue me", DispatchMode::Queue)
         .await
         .unwrap();
@@ -232,6 +252,116 @@ async fn agy_adapter_queues_with_bracketed_paste_and_escapes_only_on_interrupt()
     assert_eq!(
         *t.sent_keys.lock().unwrap(),
         vec![("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()])]
+    );
+}
+
+#[tokio::test]
+async fn agy_adapter_respects_send_immediately_and_custom_keybindings() {
+    let t = RecordingTransport::default();
+    let send_imm = AgyDispatchConfig {
+        queued_messages: AgyQueuedMessagesMode::SendImmediately,
+        alternate_submit_key: Some(DEFAULT_AGY_ALTERNATE_SUBMIT_KEY.to_string()),
+    };
+
+    dispatch_agy_with_config(&t, target(201), "steer imm", DispatchMode::Steer, &send_imm)
+        .await
+        .unwrap();
+    dispatch_agy_with_config(&t, target(201), "queue imm", DispatchMode::Queue, &send_imm)
+        .await
+        .unwrap();
+    dispatch_agy_with_config(
+        &t,
+        target(201),
+        "int imm",
+        DispatchMode::Interrupt,
+        &send_imm,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["alt+m".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+        ]
+    );
+
+    t.sent_keys.lock().unwrap().clear();
+    let custom_key = AgyDispatchConfig {
+        queued_messages: AgyQueuedMessagesMode::Queue,
+        alternate_submit_key: Some("ctrl+m".to_string()),
+    };
+    dispatch_agy_with_config(&t, target(201), "custom", DispatchMode::Steer, &custom_key)
+        .await
+        .unwrap();
+
+    let disabled = AgyDispatchConfig {
+        queued_messages: AgyQueuedMessagesMode::Queue,
+        alternate_submit_key: None,
+    };
+    dispatch_agy_with_config(&t, target(201), "fallback", DispatchMode::Steer, &disabled)
+        .await
+        .unwrap();
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["ctrl+m".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+        ]
+    );
+}
+
+#[test]
+fn agy_dispatch_config_loads_settings_and_sibling_keybindings() {
+    assert_eq!(
+        AgyDispatchConfig::load_from_settings_path(None),
+        AgyDispatchConfig::default()
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = tmp.path().join("settings.json");
+    let keybindings = tmp.path().join("keybindings.json");
+
+    // Missing files -> default.
+    assert_eq!(
+        AgyDispatchConfig::load_from_settings_path(Some(&settings)),
+        AgyDispatchConfig::default()
+    );
+
+    // Explicit queue + custom keybinding.
+    std::fs::write(&settings, r#"{"queuedMessages": "queue"}"#).unwrap();
+    std::fs::write(
+        &keybindings,
+        r#"{"prompt.submit_alternate": ["ctrl+m", "alt+enter"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        AgyDispatchConfig::load_from_settings_path(Some(&settings)),
+        AgyDispatchConfig {
+            queued_messages: AgyQueuedMessagesMode::Queue,
+            alternate_submit_key: Some("ctrl+m".to_string()),
+        }
+    );
+
+    // send-immediately + disabled keybinding ([]).
+    std::fs::write(&settings, r#"{"queuedMessages": "send-immediately"}"#).unwrap();
+    std::fs::write(&keybindings, r#"{"prompt.submit_alternate": []}"#).unwrap();
+    assert_eq!(
+        AgyDispatchConfig::load_from_settings_path(Some(&settings)),
+        AgyDispatchConfig {
+            queued_messages: AgyQueuedMessagesMode::SendImmediately,
+            alternate_submit_key: None,
+        }
+    );
+
+    // Invalid JSON -> defaults safely.
+    std::fs::write(&settings, "{not json").unwrap();
+    std::fs::write(&keybindings, "{also bad").unwrap();
+    assert_eq!(
+        AgyDispatchConfig::load_from_settings_path(Some(&settings)),
+        AgyDispatchConfig::default()
     );
 }
 
@@ -361,6 +491,42 @@ async fn dispatch_slash_command_uses_kitty_without_ipc_and_interrupts_only_when_
     assert_eq!(
         *t.sent_keys.lock().unwrap(),
         vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+        ]
+    );
+
+    t.sent_keys.lock().unwrap().clear();
+    t.sent_texts.lock().unwrap().clear();
+    let cfg = AgyDispatchConfig::default();
+    dispatch_agy_slash_command_with_config(&t, target(400), "/grill-me idea", DispatchMode::Steer, &cfg)
+        .await
+        .unwrap();
+    dispatch_agy_slash_command_with_config(&t, target(400), "/grill-me later", DispatchMode::Queue, &cfg)
+        .await
+        .unwrap();
+    dispatch_agy_slash_command_with_config(
+        &t,
+        target(400),
+        "/grill-me now\nline2",
+        DispatchMode::Interrupt,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *t.sent_texts.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, "/grill-me idea".into(), false),
+            ("unix:/tmp/kitty-1".into(), 7, "/grill-me later".into(), false),
+            ("unix:/tmp/kitty-1".into(), 7, "/grill-me now\nline2".into(), true),
+        ]
+    );
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["alt+m".into()]),
             ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
             ("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()]),
             ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),

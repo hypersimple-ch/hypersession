@@ -31,6 +31,9 @@ fn sample_question() -> PendingQuestion {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-24T00:00:00Z".to_string(),
     }

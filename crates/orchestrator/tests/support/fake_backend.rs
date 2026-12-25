@@ -145,17 +145,25 @@ impl AgentBackend for FakeAgentBackend {
         if use_fallback {
             Ok(AnswerQuestionResult {
                 matched_option: matched,
+                matched_options: Vec::new(),
                 used_other: false,
                 used_fallback: true,
                 delivery_method: AnswerDeliveryMethod::EscapeDispatchFallback,
+                answered_count: question.remaining_count(),
+                remaining_count: 0,
+                confirmed_submit: false,
             })
         } else {
             let _ = answer_agent_question_with_cli;
             Ok(AnswerQuestionResult {
                 matched_option: matched,
+                matched_options: Vec::new(),
                 used_other: false,
                 used_fallback: false,
                 delivery_method: AnswerDeliveryMethod::OptionKeypress,
+                answered_count: 1,
+                remaining_count: question.remaining_count().saturating_sub(1),
+                confirmed_submit: false,
             })
         }
     }

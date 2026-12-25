@@ -1,7 +1,85 @@
+use std::path::Path;
+
 use hypersession_core::DispatchMode;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::transport::{OmpIpcRequest, TerminalTransport, TransportError};
+
+pub const DEFAULT_AGY_ALTERNATE_SUBMIT_KEY: &str = "alt+m";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgyQueuedMessagesMode {
+    #[default]
+    Queue,
+    SendImmediately,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyDispatchConfig {
+    pub queued_messages: AgyQueuedMessagesMode,
+    pub alternate_submit_key: Option<String>,
+}
+
+impl Default for AgyDispatchConfig {
+    fn default() -> Self {
+        Self {
+            queued_messages: AgyQueuedMessagesMode::Queue,
+            alternate_submit_key: Some(DEFAULT_AGY_ALTERNATE_SUBMIT_KEY.to_string()),
+        }
+    }
+}
+
+impl AgyDispatchConfig {
+    /// Loads `queuedMessages` from `agy`'s `settings.json` and `prompt.submit_alternate`
+    /// from the sibling `keybindings.json`, falling back to defaults when missing or invalid.
+    pub fn load_from_settings_path(settings_path: Option<&Path>) -> Self {
+        let Some(settings_path) = settings_path else {
+            return Self::default();
+        };
+
+        let mut config = Self::default();
+
+        if let Ok(raw) = std::fs::read_to_string(settings_path)
+            && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw)
+            && obj
+                .get("queuedMessages")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some("send-immediately")
+        {
+            config.queued_messages = AgyQueuedMessagesMode::SendImmediately;
+        }
+
+        if let Some(keybindings_path) = settings_path.parent().map(|p| p.join("keybindings.json"))
+            && let Ok(raw) = std::fs::read_to_string(keybindings_path)
+            && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw)
+            && let Some(Value::Array(entries)) = obj.get("prompt.submit_alternate")
+        {
+            config.alternate_submit_key = entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+
+        config
+    }
+
+    /// Returns the Kitty key name to submit a message for the given `DispatchMode`.
+    pub fn submit_key_for(&self, mode: DispatchMode) -> &str {
+        match (mode, self.queued_messages) {
+            (DispatchMode::Interrupt, _)
+            | (DispatchMode::Steer, AgyQueuedMessagesMode::SendImmediately)
+            | (DispatchMode::Queue, AgyQueuedMessagesMode::Queue) => "Enter",
+            (DispatchMode::Steer, AgyQueuedMessagesMode::Queue)
+            | (DispatchMode::Queue, AgyQueuedMessagesMode::SendImmediately) => {
+                self.alternate_submit_key.as_deref().unwrap_or("Enter")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "value", rename_all = "snake_case")]
@@ -152,21 +230,37 @@ pub async fn control_omp(
     }
 }
 
-/// Dispatches a message to an `agy` Agent via Kitty bracketed paste + Enter.
-/// Uses `agy`'s native prompt queue while running; sends `Escape` first ONLY on `DispatchMode::Interrupt`.
-pub async fn dispatch_agy(
+/// Dispatches a message to an `agy` Agent via Kitty bracketed paste using `config`
+/// to choose between `Enter` and `prompt.submit_alternate` (`alt+m` by default).
+/// Sends `Escape` first ONLY on `DispatchMode::Interrupt`.
+pub async fn dispatch_agy_with_config(
     transport: &dyn TerminalTransport,
     target: AgentTarget<'_>,
     message: &str,
     mode: DispatchMode,
+    config: &AgyDispatchConfig,
 ) -> Result<(), TransportError> {
     let (sock, wid) = target.require_kitty()?;
     if mode == DispatchMode::Interrupt {
         transport.send_key(sock, wid, &["Escape"]).await?;
     }
     transport.send_text(sock, wid, message, true).await?;
-    transport.send_key(sock, wid, &["Enter"]).await?;
+    transport
+        .send_key(sock, wid, &[config.submit_key_for(mode)])
+        .await?;
     Ok(())
+}
+
+/// Dispatches a message to an `agy` Agent via Kitty bracketed paste using default `agy` config:
+/// `Steer` submits mid-turn via `alt+m`, `Queue` defers until turn end via `Enter`,
+/// and `Interrupt` sends `Escape` followed by `Enter`.
+pub async fn dispatch_agy(
+    transport: &dyn TerminalTransport,
+    target: AgentTarget<'_>,
+    message: &str,
+    mode: DispatchMode,
+) -> Result<(), TransportError> {
+    dispatch_agy_with_config(transport, target, message, mode, &AgyDispatchConfig::default()).await
 }
 
 /// Cancels a running `agy` turn via `Escape`.
@@ -196,6 +290,28 @@ pub async fn control_agy(
         CliControlAction::Compact => send_slash_command(transport, sock, wid, "/compact").await,
         CliControlAction::Clear => send_slash_command(transport, sock, wid, "/clear").await,
     }
+}
+
+/// Dispatches an `agy` slash command through Kitty using `config` to pick between
+/// `Enter` and `prompt.submit_alternate` (`alt+m` by default).
+/// Sends `Escape` first ONLY on `DispatchMode::Interrupt`.
+pub async fn dispatch_agy_slash_command_with_config(
+    transport: &dyn TerminalTransport,
+    target: AgentTarget<'_>,
+    command_text: &str,
+    mode: DispatchMode,
+    config: &AgyDispatchConfig,
+) -> Result<(), TransportError> {
+    let (sock, wid) = target.require_kitty()?;
+    if mode == DispatchMode::Interrupt {
+        transport.send_key(sock, wid, &["Escape"]).await?;
+    }
+    let bracketed = command_text.contains('\n') || command_text.contains('\r');
+    transport.send_text(sock, wid, command_text, bracketed).await?;
+    transport
+        .send_key(sock, wid, &[config.submit_key_for(mode)])
+        .await?;
+    Ok(())
 }
 
 /// Dispatches a slash command (such as `/grill-me ...` for `agy` or `/skill:grill-me ...` for `omp`)

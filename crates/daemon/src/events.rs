@@ -8,7 +8,7 @@ use hypersession_core::{
     AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
     SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer, Agent,
     AgentCli, AgentEvent, AgentStatus, evaluate_turn_boundary, format_silent_context_sync,
-    format_turn_boundary_prompt,
+    format_turn_boundary_prompt_with_questions,
 };
 use hypersession_terminal::{TranscriptRole, AgentContext, resolve_git_metadata};
 use tracing::{debug, info};
@@ -44,20 +44,10 @@ pub fn build_summary_input(
     error_message: Option<String>,
     transcript: Vec<TranscriptExcerpt>,
 ) -> SummaryInput {
-    let pending_question_text = agent.pending_question.as_ref().map(|q| {
-        if q.options.is_empty() {
-            q.question.clone()
-        } else {
-            let opts = q
-                .options
-                .iter()
-                .enumerate()
-                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{} [options: {opts}]", q.question)
-        }
-    });
+    let pending_question_text = agent
+        .pending_question
+        .as_ref()
+        .map(PendingQuestion::format_remaining_for_context);
 
     let mut excerpts = transcript;
     if excerpts.is_empty()
@@ -428,7 +418,27 @@ impl DaemonRuntime {
         &self,
     ) -> Result<(TurnBoundaryDecision, Option<String>), DaemonError> {
         let decision = evaluate_turn_boundary(&self.store)?;
-        let prompt = format_turn_boundary_prompt(&decision);
+        let mut pending_by_agent: HashMap<String, PendingQuestion> = HashMap::new();
+        let collect_pending = |item: &AttentionItem, map: &mut HashMap<String, PendingQuestion>| {
+            if item.reason == AttentionReason::NeedsInput
+                && let Ok(Some(agent)) = self.store.get_agent(&item.agent_id)
+                && let Some(pq) = agent.pending_question
+            {
+                map.insert(item.agent_id.clone(), pq);
+            }
+        };
+        match &decision {
+            TurnBoundaryDecision::None => {}
+            TurnBoundaryDecision::ConfirmNext { item } => {
+                collect_pending(item, &mut pending_by_agent);
+            }
+            TurnBoundaryDecision::Briefing { items } => {
+                for item in items {
+                    collect_pending(item, &mut pending_by_agent);
+                }
+            }
+        }
+        let prompt = format_turn_boundary_prompt_with_questions(&decision, &pending_by_agent);
 
         if !matches!(decision, TurnBoundaryDecision::None) {
             self.emit_runtime_event(RuntimeEvent::TurnBoundary {

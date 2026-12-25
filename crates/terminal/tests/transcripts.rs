@@ -178,3 +178,34 @@ fn omp_v3_slug_header_fallback_and_message_parsing() {
     assert_eq!(entries[3].tool_name.as_deref(), Some("ask"));
     assert_eq!(entries[3].text, "Yes");
 }
+
+#[test]
+fn parses_multi_question_agy_and_modern_omp_ask_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // agy multi-question ask_question
+    let agy_path = dir.path().join("agy-multi.jsonl");
+    let agy_line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T10:00:00Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"First?","is_multi_select":false,"options":["A","B"]},{"question":"Second?","is_multi_select":true,"options":["X","Y","Z"]}]}}]}"#;
+    std::fs::write(&agy_path, agy_line).unwrap();
+    let agy_entries = read_agy_transcript_tail(&agy_path, 5).unwrap();
+    let pq = agy_entries[0].question.as_ref().unwrap();
+    assert_eq!(pq.questions.len(), 2);
+    assert_eq!(pq.questions[0].question, "First?");
+    assert_eq!(pq.questions[1].question, "Second?");
+    assert!(pq.questions[1].multi_select);
+    assert!(agy_entries[0].text.contains("Q1/2"));
+    assert!(agy_entries[0].text.contains("Q2/2"));
+
+    // omp modern ask with arguments.questions
+    let omp_path = dir.path().join("omp-multi.jsonl");
+    let omp_line = r#"{"type":"message","timestamp":"2026-12-25T10:00:00Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_m","name":"ask","arguments":{"questions":[{"id":"scope","header":"Scope","question":"Where to run?","multi":false,"recommended":0,"options":[{"label":"Every worktree"},{"label":"Primary only"}]},{"id":"commit","header":"Commit","question":"Commit locally?","multi":false,"options":[{"label":"Yes"},{"label":"No"}]}]}}]}}"#;
+    std::fs::write(&omp_path, omp_line).unwrap();
+    let omp_entries = read_omp_transcript_tail(&omp_path, 5).unwrap();
+    let opq = omp_entries[0].question.as_ref().unwrap();
+    assert_eq!(opq.questions.len(), 2);
+    assert_eq!(opq.questions[0].header.as_deref(), Some("Scope"));
+    assert_eq!(opq.questions[0].recommended, Some(0));
+    assert_eq!(opq.questions[1].question, "Commit locally?");
+    assert!(omp_entries[0].text.contains("Q1/2"));
+    assert!(omp_entries[0].text.contains("Q2/2"));
+}

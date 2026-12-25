@@ -9,7 +9,7 @@ pub mod types;
 
 pub use attention::{
     evaluate_turn_boundary, format_silent_context_sync, format_turn_boundary_prompt,
-    preview_turn_boundary,
+    format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
 pub use config::{
     AppConfig, ConfigError, DEFAULT_AGENT_CLI, default_db_path, default_socket_path,

@@ -120,9 +120,13 @@ impl AgentBackend for FakeAgentBackend {
         ));
         Ok(AnswerQuestionResult {
             matched_option: hypersession_terminal::match_question_option(question, answer),
+            matched_options: Vec::new(),
             used_other: false,
             used_fallback: false,
             delivery_method: AnswerDeliveryMethod::OptionKeypress,
+            answered_count: 1,
+            remaining_count: question.remaining_count().saturating_sub(1),
+            confirmed_submit: false,
         })
     }
 
@@ -216,7 +220,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
 
     let store = Arc::new(Store::open(&db).unwrap());
     let backend = Arc::new(FakeAgentBackend::with_defaults());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
     // Verify all 13 built-in tool specs are active with valid descriptions and schemas.
@@ -251,12 +255,11 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .unwrap();
     assert!(dispatch_msg_desc.contains("do NOT over-summarize"));
     assert!(!dispatch_msg_desc.to_lowercase().contains("read-only"));
-    assert!(
-        dispatch_spec.parameters["properties"]["mode"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("delivers mid-turn to agy")
-    );
+    let dispatch_mode_desc = dispatch_spec.parameters["properties"]["mode"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(dispatch_mode_desc.contains("delivers mid-turn to agy"));
+    assert!(dispatch_mode_desc.contains("until the Agent stops its current turn on both omp and agy"));
     let create_spec = spec_by_name["create_agent"];
     assert!(
         create_spec
@@ -293,6 +296,11 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             .description
             .contains("faithfully preserved prompt")
     );
+    let call_skill_mode_desc = call_skill_spec.parameters["properties"]["mode"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(call_skill_mode_desc.contains("delivers mid-turn without cancelling on both omp and agy"));
+    assert!(call_skill_mode_desc.contains("until the Agent stops its current turn on both omp and agy"));
     assert!(
         !call_skill_spec
             .description
@@ -408,20 +416,41 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["focusedAgentId"], agent_id);
     assert_eq!(r["agents"].as_array().unwrap().len(), 1);
 
-    // 5. dispatch_to_agent
+    // 5. dispatch_to_agent defaults to steer and honors explicit queue.
     let r = registry
         .execute(
             "dispatch_to_agent",
             json!({
                 "agent": "agent-alpha",
-                "message": "Run cargo test",
-                "mode": "steer"
+                "message": "Run cargo test"
             }),
             ToolContext::default(),
         )
         .await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["mode"], "steer");
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Steer
+    );
+
+    let r = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({
+                "agent": "agent-alpha",
+                "message": "After current turn",
+                "mode": "queue"
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["mode"], "queue");
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Queue
+    );
 
     // 6. read_agent_context
     let r = registry
@@ -471,6 +500,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: Some("<p>secret</p>".into()),
         created_at: "2026-12-24T00:00:00Z".into(),
     });
@@ -640,7 +672,7 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
     store.save_settings(&cfg).unwrap();
 
     let backend = Arc::new(FakeAgentBackend::with_defaults());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
     // First spawn omits name, provider, model, and baseBranch.
@@ -868,6 +900,21 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
         },
     ];
 
+    // Omitting mode defaults call_skill to steer.
+    let ok_default = registry
+        .execute(
+            "call_skill",
+            json!({ "skill": "Grill Me", "prompt": "immediate" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(ok_default["ok"], true, "{ok_default}");
+    assert_eq!(ok_default["mode"], "steer");
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Steer
+    );
+
     // Exact match with prompt dispatches.
     let ok = registry
         .execute(
@@ -880,7 +927,12 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     assert_eq!(ok["status"], "dispatched");
     assert_eq!(ok["slashCommand"], "/grill-me");
     assert_eq!(ok["dispatchedText"], "/grill-me our new tool");
-    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(ok["mode"], "queue");
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Queue
+    );
 
     // Ambiguous returns ok: false with suggestions (no description field) and does NOT dispatch.
     let amb = registry
@@ -895,7 +947,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     let suggestions = amb["suggestions"].as_array().unwrap();
     assert_eq!(suggestions.len(), 2);
     assert!(suggestions[0].get("description").is_none());
-    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
 
     // Unknown returns ok: false with empty suggestions.
     let missing = registry
@@ -969,7 +1021,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
         source: SkillSource::Global,
         path: repo.join("review.md"),
     }];
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
     store
@@ -1002,6 +1054,9 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
                     selected: false,
                 }],
                 multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
                 raw_html: None,
                 created_at: "2026-12-24T00:00:00Z".into(),
             }),
@@ -1243,4 +1298,176 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
             .unwrap()
             .starts_with("entry-09 ")
     );
+}
+
+#[tokio::test]
+async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select_and_batch() {
+    use hypersession_core::QuestionItem;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let registry = builtin_tool_registry(runtime);
+
+    let mut agent = Agent {
+        id: "w-mq".into(),
+        cli: AgentCli::Agy,
+        name: "MultiAgent".into(),
+        session_name: None,
+        adopted: false,
+        pid: 9001,
+        proc_start_time: Some(1),
+        kitty_socket: Some("unix:/tmp/k".into()),
+        kitty_window_id: Some(1),
+        session_id: None,
+        transcript_path: None,
+        repo_path: repo,
+        worktree_path: None,
+        branch_name: Some("main".into()),
+        model: None,
+        status: AgentStatus::NeedsInput,
+        last_summary: None,
+        needs_from_user: Some("Pick DB".into()),
+        pending_question: Some(PendingQuestion {
+            request_id: "mq-1".into(),
+            question: "Pick DB?".into(),
+            options: vec![
+                QuestionOption {
+                    id: "1".into(),
+                    label: "SQLite".into(),
+                    description: None,
+                    selected: false,
+                },
+                QuestionOption {
+                    id: "2".into(),
+                    label: "Postgres".into(),
+                    description: None,
+                    selected: false,
+                },
+            ],
+            multi_select: false,
+            questions: vec![
+                QuestionItem {
+                    id: Some("db".into()),
+                    header: Some("DB".into()),
+                    question: "Pick DB?".into(),
+                    options: vec![
+                        QuestionOption {
+                            id: "1".into(),
+                            label: "SQLite".into(),
+                            description: None,
+                            selected: false,
+                        },
+                        QuestionOption {
+                            id: "2".into(),
+                            label: "Postgres".into(),
+                            description: None,
+                            selected: false,
+                        },
+                    ],
+                    multi_select: false,
+                    recommended: Some(1),
+                },
+                QuestionItem {
+                    id: Some("opts".into()),
+                    header: Some("Extras".into()),
+                    question: "Which extras?".into(),
+                    options: vec![
+                        QuestionOption {
+                            id: "1".into(),
+                            label: "Auth".into(),
+                            description: None,
+                            selected: false,
+                        },
+                        QuestionOption {
+                            id: "2".into(),
+                            label: "Metrics".into(),
+                            description: None,
+                            selected: false,
+                        },
+                    ],
+                    multi_select: true,
+                    recommended: None,
+                },
+            ],
+            current_index: 0,
+            answered: Vec::new(),
+            raw_html: None,
+            created_at: "2026-12-25T00:00:00Z".into(),
+        }),
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+        updated_at: "2026-12-25T00:00:00Z".into(),
+    };
+    store.upsert_agent(&agent).unwrap();
+
+    // list_agents exposes question_number, total_questions, and remaining_questions.
+    let listed = registry
+        .execute("list_agents", json!({}), ToolContext::default())
+        .await;
+    let pq = &listed["agents"][0]["pending_question"];
+    assert_eq!(pq["question_number"], 1);
+    assert_eq!(pq["total_questions"], 2);
+    assert_eq!(pq["remaining_questions"].as_array().unwrap().len(), 2);
+    assert_eq!(pq["options"][1], "2. Postgres (Recommended)");
+
+    // Step 1: answer Q1 -> Q2 stays pending.
+    let r1 = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({ "agent": "MultiAgent", "option": 2 }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["agent"]["status"], "needs_input");
+    assert_eq!(r1["delivery"]["remaining_count"], 1);
+    assert_eq!(r1["agent"]["pending_question"]["question_number"], 2);
+    assert_eq!(r1["agent"]["pending_question"]["multi_select"], true);
+
+    // Step 2: answer Q2 with options array -> finishes cleanly.
+    let r2 = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({ "agent": "MultiAgent", "options": [1, 2] }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["agent"]["status"], "running");
+    assert_eq!(r2["delivery"]["remaining_count"], 0);
+
+    // Batch call submits both questions in one shot.
+    agent.status = AgentStatus::NeedsInput;
+    store.upsert_agent(&agent).unwrap();
+    let rb = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({
+                "agent": "MultiAgent",
+                "answers": [
+                    { "option": 1 },
+                    { "options": [1, 2] }
+                ]
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(rb["ok"], true, "{rb}");
+    assert_eq!(rb["agent"]["status"], "running");
+    assert_eq!(rb["delivery"]["answered_count"], 2);
+    assert_eq!(rb["delivery"]["remaining_count"], 0);
 }

@@ -210,6 +210,21 @@ pub struct QuestionOption {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingQuestion {
     pub request_id: String,
     pub question: String,
@@ -217,9 +232,165 @@ pub struct PendingQuestion {
     pub options: Vec<QuestionOption>,
     #[serde(default)]
     pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<QuestionItem>,
+    #[serde(default)]
+    pub current_index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_html: Option<String>,
     pub created_at: String,
+}
+
+impl PendingQuestion {
+    /// Returns all structured questions in order, synthesizing a 1-element list from legacy
+    /// top-level fields when `questions` is empty.
+    pub fn effective_questions(&self) -> Vec<QuestionItem> {
+        if !self.questions.is_empty() {
+            return self.questions.clone();
+        }
+        vec![QuestionItem {
+            id: None,
+            header: None,
+            question: self.question.clone(),
+            options: self.options.clone(),
+            multi_select: self.multi_select,
+            recommended: None,
+        }]
+    }
+
+    pub fn total_questions(&self) -> usize {
+        if self.questions.is_empty() {
+            1
+        } else {
+            self.questions.len()
+        }
+    }
+
+    pub fn current_item(&self) -> Option<QuestionItem> {
+        self.effective_questions().into_iter().nth(self.current_index)
+    }
+
+    pub fn remaining_items(&self) -> Vec<(usize, QuestionItem)> {
+        self.effective_questions()
+            .into_iter()
+            .enumerate()
+            .skip(self.current_index)
+            .collect()
+    }
+
+    pub fn remaining_count(&self) -> usize {
+        self.total_questions().saturating_sub(self.current_index)
+    }
+
+    pub fn is_multi_question(&self) -> bool {
+        self.total_questions() > 1
+    }
+
+    /// Synchronizes legacy top-level fields (`question`, `options`, `multi_select`) with the
+    /// active item at `current_index`.
+    pub fn sync_legacy_fields(&mut self) {
+        if let Some(item) = self.current_item() {
+            self.question = item.question;
+            self.options = item.options;
+            self.multi_select = item.multi_select;
+        }
+    }
+
+    /// Records the answer for the current question, advances `current_index`, and syncs legacy
+    /// fields. Returns `true` if more questions remain unanswered.
+    pub fn advance(&mut self, recorded_answer: String) -> bool {
+        if self.questions.is_empty() {
+            self.questions = self.effective_questions();
+        }
+        self.answered.push(recorded_answer);
+        self.current_index += 1;
+        self.sync_legacy_fields();
+        self.current_index < self.total_questions()
+    }
+
+    /// Formats a 0-based option index inside `item` as `"1. Label"` (appending `" (Recommended)"`
+    /// only when `item.recommended == Some(idx)` and the label doesn't already mention it).
+    pub fn format_option_label(item: &QuestionItem, idx: usize) -> String {
+        let Some(opt) = item.options.get(idx) else {
+            return String::new();
+        };
+        let label = opt.label.trim();
+        let rec_suffix = if item.recommended == Some(idx)
+            && !label.to_ascii_lowercase().contains("recommended")
+        {
+            " (Recommended)"
+        } else {
+            ""
+        };
+        format!("{}. {label}{rec_suffix}", idx + 1)
+    }
+
+    /// Renders all remaining questions and their numbered options for direct injection into
+    /// Orchestrator context (Turn Boundary, Active Agents prompt, and TurnSummarizer).
+    pub fn format_remaining_for_context(&self) -> String {
+        let total = self.total_questions();
+        let remaining = self.remaining_items();
+        if remaining.is_empty() {
+            return self.question.clone();
+        }
+        if total == 1 {
+            let (_, item) = &remaining[0];
+            let multi_tag = if item.multi_select {
+                " [multi-select]"
+            } else {
+                ""
+            };
+            if item.options.is_empty() {
+                return format!("{}{multi_tag}", item.question);
+            }
+            let opts = (0..item.options.len())
+                .map(|i| Self::format_option_label(item, i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{}{multi_tag} | options: {opts}", item.question);
+        }
+
+        let mut lines = Vec::with_capacity(remaining.len());
+        for (idx, item) in remaining {
+            let active_tag = if idx == self.current_index {
+                " [active]"
+            } else {
+                ""
+            };
+            let multi_tag = if item.multi_select {
+                " [multi-select]"
+            } else {
+                ""
+            };
+            let header_prefix = item
+                .header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| format!("[{h}] "))
+                .unwrap_or_default();
+            if item.options.is_empty() {
+                lines.push(format!(
+                    "Q{}/{total}{active_tag}{multi_tag}: {header_prefix}{}",
+                    idx + 1,
+                    item.question
+                ));
+            } else {
+                let opts = (0..item.options.len())
+                    .map(|i| Self::format_option_label(&item, i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "Q{}/{total}{active_tag}{multi_tag}: {header_prefix}{} | options: {opts}",
+                    idx + 1,
+                    item.question
+                ));
+            }
+        }
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

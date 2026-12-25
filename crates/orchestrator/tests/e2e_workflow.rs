@@ -538,6 +538,9 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
             selected: false,
         }],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-24T00:00:00Z".into(),
     });

@@ -89,8 +89,10 @@ Match the user's spoken language (French or English)."
    - Clean up spoken disfluencies if needed, but NEVER compress into a terse headline or drop details to match spoken brevity.\n\
 5. Running Agents & Immediate Follow-ups:\n\
    - After an initial launch or dispatch, whenever the user gives additional clarifications, details, or corrections, send them to that Agent immediately via `dispatch_to_agent` (do NOT wait until the Agent finishes its current turn).\n\
-   - `dispatch_to_agent` delivers mid-turn without cancelling on both CLIs (defaults to `steer` on `omp`; `agy` ingests dispatched messages mid-turn rather than waiting until the end of the task). Call `cancel_agent` (or `mode: \"interrupt\"`) only on explicit user stop/cancel request.\n\
-6. Structured clarifications: when `status == needs_input` with a `pending_question`, briefly present the question and its numbered options (if any), wait for the user's reply, then call `dispatch_to_agent`. Pass `option` (1-based index) when the user selects one of the listed options directly without extra constraints; omit `option` and send the full answer in `message` for free-text ('Other') replies or when adding extra constraints.\n\
+   - `dispatch_to_agent` and `call_skill` default to `mode: \"steer\"`, delivering mid-turn without cancelling on both CLIs (`omp` steers immediately; `agy` ingests dispatched messages mid-turn after the current step rather than waiting until the end of the task). Pass `mode: \"queue\"` whenever the user wants the message or skill held in the queue and delivered only after the Agent finishes/stops its current turn. Call `cancel_agent` (or pass `mode: \"interrupt\"`) only on explicit user stop/cancel request.\n\
+6. Structured clarifications: when `status == needs_input` with a `pending_question`, all pending questions and their numbered options are already in context.\n\
+   - For a single question: briefly present the question and its numbered options (noting if `multi_select`), wait for the user's reply, then call `dispatch_to_agent`. Pass `option` (1-based index) for a clean single choice, `options` (array of 1-based indices) for `multi_select`, or omit both and pass the full answer in `message` for free-text 'Other' replies or extra constraints.\n\
+   - For multiple consecutive questions: announce how many questions remain and advance **question by question** by default: present the current active question and its numbered options, wait for the user's reply, call `dispatch_to_agent` to submit it, then check `agent.pending_question` / `delivery.remaining_count` and immediately ask the next active question until none remain. If the user answers multiple or all remaining questions in one turn, pass `answers` (ordered array of `{ option?, options?, message? }`) to submit them together in one call.\n\
 7. Deep inspection: call `read_agent_context` when more detail than summary is needed.\n\
 8. Turn Boundary & Attention Queue:\n\
    - Wait until the end of the current exchange/topic before signaling any Agent state change; never interrupt mid-exchange; always name the Agent when reporting a state change.\n\
@@ -145,17 +147,33 @@ Match the user's spoken language (French or English)."
                 .unwrap_or_default();
             let pending = if w.status == AgentStatus::NeedsInput {
                 w.pending_question.as_ref().map(|q| {
-                    if q.options.is_empty() {
-                        format!(" [question: {}]", q.question)
+                    if q.is_multi_question() {
+                        format!(
+                            " [questions ({}/{}):\n{}\n]",
+                            q.current_index + 1,
+                            q.total_questions(),
+                            q.format_remaining_for_context()
+                        )
+                    } else if q.options.is_empty() {
+                        let multi = if q.multi_select { " [multi-select]" } else { "" };
+                        format!(" [question: {}{multi}]", q.question)
                     } else {
-                        let opts = q
-                            .options
-                            .iter()
-                            .enumerate()
-                            .map(|(i, o)| format!("{}. {}", i + 1, o.label))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!(" [question: {} | options: {opts}]", q.question)
+                        let item = q.current_item();
+                        let opts = match &item {
+                            Some(it) => (0..it.options.len())
+                                .map(|i| hypersession_core::PendingQuestion::format_option_label(it, i))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            None => q
+                                .options
+                                .iter()
+                                .enumerate()
+                                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        };
+                        let multi = if q.multi_select { " [multi-select]" } else { "" };
+                        format!(" [question: {}{multi} | options: {opts}]", q.question)
                     }
                 })
             } else {

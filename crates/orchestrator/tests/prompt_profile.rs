@@ -133,6 +133,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("NEVER compress"));
     assert!(instructions.contains("do NOT wait until the Agent finishes"));
     assert!(instructions.contains("agy` ingests dispatched messages mid-turn"));
+    assert!(instructions.contains("mode: \"queue\""));
+    assert!(instructions.contains("`dispatch_to_agent` and `call_skill` default to `mode: \"steer\"`"));
     assert!(instructions.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
     assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
     assert!(instructions.contains("Never auto-chain"));
@@ -173,6 +175,9 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-01-01T00:00:00Z".into(),
     });
@@ -526,4 +531,76 @@ fn build_session_config_does_not_starve_when_many_recent_projects_were_deleted()
         "unexpected instructions:\n{}",
         cfg.instructions
     );
+}
+
+#[test]
+fn prompt_renders_all_remaining_questions_for_multi_question_needs_input_agent() {
+    use hypersession_core::{PendingQuestion, QuestionItem, QuestionOption};
+
+    let mut w_needs = sample_agent("w-mq", "Alpha", AgentStatus::NeedsInput, Some("Waiting"));
+    w_needs.pending_question = Some(PendingQuestion {
+        request_id: "mq-1".into(),
+        question: "Which DB?".into(),
+        options: Vec::new(),
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: None,
+                header: Some("DB".into()),
+                question: "Which DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: Some(1),
+            },
+            QuestionItem {
+                id: None,
+                header: Some("Extras".into()),
+                question: "Which extras?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Auth".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "Cache".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: true,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    });
+    let ctx = PromptContext {
+        agents: vec![w_needs],
+        focused_agent_id: Some("w-mq".into()),
+        ..Default::default()
+    };
+    let rendered = UltraBriefBilingualProfile.build_instructions(&ctx);
+    assert!(rendered.contains("question by question"), "{rendered}");
+    assert!(rendered.contains("answers"), "{rendered}");
+    assert!(rendered.contains("Q1/2 [active]: [DB] Which DB?"), "{rendered}");
+    assert!(rendered.contains("2. Postgres (Recommended)"), "{rendered}");
+    assert!(rendered.contains("Q2/2 [multi-select]: [Extras] Which extras?"), "{rendered}");
 }

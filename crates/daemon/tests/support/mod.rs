@@ -144,25 +144,52 @@ impl AgentBackend for FakeAgentBackend {
         if use_fallback {
             Ok(AnswerQuestionResult {
                 matched_option: matched,
+                matched_options: Vec::new(),
                 used_other: false,
                 used_fallback: true,
                 delivery_method: AnswerDeliveryMethod::EscapeDispatchFallback,
+                answered_count: question.remaining_count(),
+                remaining_count: 0,
+                confirmed_submit: false,
             })
         } else {
             let _ = answer_agent_question_with_cli;
-            let used_other = matched
+            let item = question.current_item();
+            let multi_matched = item
                 .as_ref()
-                .is_none_or(|m| hypersession_terminal::is_other_option(&m.option));
+                .map(|it| {
+                    hypersession_terminal::match_item_multi_options(
+                        it,
+                        &hypersession_terminal::QuestionAnswerInput::text(answer),
+                    )
+                })
+                .unwrap_or_default();
+            let is_multi = item.as_ref().is_some_and(|it| it.multi_select);
+            let used_other = if is_multi {
+                multi_matched.is_empty()
+            } else {
+                matched
+                    .as_ref()
+                    .is_none_or(|m| hypersession_terminal::is_other_option(&m.option))
+            };
             let delivery_method = if used_other {
                 AnswerDeliveryMethod::OtherBracketedPaste
             } else {
                 AnswerDeliveryMethod::OptionKeypress
             };
             Ok(AnswerQuestionResult {
-                matched_option: matched,
+                matched_option: if is_multi {
+                    multi_matched.first().cloned()
+                } else {
+                    matched
+                },
+                matched_options: if is_multi { multi_matched } else { Vec::new() },
                 used_other,
                 used_fallback: false,
                 delivery_method,
+                answered_count: 1,
+                remaining_count: question.remaining_count().saturating_sub(1),
+                confirmed_submit: false,
             })
         }
     }

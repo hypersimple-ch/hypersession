@@ -412,6 +412,9 @@ async fn dispatch_to_agent_answers_pending_question_by_option_index_or_free_text
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-24T00:00:00Z".to_string(),
     };
@@ -512,4 +515,195 @@ async fn dispatch_to_agent_answers_pending_question_by_option_index_or_free_text
         backend.dispatches.lock().unwrap().last().unwrap().message,
         "continue"
     );
+}
+
+#[tokio::test]
+async fn dispatch_to_agent_progresses_multi_question_step_by_step_and_batch() {
+    use hypersession_core::{PendingQuestion, QuestionItem, QuestionOption};
+    use hypersession_terminal::QuestionAnswerInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(FakeAgentBackend::default());
+    let (runtime, store) = setup_runtime(dir.path(), Arc::clone(&backend));
+
+    let make_mq = || PendingQuestion {
+        request_id: "mq-1".into(),
+        question: "DB?".into(),
+        options: vec![
+            QuestionOption {
+                id: "sqlite".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "pg".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: Some("db".into()),
+                header: None,
+                question: "DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "sqlite".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "pg".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+            QuestionItem {
+                id: Some("features".into()),
+                header: None,
+                question: "Features?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "auth".into(),
+                        label: "Auth".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "cache".into(),
+                        label: "Cache".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "logs".into(),
+                        label: "Logs".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: true,
+                recommended: None,
+            },
+            QuestionItem {
+                id: Some("ship".into()),
+                header: None,
+                question: "Ship?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "yes".into(),
+                        label: "Yes".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "no".into(),
+                        label: "No".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    };
+
+    let mut agent = make_agent("agy-mq", AgentCli::Agy, 801, None);
+    agent.status = AgentStatus::NeedsInput;
+    agent.pending_question = Some(make_mq());
+    store.upsert_agent(&agent).unwrap();
+    store.set_focus(Some("agy-mq")).unwrap();
+
+    // 1. Answer Q1 -> stays NeedsInput, advances to Q2.
+    let r1 = runtime
+        .dispatch_to_agent_with_answers(None, Some("Postgres"), DispatchMode::Steer, Some(2), None, None)
+        .await
+        .unwrap();
+    assert_eq!(r1.agent.status, AgentStatus::NeedsInput);
+    assert_eq!(r1.answer_delivery.unwrap().remaining_count, 2);
+    let pq1 = r1.agent.pending_question.unwrap();
+    assert_eq!(pq1.current_index, 1);
+    assert_eq!(pq1.question, "Features?");
+    assert_eq!(pq1.answered, vec!["Postgres"]);
+
+    // 2. Answer Q2 (multi-select) -> stays NeedsInput, advances to Q3.
+    let r2 = runtime
+        .dispatch_to_agent_with_answers(None, None, DispatchMode::Steer, None, Some(vec![1, 3]), None)
+        .await
+        .unwrap();
+    assert_eq!(r2.agent.status, AgentStatus::NeedsInput);
+    assert_eq!(r2.answer_delivery.unwrap().remaining_count, 1);
+    let pq2 = r2.agent.pending_question.unwrap();
+    assert_eq!(pq2.current_index, 2);
+    assert_eq!(pq2.question, "Ship?");
+    assert_eq!(pq2.answered, vec!["Postgres", "Auth, Logs"]);
+
+    // 3. Answer Q3 -> clears pending_question and transitions to Running.
+    let r3 = runtime
+        .dispatch_to_agent_with_answers(None, Some("Yes"), DispatchMode::Steer, Some(1), None, None)
+        .await
+        .unwrap();
+    assert_eq!(r3.agent.status, AgentStatus::Running);
+    assert!(r3.agent.pending_question.is_none());
+    assert_eq!(r3.answer_delivery.unwrap().remaining_count, 0);
+
+    // 4. Partial batch (2 of 3) leaves Q3 active.
+    let mut agent = store.get_agent("agy-mq").unwrap().unwrap();
+    agent.status = AgentStatus::NeedsInput;
+    agent.pending_question = Some(make_mq());
+    store.upsert_agent(&agent).unwrap();
+    let rp = runtime
+        .dispatch_to_agent_with_answers(
+            None,
+            None,
+            DispatchMode::Steer,
+            None,
+            None,
+            Some(vec![
+                QuestionAnswerInput::single_option(1, ""),
+                QuestionAnswerInput::multi_options(vec![1, 2], ""),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rp.agent.status, AgentStatus::NeedsInput);
+    assert_eq!(rp.answer_delivery.unwrap().remaining_count, 1);
+    assert_eq!(rp.agent.pending_question.unwrap().current_index, 2);
+
+    // 5. Full batch finishes cleanly.
+    let mut agent = store.get_agent("agy-mq").unwrap().unwrap();
+    agent.status = AgentStatus::NeedsInput;
+    agent.pending_question = Some(make_mq());
+    store.upsert_agent(&agent).unwrap();
+    let rb = runtime
+        .dispatch_to_agent_with_answers(
+            None,
+            None,
+            DispatchMode::Steer,
+            None,
+            None,
+            Some(vec![
+                QuestionAnswerInput::single_option(2, ""),
+                QuestionAnswerInput::multi_options(vec![2, 3], ""),
+                QuestionAnswerInput::single_option(1, ""),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb.agent.status, AgentStatus::Running);
+    assert!(rb.agent.pending_question.is_none());
+    assert_eq!(rb.answer_delivery.unwrap().answered_count, 3);
 }

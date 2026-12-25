@@ -150,6 +150,9 @@ fn sample_question() -> PendingQuestion {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-24T00:00:00Z".to_string(),
     }
@@ -336,4 +339,241 @@ async fn falls_back_to_escape_and_dispatch_when_question_remains_on_screen() {
         OmpIpcRequest::Dispatch { text, .. } => assert!(text.contains("Use Redis")),
         other => panic!("expected Dispatch IPC call, got {other:?}"),
     }
+}
+
+fn sample_multi_question() -> PendingQuestion {
+    use hypersession_core::QuestionItem;
+    PendingQuestion {
+        request_id: "mq-1".to_string(),
+        question: "Which DB?".to_string(),
+        options: vec![
+            QuestionOption {
+                id: "sqlite".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "postgres".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: Some("db".into()),
+                header: Some("DB".into()),
+                question: "Which DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "sqlite".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "postgres".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: Some(1),
+            },
+            QuestionItem {
+                id: Some("features".into()),
+                header: Some("Features".into()),
+                question: "Which features?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "auth".into(),
+                        label: "Auth".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "cache".into(),
+                        label: "Cache".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "metrics".into(),
+                        label: "Metrics".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: true,
+                recommended: None,
+            },
+            QuestionItem {
+                id: Some("deploy".into()),
+                header: Some("Deploy".into()),
+                question: "Deploy now?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "yes".into(),
+                        label: "Yes".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "no".into(),
+                        label: "No".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn step_by_step_multi_question_advances_even_with_scrollback_overlap() {
+    use hypersession_core::AgentCli;
+    use hypersession_terminal::{QuestionAnswerInput, answer_agent_questions_with_delay};
+    use std::time::Duration;
+
+    let q = sample_multi_question();
+    // Q1 text remains in scrollback, but Q2 is now displayed -> MUST NOT trigger fallback.
+    let transport = RecordingTransport::new(
+        false,
+        &["Which DB?\nWhich features?\n[ ] 1. Auth\n[ ] 2. Cache\n[ ] 3. Metrics"],
+    );
+    let res = answer_agent_questions_with_delay(
+        &transport,
+        AgentCli::Agy,
+        target(101),
+        &q,
+        &[QuestionAnswerInput::single_option(2, "Postgres")],
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(!res.used_fallback);
+    assert_eq!(res.answered_count, 1);
+    assert_eq!(res.remaining_count, 2);
+    assert_eq!(res.matched_option.unwrap().index, 2);
+}
+
+#[tokio::test]
+async fn multi_select_toggles_checkboxes_with_space_before_enter() {
+    use hypersession_core::AgentCli;
+    use hypersession_terminal::{QuestionAnswerInput, answer_agent_questions_with_delay};
+    use std::time::Duration;
+
+    let mut q = sample_multi_question();
+    assert!(q.advance("Postgres".into()));
+
+    let transport = RecordingTransport::new(false, &["Deploy now?\n> 1. Yes\n  2. No"]);
+    let res = answer_agent_questions_with_delay(
+        &transport,
+        AgentCli::Agy,
+        target(101),
+        &q,
+        &[QuestionAnswerInput::multi_options(vec![1, 3], "")],
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(!res.used_fallback);
+    assert_eq!(res.delivery_method, AnswerDeliveryMethod::OptionKeypress);
+    assert_eq!(res.matched_options.len(), 2);
+    assert_eq!(res.matched_options[0].index, 1);
+    assert_eq!(res.matched_options[1].index, 3);
+    assert_eq!(res.remaining_count, 1);
+
+    let keys: Vec<Vec<String>> = transport
+        .sent_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|k| k.2.clone())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec!["Space"],
+            vec!["Down"],
+            vec!["Down"],
+            vec!["Space"],
+            vec!["Enter"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn batch_answering_confirms_submit_review_screen_and_falls_back_with_all_answers() {
+    use hypersession_core::AgentCli;
+    use hypersession_terminal::{QuestionAnswerInput, answer_agent_questions_with_delay};
+    use std::time::Duration;
+
+    let q = sample_multi_question();
+    // Q1 -> Q2 screen, Q2 -> Q3 screen, Q3 -> Review/Submit screen echoing Q3, Submit -> dismissed.
+    let transport = RecordingTransport::new(
+        false,
+        &[
+            "Which features?\n[ ] Auth\n[ ] Cache",
+            "Deploy now?\n> 1. Yes\n  2. No",
+            "Review your answers\nDeploy now?: No\n✓ Submit",
+            "All done, deploying skipped.",
+        ],
+    );
+    let answers = vec![
+        QuestionAnswerInput::single_option(2, "Postgres"),
+        QuestionAnswerInput::text("Auth, Metrics"),
+        QuestionAnswerInput::single_option(2, "No"),
+    ];
+    let res = answer_agent_questions_with_delay(
+        &transport,
+        AgentCli::Omp,
+        target(202),
+        &q,
+        &answers,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(!res.used_fallback);
+    assert!(res.confirmed_submit);
+    assert_eq!(res.answered_count, 3);
+    assert_eq!(res.remaining_count, 0);
+    assert_eq!(transport.sent_keys.lock().unwrap().last().unwrap().2, vec!["Enter"]);
+
+    // Now test fallback on Q3 of 3: previously answered Q1 & Q2 + current Q3 must ALL be dispatched.
+    let mut q_at_3 = sample_multi_question();
+    assert!(q_at_3.advance("Postgres".into()));
+    assert!(q_at_3.advance("Auth, Metrics".into()));
+    let stuck_transport = RecordingTransport::new(
+        false,
+        &["Deploy now?\n> 1. Yes\n  2. No"],
+    );
+    let fb_res = answer_agent_questions_with_delay(
+        &stuck_transport,
+        AgentCli::Agy,
+        target(101),
+        &q_at_3,
+        &[QuestionAnswerInput::single_option(1, "Yes")],
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(fb_res.used_fallback);
+    assert_eq!(fb_res.remaining_count, 0);
+    let texts = stuck_transport.sent_texts.lock().unwrap();
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].2.contains("1. Which DB?: Postgres"));
+    assert!(texts[0].2.contains("2. Which features?: Auth, Metrics"));
+    assert!(texts[0].2.contains("3. Deploy now?: Yes"));
 }
