@@ -4,14 +4,16 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    OrchestratorMessage, OrchestratorRole, TurnBoundaryDecision, VoiceProvider, VoiceState,
+    OrchestratorMessage, OrchestratorRole, ToolSpec, TurnBoundaryDecision, VoiceProvider,
+    VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, IdleActivityTracker,
     LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, RealtimeModel, RealtimeSession,
-    StandbyQueues, WakeReason, compute_rms, open_default_audio_or_null, pcm16_le_to_f32,
+    StandbyQueues, VoiceError, WakeReason, compute_rms, open_default_audio_or_null,
+    pcm16_le_to_f32,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -133,6 +135,8 @@ pub struct OrchestratorHarness {
     last_voice_enabled: bool,
     last_runtime_provider: VoiceProvider,
     last_ptt: bool,
+    pending_tools_sync: bool,
+    last_synced_tools: Vec<ToolSpec>,
     in_flight_tools: HashMap<String, InFlightTool>,
 }
 
@@ -171,6 +175,8 @@ impl OrchestratorHarness {
             last_voice_enabled: initial_status.voice_enabled,
             last_runtime_provider: initial_status.provider,
             last_ptt: initial_status.ptt_active,
+            pending_tools_sync: false,
+            last_synced_tools: Vec::new(),
             in_flight_tools: HashMap::new(),
         }
     }
@@ -306,6 +312,8 @@ impl OrchestratorHarness {
             .connect(&cfg, resumed)
             .await
             .map_err(|err| err.to_string())?;
+        self.last_synced_tools = cfg.tools;
+        self.pending_tools_sync = false;
         self.session = Some(session);
         self.has_ever_connected = true;
         self.mark_active();
@@ -375,6 +383,7 @@ impl OrchestratorHarness {
             let _ = session.close().await;
         }
         self.activity.reset();
+        self.pending_tools_sync = false;
         self.standby.clear_audio();
         self.runtime.clear_all_streaming_messages();
         self.emit_event(HarnessEvent::Slept {
@@ -408,17 +417,16 @@ impl OrchestratorHarness {
         false
     }
 
-    async fn sync_registry_to_session(&mut self) {
-        if self.session.is_none() {
+    async fn maybe_flush_pending_tools_sync(&mut self) {
+        if !self.pending_tools_sync || self.session.is_none() || !self.is_voice_idle() {
             return;
         }
-        let cfg = build_session_config(
-            &*self.profile,
-            self.runtime.store(),
-            self.registry.active_specs(),
-            true,
-        );
-        let active_tools = cfg.tools.len();
+        self.pending_tools_sync = false;
+        let tools = self.registry.active_specs();
+        if tools == self.last_synced_tools {
+            return;
+        }
+        let active_tools = tools.len();
         let supports_in_place = self
             .session
             .as_ref()
@@ -426,37 +434,50 @@ impl OrchestratorHarness {
 
         if supports_in_place {
             if let Some(session) = self.session.as_mut() {
-                if let Err(err) = session.update_session(&cfg).await {
-                    warn!(%err, "failed to apply in-place session update");
-                    return;
-                }
-            }
-            self.emit_event(HarnessEvent::SessionUpdated {
-                provider: self.provider,
-                reconnected: false,
-                active_tools,
-            });
-        } else {
-            self.refresh_voice_config_from_store();
-            self.cancel_all_in_flight_tools();
-            if let Some(mut old) = self.session.take() {
-                let _ = old.close().await;
-            }
-            if let Some(model) = self.active_model() {
-                match model.connect(&cfg, true).await {
-                    Ok(new_session) => {
-                        self.session = Some(new_session);
-                        self.mark_active();
+                match session.update_tools(&tools).await {
+                    Ok(()) => {
+                        self.last_synced_tools = tools;
                         self.emit_event(HarnessEvent::SessionUpdated {
                             provider: self.provider,
-                            reconnected: true,
+                            reconnected: false,
                             active_tools,
                         });
+                        return;
+                    }
+                    Err(VoiceError::UnsupportedSessionUpdate(_)) => {
+                        debug!("provider requires reconnect for current tool update");
                     }
                     Err(err) => {
-                        warn!(%err, "failed to reconnect session after tool registry change");
-                        self.runtime.set_voice_state(VoiceState::Error);
+                        warn!(%err, "failed to apply in-place tool registry update");
+                        return;
                     }
+                }
+            } else {
+                return;
+            }
+        }
+
+        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
+        self.refresh_voice_config_from_store();
+        self.cancel_all_in_flight_tools();
+        if let Some(mut old) = self.session.take() {
+            let _ = old.close().await;
+        }
+        if let Some(model) = self.active_model() {
+            match model.connect(&cfg, true).await {
+                Ok(new_session) => {
+                    self.last_synced_tools = tools;
+                    self.session = Some(new_session);
+                    self.mark_active();
+                    self.emit_event(HarnessEvent::SessionUpdated {
+                        provider: self.provider,
+                        reconnected: true,
+                        active_tools,
+                    });
+                }
+                Err(err) => {
+                    warn!(%err, "failed to reconnect session after tool registry change");
+                    self.runtime.set_voice_state(VoiceState::Error);
                 }
             }
         }
@@ -614,7 +635,8 @@ impl OrchestratorHarness {
                 res = reg_rx.changed() => {
                     if res.is_ok() {
                         let _ = reg_rx.borrow_and_update();
-                        self.sync_registry_to_session().await;
+                        self.pending_tools_sync = true;
+                        self.maybe_flush_pending_tools_sync().await;
                     }
                 }
                 ev = event_rx.recv() => {
@@ -770,6 +792,7 @@ impl OrchestratorHarness {
         {
             warn!(%err, tool = %done.name, "failed to send tool output to session");
         }
+        self.maybe_flush_pending_tools_sync().await;
     }
 
     async fn handle_model_event(
@@ -787,6 +810,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::Disconnected { .. } => {
                 self.session = None;
+                self.pending_tools_sync = false;
                 self.cancel_all_in_flight_tools();
                 self.runtime.clear_all_streaming_messages();
                 self.sync_voice_state_to_runtime();
@@ -805,6 +829,7 @@ impl OrchestratorHarness {
                 self.activity.user_speaking = false;
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
+                self.maybe_flush_pending_tools_sync().await;
             }
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
@@ -846,6 +871,7 @@ impl OrchestratorHarness {
                 self.activity.output_audio_playing = false;
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
+                self.maybe_flush_pending_tools_sync().await;
             }
             ModelEvent::AssistantTranscriptDelta { delta } => {
                 self.mark_active();
@@ -912,6 +938,7 @@ impl OrchestratorHarness {
                     .clear_streaming_message(OrchestratorRole::Assistant);
                 self.runtime
                     .clear_empty_streaming_message(OrchestratorRole::User);
+                self.maybe_flush_pending_tools_sync().await;
                 if self.last_voice_enabled {
                     self.drain_and_announce().await;
                 }

@@ -112,6 +112,11 @@ pub trait RealtimeSession: Send {
         output: &Value,
     ) -> Result<(), VoiceError>;
     async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError>;
+    async fn update_tools(&mut self, _tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        Err(VoiceError::UnsupportedSessionUpdate(
+            self.provider().as_str(),
+        ))
+    }
     async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError>;
     async fn close(&mut self) -> Result<(), VoiceError>;
 }
