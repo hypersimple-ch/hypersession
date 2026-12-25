@@ -340,6 +340,13 @@ impl PendingQuestion {
         format!("{}. {label}{rec_suffix}", idx + 1)
     }
 
+    /// Formats all options of `item` as 1-based labels (with `" (Recommended)"` where set).
+    pub fn format_item_options(item: &QuestionItem) -> Vec<String> {
+        (0..item.options.len())
+            .map(|i| Self::format_option_label(item, i))
+            .collect()
+    }
+
     /// Renders all remaining questions and their numbered options for direct injection into
     /// Orchestrator context (Turn Boundary, Active Agents prompt, and TurnSummarizer).
     pub fn format_remaining_for_context(&self) -> String {
@@ -358,10 +365,7 @@ impl PendingQuestion {
             if item.options.is_empty() {
                 return format!("{}{multi_tag}", item.question);
             }
-            let opts = (0..item.options.len())
-                .map(|i| Self::format_option_label(item, i))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let opts = Self::format_item_options(item).join(", ");
             return format!("{}{multi_tag} | options: {opts}", item.question);
         }
 
@@ -391,10 +395,7 @@ impl PendingQuestion {
                     item.question
                 ));
             } else {
-                let opts = (0..item.options.len())
-                    .map(|i| Self::format_option_label(&item, i))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let opts = Self::format_item_options(&item).join(", ");
                 lines.push(format!(
                     "Q{}/{total}{active_tag}{multi_tag}: {header_prefix}{} | options: {opts}",
                     idx + 1,
@@ -403,6 +404,75 @@ impl PendingQuestion {
             }
         }
         lines.join("\n")
+    }
+
+    /// Formats remaining question(s) as an inline bracketed tag for Orchestrator prompt lines.
+    pub fn format_prompt_tag(&self) -> String {
+        if self.is_multi_question() {
+            format!(
+                "[questions ({}/{}):\n{}\n]",
+                self.current_index + 1,
+                self.total_questions(),
+                self.format_remaining_for_context()
+            )
+        } else {
+            format!("[question: {}]", self.format_remaining_for_context())
+        }
+    }
+
+    /// Renders this `PendingQuestion` as compact JSON for tool outputs.
+    pub fn to_compact_json(&self) -> serde_json::Value {
+        use serde_json::{Map, Value, json};
+
+        let mut pq = Map::new();
+        pq.insert("question".to_string(), json!(self.question));
+        let current_item = self.current_item();
+        if let Some(ref item) = current_item {
+            if !item.options.is_empty() {
+                pq.insert("options".to_string(), json!(Self::format_item_options(item)));
+            }
+            if item.multi_select {
+                pq.insert("multi_select".to_string(), json!(true));
+            }
+        } else {
+            if !self.options.is_empty() {
+                let options: Vec<String> = self
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                    .collect();
+                pq.insert("options".to_string(), json!(options));
+            }
+            if self.multi_select {
+                pq.insert("multi_select".to_string(), json!(true));
+            }
+        }
+        if self.is_multi_question() {
+            pq.insert("question_number".to_string(), json!(self.current_index + 1));
+            pq.insert("total_questions".to_string(), json!(self.total_questions()));
+            let remaining: Vec<Value> = self
+                .remaining_items()
+                .into_iter()
+                .map(|(idx, item)| {
+                    let mut entry = Map::new();
+                    entry.insert("number".to_string(), json!(idx + 1));
+                    entry.insert("question".to_string(), json!(item.question));
+                    if let Some(header) = item.header.as_deref().filter(|s| !s.is_empty()) {
+                        entry.insert("header".to_string(), json!(header));
+                    }
+                    if !item.options.is_empty() {
+                        entry.insert("options".to_string(), json!(Self::format_item_options(&item)));
+                    }
+                    if item.multi_select {
+                        entry.insert("multi_select".to_string(), json!(true));
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            pq.insert("remaining_questions".to_string(), Value::Array(remaining));
+        }
+        Value::Object(pq)
     }
 }
 

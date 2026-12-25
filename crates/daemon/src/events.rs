@@ -4,10 +4,9 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use hypersession_core::{
-    AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, PendingQuestion,
-    SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer, Agent,
-    AgentCli, AgentEvent, AgentStatus, evaluate_turn_boundary, format_silent_context_sync,
-    format_turn_boundary_prompt_with_questions,
+    Agent, AgentCli, AgentEvent, AgentStatus, AttentionItem, AttentionReason, PendingQuestion,
+    SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer,
+    evaluate_turn_boundary, format_turn_boundary_prompt_with_questions,
 };
 use hypersession_terminal::{TranscriptRole, AgentContext, resolve_git_metadata};
 use tracing::{debug, info};
@@ -18,21 +17,10 @@ use crate::{DaemonError, DaemonRuntime};
 const SUMMARY_TRANSCRIPT_TAIL_LIMIT: usize = 8;
 
 /// Events broadcast to runtime subscribers (e.g. voice orchestrator, TUI) when
-/// agent lifecycle events produce silent context syncs or attention updates.
+/// agent lifecycle events enqueue Attention Queue updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeEvent {
-    SilentContextSync {
-        agent_id: String,
-        agent_name: String,
-        text: String,
-    },
-    AttentionEnqueued {
-        item: AttentionItem,
-    },
-    TurnBoundary {
-        decision: TurnBoundaryDecision,
-        prompt: Option<String>,
-    },
+    AttentionEnqueued { item: AttentionItem },
 }
 
 /// Optional transcript/error lookup hook for summarizing turns; defaults to
@@ -369,70 +357,26 @@ impl DaemonRuntime {
                     return Ok(None);
                 };
 
-                let resolved_kitty_focused = match kitty_focused {
-                    Some(focused) => Some(focused),
-                    None => self.backend.is_agent_focused(&persisted).await,
-                };
-
-                // ADR-0003 routing:
-                // Keyboard-initiated normal completion in a focused Kitty window
-                // -> silent context sync ONLY (do NOT enqueue Attention Queue).
-                // Voice-dispatched, unfocused, needs_input, or failed
-                // -> enqueue Attention Queue.
-                let is_silent_keyboard_completion = !canceled
-                    && !has_error
-                    && turn_source == TurnSource::Keyboard
-                    && resolved_kitty_focused == Some(true)
-                    && resolved_reason == AttentionReason::Completed;
-
                 let item = build_attention_item(
                     &persisted,
                     resolved_reason,
                     &summary.summary,
                     summary.needs_from_user.clone(),
                 );
-
-                let ev = if is_silent_keyboard_completion {
-                    let text = format_silent_context_sync(
-                        &persisted.name,
-                        &summary.summary,
-                        summary.needs_from_user.as_deref(),
-                    );
-                    let _ = self.store.append_orchestrator_message(&OrchestratorMessage {
-                        id: format!("sync-{}", Uuid::new_v4().simple()),
-                        role: OrchestratorRole::System,
-                        text: text.clone(),
-                        tool_name: None,
-                        tool_ok: None,
-                        provider: None,
-                        created_at: persisted.updated_at.clone(),
-                        updated_at: persisted.updated_at.clone(),
-                    });
-                    RuntimeEvent::SilentContextSync {
-                        agent_id: persisted.id.clone(),
-                        agent_name: persisted.name.clone(),
-                        text,
-                    }
-                } else {
-                    RuntimeEvent::AttentionEnqueued { item }
-                };
+                let ev = RuntimeEvent::AttentionEnqueued { item };
 
                 info!(
                     agent = %persisted.name,
                     agent_id = %persisted.id,
                     turn_source = ?turn_source,
-                    kitty_focused = ?resolved_kitty_focused,
+                    kitty_focused = ?kitty_focused,
                     canceled,
                     has_error,
                     reason = resolved_reason.as_str(),
                     summary_status = summary.status.as_str(),
                     used_fallback = summary.used_fallback,
                     transcript_excerpts = input.transcript.len(),
-                    route = if is_silent_keyboard_completion {
-                        "silent_context_sync"
-                    } else {
-                        "attention_queue"
-                    },
+                    route = "attention_queue",
                     summary = %summary.summary,
                     needs_from_user = summary.needs_from_user.as_deref().unwrap_or(""),
                     "agent turn summarized and routed"
@@ -490,10 +434,6 @@ impl DaemonRuntime {
         let prompt = format_turn_boundary_prompt_with_questions(&decision, &pending_by_agent);
 
         if !matches!(decision, TurnBoundaryDecision::None { .. }) {
-            self.emit_runtime_event(RuntimeEvent::TurnBoundary {
-                decision: decision.clone(),
-                prompt: prompt.clone(),
-            });
             self.notify_changed();
         }
 
@@ -508,7 +448,7 @@ impl DaemonRuntime {
             .record_turn_source_for_process(cli, pid, source, &now);
     }
 
-    /// Subscribes to semantic runtime events (`SilentContextSync`, `AttentionEnqueued`, `TurnBoundary`).
+    /// Subscribes to semantic runtime events (`AttentionEnqueued`).
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<RuntimeEvent> {
         self.event_tx.subscribe()
     }

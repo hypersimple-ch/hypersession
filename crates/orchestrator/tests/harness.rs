@@ -1318,7 +1318,7 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
 
-    // Connected focused keyboard turn -> refreshed silently in place AND exactly 1 SQLite row.
+    // Connected focused keyboard turn -> refreshed silently in place with NO [CONTEXT_SYNC] SQLite row.
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -1353,10 +1353,9 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
         .into_iter()
         .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
         .collect();
-    assert_eq!(
-        sync_rows.len(),
-        1,
-        "DaemonRuntime must be the sole SQLite writer for SilentContextSync"
+    assert!(
+        sync_rows.is_empty(),
+        "TurnCompleted must not write obsolete [CONTEXT_SYNC] system messages to SQLite"
     );
 
     // Wait for idle sleep into Standby.
@@ -1383,17 +1382,16 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
         .await
         .unwrap();
 
-    wait_for("standby sync persisted", || {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
         store
             .list_orchestrator_messages(20)
             .unwrap()
             .iter()
             .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
             .count()
-            == 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+            == 0
+    );
 
     // Wake via PTT -> resumed session must NOT inject any synthetic silent context messages.
     let _ = runtime.handle_request(CtlRequest::PttDown);

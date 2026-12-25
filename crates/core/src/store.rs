@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::{
     Agent, AgentCli, AgentStatus, AppConfig, AttentionItem, ConfigError, OrchestratorMessage,
     OrchestratorRole, PendingQuestion, TurnSource, VoiceProvider, attention_reason_for_status,
-    config::parse_project_roots, default_attention_summary,
+    config::parse_project_roots, derive_attention_items,
 };
 
 const FOCUS_KEY: &str = "focused_agent_id";
@@ -1258,7 +1258,8 @@ impl Store {
 
     pub fn list_attention(&self) -> Result<Vec<AttentionItem>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        list_attention_with_conn(&conn)
+        let agents = list_agents_with_conn(&conn, false)?;
+        Ok(derive_attention_items(&agents))
     }
 
     /// Reads Focus, non-archived Agents, derived Attention Queue, and the most recent
@@ -1274,7 +1275,7 @@ impl Store {
             .optional()?
             .flatten();
         let agents = list_agents_with_conn(&conn, false)?;
-        let attention = list_attention_with_conn(&conn)?;
+        let attention = derive_attention_items(&agents);
         let messages = if message_limit == 0 {
             Vec::new()
         } else {
@@ -1586,76 +1587,6 @@ fn list_agents_with_conn(
     let mut out = Vec::new();
     for row in rows {
         out.push(row??);
-    }
-    Ok(out)
-}
-
-fn list_attention_with_conn(conn: &Connection) -> Result<Vec<AttentionItem>, StoreError> {
-    // Keep this ORDER BY in sync with `cmp_agents_by_attention_priority` in `crates/core/src/attention.rs`.
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT
-            id,
-            name,
-            status,
-            last_summary,
-            needs_from_user,
-            COALESCE(NULLIF(TRIM(attention_since), ''), updated_at) AS queue_since,
-            updated_at
-        FROM agents
-        WHERE status NOT IN ('running', 'archived')
-        ORDER BY
-            CASE status
-                WHEN 'needs_input' THEN 0
-                WHEN 'failed' THEN 1
-                WHEN 'interrupted' THEN 2
-                WHEN 'completed' THEN 3
-                WHEN 'idle' THEN 4
-                ELSE 5
-            END ASC,
-            COALESCE(NULLIF(TRIM(attention_since), ''), updated_at) ASC,
-            created_at ASC,
-            id ASC
-        "#,
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (agent_id, agent_name, status_raw, last_summary, needs_from_user, queue_since, updated_at) =
-            row?;
-        let status = AgentStatus::parse(&status_raw).ok_or(StoreError::InvalidEnum {
-            column: "status",
-            value: status_raw,
-        })?;
-        let Some(reason) = attention_reason_for_status(status) else {
-            continue;
-        };
-        let summary = last_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| default_attention_summary(&agent_name, reason));
-        out.push(AttentionItem {
-            id: format!("att-{agent_id}"),
-            agent_id,
-            agent_name,
-            reason,
-            summary,
-            needs_from_user,
-            created_at: queue_since,
-            updated_at,
-        });
     }
     Ok(out)
 }

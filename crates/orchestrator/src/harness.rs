@@ -799,16 +799,6 @@ impl OrchestratorHarness {
                 }
                 ev = event_rx.recv() => {
                     match ev {
-                        Ok(RuntimeEvent::SilentContextSync { agent_name, .. }) => {
-                            if self.session.is_some() {
-                                debug!(
-                                    agent = %agent_name,
-                                    "silent context sync recorded; scheduling silent idle instruction refresh"
-                                );
-                                self.pending_instructions_sync = true;
-                                self.maybe_flush_pending_instructions_sync().await;
-                            }
-                        }
                         Ok(RuntimeEvent::AttentionEnqueued { item }) => {
                             if self.session.is_some() {
                                 debug!(
@@ -826,7 +816,6 @@ impl OrchestratorHarness {
                                 );
                             }
                         }
-                        Ok(RuntimeEvent::TurnBoundary { .. }) => {}
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!(skipped = n, "harness runtime event channel lagged");
                         }
