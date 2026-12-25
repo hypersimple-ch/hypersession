@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use hypersession_core::{DispatchMode, PendingQuestion, QuestionItem, QuestionOption, AgentCli};
-use serde::{Deserialize, Serialize};
+pub use hypersession_core::{
+    AnswerDeliveryMethod, AnswerQuestionResult, MatchedOption, QuestionAnswerInput,
+};
 
 use crate::adapters::{AgentTarget, dispatch_agy, dispatch_omp};
 use crate::transport::{TerminalTransport, TransportError};
@@ -9,71 +11,6 @@ use crate::transport::{TerminalTransport, TransportError};
 const QUESTION_SCREEN_LINES: usize = 40;
 pub const DEFAULT_QUESTION_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
-fn default_one() -> usize {
-    1
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnswerInput {
-    #[serde(default)]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<usize>,
-}
-
-impl QuestionAnswerInput {
-    pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            options: Vec::new(),
-        }
-    }
-
-    pub fn single_option(index: usize, text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            options: vec![index],
-        }
-    }
-
-    pub fn multi_options(options: Vec<usize>, text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            options,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MatchedOption {
-    /// 1-based option index as shown in the CLI TUI prompt.
-    pub index: usize,
-    pub option: QuestionOption,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerDeliveryMethod {
-    OptionKeypress,
-    OtherBracketedPaste,
-    EscapeDispatchFallback,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnswerQuestionResult {
-    pub matched_option: Option<MatchedOption>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_options: Vec<MatchedOption>,
-    pub used_other: bool,
-    pub used_fallback: bool,
-    pub delivery_method: AnswerDeliveryMethod,
-    #[serde(default = "default_one")]
-    pub answered_count: usize,
-    #[serde(default)]
-    pub remaining_count: usize,
-    #[serde(default)]
-    pub confirmed_submit: bool,
-}
 
 /// Parses a 1-based option index such as `"1"`, `"2."`, `"option 2"`, or `"#3"`.
 fn parse_one_based_index(answer: &str) -> Option<usize> {

@@ -801,3 +801,112 @@ pub enum CtlResponse {
         error: String,
     },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum CliControlAction {
+    SetModel(String),
+    SetEffort(String),
+    TogglePlan,
+    Compact,
+    Clear,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswerInput {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<usize>,
+}
+
+impl QuestionAnswerInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            options: Vec::new(),
+        }
+    }
+
+    pub fn single_option(index: usize, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            options: vec![index],
+        }
+    }
+
+    pub fn multi_options(options: Vec<usize>, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            options,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedOption {
+    /// 1-based option index as shown in the CLI TUI prompt.
+    pub index: usize,
+    pub option: QuestionOption,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerDeliveryMethod {
+    OptionKeypress,
+    OtherBracketedPaste,
+    EscapeDispatchFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerQuestionResult {
+    pub matched_option: Option<MatchedOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_options: Vec<MatchedOption>,
+    pub used_other: bool,
+    pub used_fallback: bool,
+    pub delivery_method: AnswerDeliveryMethod,
+    #[serde(default = "default_one")]
+    pub answered_count: usize,
+    #[serde(default)]
+    pub remaining_count: usize,
+    #[serde(default)]
+    pub confirmed_submit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptRole {
+    User,
+    Assistant,
+    ToolCall,
+    ToolResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub role: TranscriptRole,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<PendingQuestion>,
+}
+
+/// Recent Agent context returned by an Agent backend's `read_context`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentContext {
+    Transcript {
+        path: PathBuf,
+        entries: Vec<TranscriptEntry>,
+    },
+    ScreenText {
+        text: String,
+    },
+}

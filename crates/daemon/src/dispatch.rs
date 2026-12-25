@@ -1,12 +1,14 @@
 use chrono::Utc;
-use hypersession_core::{Agent, AgentCli, AgentStatus, DispatchMode, ResolveMode};
+use hypersession_core::{
+    Agent, AgentCli, AgentStatus, AnswerQuestionResult, CliControlAction, DispatchMode,
+    QuestionAnswerInput, ResolveMode,
+};
 use hypersession_terminal::{
-    AnswerQuestionResult, CliControlAction, QuestionAnswerInput, SkillEntry, SkillMatchOutcome,
-    format_skill_invocation, is_other_option, match_skill,
+    SkillEntry, SkillMatchOutcome, format_skill_invocation, is_other_option, match_skill,
 };
 use serde::{Deserialize, Serialize};
 
-pub use hypersession_terminal::AgentContext;
+pub use hypersession_core::AgentContext;
 
 use crate::questions::apply_question_answers;
 use crate::{DaemonError, DaemonRuntime};

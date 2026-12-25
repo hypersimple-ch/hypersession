@@ -15,14 +15,13 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 
 use chrono::Utc;
 use hypersession_core::{
-    AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse, DaemonStatus,
-    OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer, VoiceState,
-    Agent, AgentStatus,
+    Agent, AgentStatus, AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse,
+    DaemonStatus, OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store,
+    TurnSummarizer, VoiceState,
 };
 use hypersession_terminal::{
-    DiscoveredAgent, DiscoveryPaths, FocusTuiOutcome, GitError, KittyOmpTransport,
-    KittyAgentBackend, TerminalTransport, TransportError, TuiFocusController, TuiWindowTarget,
-    AgentBackend, resolve_git_metadata,
+    AgentBackend, DiscoveredAgent, FocusTuiOutcome, GitError, TransportError, TuiFocusController,
+    TuiWindowTarget, resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -40,7 +39,7 @@ mod voice_ui;
 use voice_ui::VoiceUiState;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
-pub use hypersession_terminal::AgentContext;
+pub use hypersession_core::AgentContext;
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -128,17 +127,6 @@ impl Drop for DaemonRuntime {
 }
 
 impl DaemonRuntime {
-    pub fn new(config: &AppConfig, store: Arc<Store>) -> Self {
-        Self::with_backend(
-            config,
-            store,
-            Arc::new(KittyAgentBackend::new(
-                Arc::new(KittyOmpTransport::new()),
-                DiscoveryPaths::default_paths(),
-            )),
-        )
-    }
-
     pub fn with_backend(
         config: &AppConfig,
         store: Arc<Store>,
@@ -171,19 +159,6 @@ impl DaemonRuntime {
             revision_tx,
             summarizer_forwarder,
         }
-    }
-
-    pub fn with_transport(
-        config: &AppConfig,
-        store: Arc<Store>,
-        transport: Arc<dyn TerminalTransport>,
-        discovery_paths: DiscoveryPaths,
-    ) -> Self {
-        Self::with_backend(
-            config,
-            store,
-            Arc::new(KittyAgentBackend::new(transport, discovery_paths)),
-        )
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {

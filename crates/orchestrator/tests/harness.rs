@@ -15,7 +15,7 @@ use hypersession_orchestrator::{
     HarnessConfig, HarnessEvent, OrchestratorHarness, OrchestratorHarnessHandle, PromptProfile,
     UltraBriefBilingualProfile,
 };
-use hypersession_terminal::DiscoveryPaths;
+use hypersession_terminal::{DiscoveryPaths, KittyAgentBackend};
 use hypersession_tools::{Tool, ToolContext, builtin_tool_registry};
 use hypersession_voice::{
     AudioError, AudioIo, ModelEvent, RealtimeModel, RealtimeSession, SessionConfig,
@@ -24,8 +24,6 @@ use hypersession_voice::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
-#[path = "support/fake_backend.rs"]
-mod fake_backend;
 mod support;
 
 // --- Fake RealtimeModel / RealtimeSession ---
@@ -272,11 +270,10 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
         proc_root: PathBuf::from("/proc"),
         agy_summaries_db_path: None,
     };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),
-        transport,
-        paths,
+        Arc::new(KittyAgentBackend::new(transport, paths)),
     ));
     (runtime, store)
 }
@@ -2112,7 +2109,7 @@ async fn harness_idle_create_agent_without_prompt_launches_idle_and_shifts_focus
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2268,7 +2265,7 @@ fn setup_dispatch_harness(
 ) -> (
     Arc<DaemonRuntime>,
     Arc<Store>,
-    Arc<fake_backend::FakeAgentBackend>,
+    Arc<hypersession_terminal::test_support::FakeAgentBackend>,
     Arc<FakeRealtimeModel>,
     Arc<Mutex<FakeModelState>>,
     OrchestratorHarnessHandle,
@@ -2285,7 +2282,7 @@ fn setup_dispatch_harness(
     store.upsert_agent(&agent).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2817,7 +2814,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3226,7 +3223,7 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
     db.pending_question = Some(sample_pending_question("q-db-1"));
     store.upsert_agent(&db).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3476,7 +3473,7 @@ async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subse
     let store = Arc::new(Store::open(&db).unwrap());
     assert_eq!(store.get_focus().unwrap(), None);
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3645,7 +3642,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     auth.session_id = Some("s-auth".into());
     store.upsert_agent(&auth).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3845,7 +3842,7 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4012,7 +4009,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     archive_me.session_id = Some("s-archive".into());
     store.upsert_agent(&archive_me).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4260,7 +4257,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4551,7 +4548,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4634,7 +4631,7 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4742,11 +4739,11 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
 fn test_runtime_with_fake_backend() -> (
     Arc<DaemonRuntime>,
     Arc<Store>,
-    Arc<fake_backend::FakeAgentBackend>,
+    Arc<hypersession_terminal::test_support::FakeAgentBackend>,
 ) {
     let config = AppConfig::from_map(&HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),

@@ -8,13 +8,10 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::OrchestratorController;
-use hypersession_terminal::DiscoveryPaths;
+use hypersession_terminal::{DiscoveryPaths, KittyAgentBackend};
 use hypersession_tools::{GROUP_ATTENTION, GROUP_AGENTS_READ, builtin_tool_registry};
 
 mod support;
-#[path = "support/fake_backend.rs"]
-mod fake_backend;
-
 fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
@@ -25,11 +22,10 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
         proc_root: PathBuf::from("/proc"),
         agy_summaries_db_path: None,
     };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),
-        transport,
-        paths,
+        Arc::new(KittyAgentBackend::new(transport, paths)),
     ));
     (runtime, store)
 }
@@ -254,7 +250,7 @@ async fn controller_executes_restore_restore_all_and_archive_commands() {
 
     let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),
@@ -524,7 +520,7 @@ async fn controller_dispatches_all_async_ctl_request_variants() {
 
     let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),

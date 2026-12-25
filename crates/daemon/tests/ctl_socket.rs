@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::sync::Arc;
 
 use hypersession_core::{
@@ -8,7 +5,7 @@ use hypersession_core::{
     TurnSource, VoiceProvider, VoiceState,
 };
 use hypersession_daemon::{DaemonError, DaemonRuntime, send_ctl_request, start_ctl_server};
-use support::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 use tokio::net::UnixListener;
 
 fn test_config(socket: std::path::PathBuf, db: std::path::PathBuf) -> AppConfig {
@@ -29,7 +26,11 @@ async fn ctl_server_handles_all_actions_and_agent_event_roundtrip() {
     let db = dir.path().join("hs.db");
     let cfg = test_config(sock.clone(), db.clone());
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store,
+        Arc::new(FakeAgentBackend::default()),
+    ));
 
     let server = start_ctl_server(sock.clone(), runtime.clone()).await.unwrap();
     assert!(sock.exists());
@@ -218,7 +219,11 @@ async fn ctl_server_refuses_live_instance_and_recovers_stale_socket() {
     let db = dir.path().join("hs.db");
     let cfg = test_config(sock.clone(), db.clone());
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store,
+        Arc::new(FakeAgentBackend::default()),
+    ));
 
     // Bind a live server and verify a second server refuses to start.
     let first = start_ctl_server(sock.clone(), runtime.clone()).await.unwrap();
@@ -251,7 +256,11 @@ async fn ctl_focus_tui_errors_in_headless_mode_and_succeeds_with_tui_target() {
     let db = dir.path().join("hs.db");
     let cfg = test_config(sock.clone(), db.clone());
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store,
+        Arc::new(FakeAgentBackend::default()),
+    ));
 
     let server = start_ctl_server(sock.clone(), runtime.clone()).await.unwrap();
 

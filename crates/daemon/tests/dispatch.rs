@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +9,7 @@ use hypersession_terminal::{
     CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, SkillSearchPaths,
     TerminalTransport, TransportError, TranscriptRole,
 };
-use support::{ControlCall, DispatchCall, FakeAgentBackend};
+use hypersession_terminal::test_support::{ControlCall, DispatchCall, FakeAgentBackend};
 
 fn make_agent(
     id: &str,
@@ -20,7 +17,7 @@ fn make_agent(
     pid: u32,
     transcript_path: Option<PathBuf>,
 ) -> Agent {
-    let mut w = support::sample_agent(id, cli, pid);
+    let mut w = hypersession_core::test_support::sample_agent(id, cli, pid);
     w.transcript_path = transcript_path;
     w
 }

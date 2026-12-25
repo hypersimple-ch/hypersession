@@ -5,6 +5,8 @@ pub mod logging;
 pub mod projects;
 pub mod store;
 pub mod summarizer;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod types;
 
 pub use attention::{

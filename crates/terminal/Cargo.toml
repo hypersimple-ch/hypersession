@@ -3,6 +3,9 @@ name = "hypersession-terminal"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-support = ["hypersession-core/test-support"]
+
 [dependencies]
 hypersession-core.workspace = true
 async-trait.workspace = true

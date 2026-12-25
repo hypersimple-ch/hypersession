@@ -3,15 +3,15 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use hypersession_core::{
-    DEFAULT_AGENT_CLI, DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ResolveMode,
-    RestoreFailureInfo, RestoreHandle, Agent, AgentCli, AgentStatus, discover_projects,
+    Agent, AgentCli, AgentStatus, CliControlAction, DEFAULT_AGENT_CLI, DEFAULT_PROJECT_SCAN_DEPTH,
+    DiscoveredProject, ResolveMode, RestoreFailureInfo, RestoreHandle, discover_projects,
     resolve_project,
 };
 use hypersession_terminal::{
-    CliControlAction, DEFAULT_DIFF_MAX_BYTES, RestoreAgentRequest, SpawnAgentRequest,
-    acquire_worktree_from_pool, branch_exists, checkout_existing_branch, checkout_new_branch,
-    get_uncommitted_diff, remove_worktree, reset_worktree_branch, resolve_base_branch,
-    resolve_git_metadata, slugify_branch_name, validate_branch_name,
+    DEFAULT_DIFF_MAX_BYTES, RestoreAgentRequest, SpawnAgentRequest, acquire_worktree_from_pool,
+    branch_exists, checkout_existing_branch, checkout_new_branch, get_uncommitted_diff,
+    remove_worktree, reset_worktree_branch, resolve_base_branch, resolve_git_metadata,
+    slugify_branch_name, validate_branch_name,
 };
 use tracing::warn;
 use uuid::Uuid;

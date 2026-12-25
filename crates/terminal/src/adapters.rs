@@ -2,7 +2,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use hypersession_core::DispatchMode;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::transport::{OmpIpcRequest, TerminalTransport, TransportError};
@@ -83,15 +82,7 @@ impl AgyDispatchConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", content = "value", rename_all = "snake_case")]
-pub enum CliControlAction {
-    SetModel(String),
-    SetEffort(String),
-    TogglePlan,
-    Compact,
-    Clear,
-}
+pub use hypersession_core::CliControlAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentTarget<'a> {

@@ -1,9 +1,8 @@
 use chrono::Utc;
-use hypersession_core::{Agent, AgentStatus, PendingQuestion};
-use hypersession_terminal::{
-    AnswerQuestionResult, QuestionAnswerInput, is_other_option, match_item_multi_options,
-    match_item_option,
+use hypersession_core::{
+    Agent, AgentStatus, AnswerQuestionResult, PendingQuestion, QuestionAnswerInput,
 };
+use hypersession_terminal::{is_other_option, match_item_multi_options, match_item_option};
 
 use crate::{DaemonError, DaemonRuntime};
 

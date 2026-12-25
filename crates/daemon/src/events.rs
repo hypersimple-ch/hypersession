@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use hypersession_core::{
-    Agent, AgentCli, AgentEvent, AgentStatus, AttentionItem, AttentionReason, PendingQuestion,
-    SummaryInput, TranscriptExcerpt, TurnBoundaryDecision, TurnSource, TurnSummarizer,
-    evaluate_turn_boundary, format_turn_boundary_prompt_with_questions,
+    Agent, AgentCli, AgentContext, AgentEvent, AgentStatus, AttentionItem, AttentionReason,
+    PendingQuestion, SummaryInput, TranscriptExcerpt, TranscriptRole, TurnBoundaryDecision,
+    TurnSource, TurnSummarizer, evaluate_turn_boundary, format_turn_boundary_prompt_with_questions,
 };
-use hypersession_terminal::{TranscriptRole, AgentContext, resolve_git_metadata};
+use hypersession_terminal::resolve_git_metadata;
 use tracing::{debug, info};
 use uuid::Uuid;
 
