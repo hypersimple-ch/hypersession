@@ -290,7 +290,9 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
         .unwrap()
     {
         CallSkillResult::Ambiguous { suggestions, .. } => {
-            assert_eq!(suggestions.len(), 2);
+            let names: Vec<&str> = suggestions.iter().map(|s| s.name.as_str()).collect();
+            assert!(names.contains(&"grill-me"), "suggestions: {names:?}");
+            assert!(names.contains(&"grilling"), "suggestions: {names:?}");
         }
         other => panic!("expected Ambiguous, got {other:?}"),
     }
@@ -367,6 +369,195 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
         CallSkillResult::NotFound { suggestions, .. } => assert!(suggestions.is_empty()),
         other => panic!("expected NotFound, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn call_skill_handles_native_commands_enter_submit_and_status_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let skill_paths = SkillSearchPaths {
+        agy_global_config_dir: dir.path().join("agy-config"),
+        agy_builtin_dir: dir.path().join("agy-builtin"),
+        omp_agent_dir: dir.path().join("omp-agent"),
+        omp_plugins_dir: dir.path().join("omp-plugins"),
+        omp_skillshare_dir: dir.path().join("omp-skillshare"),
+        user_home_dir: dir.path().join("home"),
+    };
+
+    let transport = Arc::new(RecordingTerminalTransport::default());
+    let backend = Arc::new(
+        hypersession_terminal::KittyAgentBackend::new(
+            Arc::clone(&transport) as Arc<dyn TerminalTransport>,
+            hypersession_terminal::DiscoveryPaths::default_paths(),
+        )
+        .with_skill_paths(skill_paths),
+    );
+    let store = Arc::new(Store::open(dir.path().join("daemon.db")).unwrap());
+    let cfg = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
+    let runtime = DaemonRuntime::with_backend(&cfg, Arc::clone(&store), backend);
+
+    let mut agy = make_agent("agy-1", AgentCli::Agy, 701, None);
+    agy.repo_path = repo.clone();
+    agy.kitty_socket = Some("unix:/tmp/k".into());
+    agy.kitty_window_id = Some(1);
+    agy.status = AgentStatus::Idle;
+
+    let mut omp = make_agent("omp-1", AgentCli::Omp, 702, None);
+    omp.repo_path = repo;
+    omp.kitty_socket = Some("unix:/tmp/k".into());
+    omp.kitty_window_id = Some(2);
+    omp.status = AgentStatus::Idle;
+
+    store.upsert_agent(&agy).unwrap();
+    store.upsert_agent(&omp).unwrap();
+    store.set_focus(Some("agy-1")).unwrap();
+
+    // 1. /btw on Idle agy sends literal Enter (NOT alt+m) and keeps Idle.
+    let res = runtime
+        .call_skill(None, "/btw", Some("where is api"), DispatchMode::Steer)
+        .await
+        .unwrap();
+    match res {
+        CallSkillResult::Dispatched {
+            slash_command,
+            dispatched_text,
+            agent,
+            ..
+        } => {
+            assert_eq!(slash_command, "/btw");
+            assert_eq!(dispatched_text, "/btw where is api");
+            assert_eq!(agent.status, AgentStatus::Idle);
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert_eq!(
+        transport.sent_keys.lock().unwrap().last().unwrap().2,
+        vec!["Enter".to_string()]
+    );
+    assert_eq!(
+        store.get_agent("agy-1").unwrap().unwrap().status,
+        AgentStatus::Idle
+    );
+
+    // 2. "by-the-way" alias on Running agy sends literal Enter (NO Escape, NO alt+m) and keeps Running.
+    let mut agy_running = store.get_agent("agy-1").unwrap().unwrap();
+    agy_running.status = AgentStatus::Running;
+    store.upsert_agent(&agy_running).unwrap();
+    transport.sent_keys.lock().unwrap().clear();
+
+    let res = runtime
+        .call_skill(None, "by-the-way", Some("quick check"), DispatchMode::Steer)
+        .await
+        .unwrap();
+    match res {
+        CallSkillResult::Dispatched {
+            slash_command,
+            dispatched_text,
+            agent,
+            ..
+        } => {
+            assert_eq!(slash_command, "/btw");
+            assert_eq!(dispatched_text, "/btw quick check");
+            assert_eq!(agent.status, AgentStatus::Running);
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert_eq!(
+        *transport.sent_keys.lock().unwrap(),
+        vec![("unix:/tmp/k".into(), 1, vec!["Enter".to_string()])]
+    );
+
+    // 3. /usage on Idle agy sends literal Enter and keeps Idle.
+    let mut agy_idle = store.get_agent("agy-1").unwrap().unwrap();
+    agy_idle.status = AgentStatus::Idle;
+    store.upsert_agent(&agy_idle).unwrap();
+    transport.sent_keys.lock().unwrap().clear();
+
+    match runtime
+        .call_skill(None, "/usage", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched { agent, .. } => assert_eq!(agent.status, AgentStatus::Idle),
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert_eq!(
+        transport.sent_keys.lock().unwrap().last().unwrap().2,
+        vec!["Enter".to_string()]
+    );
+
+    // 4. /browser with Steer sends alt+m and transitions to Running.
+    transport.sent_keys.lock().unwrap().clear();
+    match runtime
+        .call_skill(None, "/browser", Some("inspect ui"), DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched { agent, .. } => {
+            assert_eq!(agent.status, AgentStatus::Running)
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert_eq!(
+        transport.sent_keys.lock().unwrap().last().unwrap().2,
+        vec!["alt+m".to_string()]
+    );
+
+    // 5. Bare /compact sends Enter and leaves Idle; prompted /compact transitions to Running.
+    let mut agy_idle = store.get_agent("agy-1").unwrap().unwrap();
+    agy_idle.status = AgentStatus::Idle;
+    store.upsert_agent(&agy_idle).unwrap();
+    transport.sent_keys.lock().unwrap().clear();
+
+    match runtime
+        .call_skill(None, "/compact", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched { agent, .. } => assert_eq!(agent.status, AgentStatus::Idle),
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert_eq!(
+        transport.sent_keys.lock().unwrap().last().unwrap().2,
+        vec!["Enter".to_string()]
+    );
+
+    match runtime
+        .call_skill(None, "/compact", Some("keep going"), DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched { agent, .. } => {
+            assert_eq!(agent.status, AgentStatus::Running)
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+
+    // 6. /btw on omp bypasses IPC, sends via Kitty with Enter, and leaves Idle.
+    transport.ipc_calls.lock().unwrap().clear();
+    transport.sent_keys.lock().unwrap().clear();
+    match runtime
+        .call_skill(Some("omp-1"), "/btw", Some("quick question"), DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched {
+            dispatched_text,
+            agent,
+            ..
+        } => {
+            assert_eq!(dispatched_text, "/btw quick question");
+            assert_eq!(agent.status, AgentStatus::Idle);
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert!(transport.ipc_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        transport.sent_keys.lock().unwrap().last().unwrap().2,
+        vec!["Enter".to_string()]
+    );
 }
 
 #[tokio::test]

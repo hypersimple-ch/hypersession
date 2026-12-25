@@ -63,9 +63,10 @@ pub use run_agent::{
     write_clean_exit_marker,
 };
 pub use skills::{
-    SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,
-    discover_omp_skills, discover_skills, format_skill_invocation, match_skill,
-    normalize_skill_key,
+    ResolvedSkillInvocation, SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths,
+    SkillSource, SlashCommandBehavior, discover_agy_skills, discover_omp_skills, discover_skills,
+    format_skill_invocation, match_skill, normalize_skill_key, resolve_skill_invocation,
+    should_refine_skill_prompt,
 };
 pub use transcripts::{
     TranscriptEntry, TranscriptRole, lookup_agy_conversation_title, omp_cwd_slug,

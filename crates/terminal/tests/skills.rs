@@ -3,9 +3,10 @@ use std::path::Path;
 
 use hypersession_core::AgentCli;
 use hypersession_terminal::{
-    SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,
-    discover_omp_skills, discover_skills, format_skill_invocation, match_skill,
-    normalize_skill_key,
+    ResolvedSkillInvocation, SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths,
+    SkillSource, SlashCommandBehavior, discover_agy_skills, discover_omp_skills, discover_skills,
+    format_skill_invocation, match_skill, normalize_skill_key, resolve_skill_invocation,
+    should_refine_skill_prompt,
 };
 
 fn write_file(path: &Path, content: &str) {
@@ -33,6 +34,8 @@ fn make_entry(name: &str, slash: &str, kind: SkillKind) -> SkillEntry {
         kind,
         source: SkillSource::Global,
         path: format!("/tmp/{name}/SKILL.md").into(),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     }
 }
 
@@ -375,4 +378,272 @@ fn fuzzy_matching_and_invocation_formatting_handle_spoken_queries() {
     );
     assert_eq!(format_skill_invocation(&agy_grill, Some("   ")), "/grill-me");
     assert_eq!(format_skill_invocation(&agy_grill, None), "/grill-me");
+    assert_eq!(
+        format_skill_invocation(&agy_grill, Some("/grill-me our idea")),
+        "/grill-me our idea"
+    );
+    assert_eq!(
+        format_skill_invocation(&agy_grill, Some("/grill-me")),
+        "/grill-me"
+    );
+}
+
+#[test]
+fn native_commands_aliases_inline_args_and_chaining_work_for_agy_and_omp() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = empty_paths(dir.path());
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Native AGY commands are discovered even when skill directories are empty.
+    let agy_entries = discover_agy_skills(&repo, &paths);
+    let find_agy = |name: &str| agy_entries.iter().find(|e| e.name == name);
+
+    let btw = find_agy("btw").expect("agy /btw present");
+    assert_eq!(btw.behavior, SlashCommandBehavior::SideQuestion);
+    assert_eq!(btw.source, SkillSource::Builtin);
+    assert!(btw.aliases.iter().any(|a| a == "by-the-way"));
+    assert!(btw.aliases.iter().any(|a| a == "side-question"));
+
+    let usage = find_agy("usage").expect("agy /usage present");
+    assert_eq!(usage.behavior, SlashCommandBehavior::InstantUi);
+    assert!(usage.aliases.iter().any(|a| a == "quota"));
+
+    for cmd in ["browser", "plan", "goal", "boost", "swarm"] {
+        assert_eq!(
+            find_agy(cmd).unwrap_or_else(|| panic!("missing agy /{cmd}")).behavior,
+            SlashCommandBehavior::AgentTurn
+        );
+    }
+    assert_eq!(
+        find_agy("compact").expect("agy /compact").behavior,
+        SlashCommandBehavior::InstantOrTurnWithPrompt
+    );
+    let clear = find_agy("clear").expect("agy /clear");
+    assert_eq!(clear.behavior, SlashCommandBehavior::InstantUi);
+    assert!(clear.aliases.iter().any(|a| a == "new"));
+    for cmd in ["copy", "diff", "context"] {
+        assert_eq!(
+            find_agy(cmd).unwrap_or_else(|| panic!("missing agy /{cmd}")).behavior,
+            SlashCommandBehavior::InstantUi
+        );
+    }
+
+    // Native OMP commands are discovered even when skill directories are empty.
+    let omp_entries = discover_omp_skills(&repo, &paths);
+    let find_omp = |name: &str| omp_entries.iter().find(|e| e.name == name);
+    assert_eq!(
+        find_omp("btw").expect("omp /btw").behavior,
+        SlashCommandBehavior::SideQuestion
+    );
+    assert_eq!(
+        find_omp("usage").expect("omp /usage").behavior,
+        SlashCommandBehavior::InstantUi
+    );
+    assert_eq!(
+        find_omp("diff").expect("omp /diff").behavior,
+        SlashCommandBehavior::InstantUi
+    );
+    assert_eq!(
+        find_omp("clear").expect("omp /clear").behavior,
+        SlashCommandBehavior::InstantUi
+    );
+    assert_eq!(
+        find_omp("compact").expect("omp /compact").behavior,
+        SlashCommandBehavior::InstantOrTurnWithPrompt
+    );
+    assert_eq!(
+        find_omp("plan").expect("omp /plan").behavior,
+        SlashCommandBehavior::AgentTurn
+    );
+    assert_eq!(
+        find_omp("tree").expect("omp /tree").behavior,
+        SlashCommandBehavior::InstantUi
+    );
+
+    // Disk skill sharing a name with a native command is NOT duplicated and inherits aliases/behavior.
+    write_file(
+        &paths.agy_builtin_dir.join("skills/theme/SKILL.md"),
+        "---\nname: theme\n---\nok",
+    );
+    write_file(
+        &paths.agy_builtin_dir.join("skills/plugin/SKILL.md"),
+        "---\nname: plugin\n---\nok",
+    );
+    write_file(
+        &paths.agy_global_config_dir.join("skills/grill-me/SKILL.md"),
+        "---\nname: grill-me\n---\nok",
+    );
+    let merged = discover_agy_skills(&repo, &paths);
+    assert_eq!(merged.iter().filter(|e| e.slash_command == "/theme").count(), 1);
+    assert_eq!(merged.iter().filter(|e| e.slash_command == "/plugin").count(), 1);
+    assert_eq!(merged.iter().filter(|e| e.slash_command == "/grill-me").count(), 1);
+    let theme = merged.iter().find(|e| e.slash_command == "/theme").unwrap();
+    assert_eq!(theme.kind, SkillKind::Skill);
+    assert_eq!(theme.behavior, SlashCommandBehavior::InstantOrTurnWithPrompt);
+    let plugin = merged.iter().find(|e| e.slash_command == "/plugin").unwrap();
+    assert_eq!(plugin.kind, SkillKind::Skill);
+    assert_eq!(plugin.behavior, SlashCommandBehavior::InstantUi);
+    assert!(plugin.aliases.iter().any(|a| a == "plugins"));
+
+    // Alias matching works and primary name wins on collision.
+    for (q, expected) in [
+        ("by-the-way", "btw"),
+        ("by the way", "btw"),
+        ("quota", "usage"),
+        ("undo", "rewind"),
+        ("settings", "config"),
+    ] {
+        match match_skill(q, &merged) {
+            SkillMatchOutcome::Matched { entry, exact, .. } => {
+                assert!(exact, "expected exact alias match for {q}");
+                assert_eq!(entry.name, expected);
+            }
+            other => panic!("expected Matched({expected}) for {q}, got {other:?}"),
+        }
+    }
+    let collision = vec![
+        SkillEntry {
+            name: "quota".into(),
+            slash_command: "/quota".into(),
+            kind: SkillKind::Command,
+            source: SkillSource::Project,
+            path: "/tmp/quota.md".into(),
+            aliases: vec![],
+            behavior: SlashCommandBehavior::AgentTurn,
+        },
+        SkillEntry {
+            name: "usage".into(),
+            slash_command: "/usage".into(),
+            kind: SkillKind::Command,
+            source: SkillSource::Builtin,
+            path: "/tmp/usage.md".into(),
+            aliases: vec!["quota".into()],
+            behavior: SlashCommandBehavior::InstantUi,
+        },
+    ];
+    match match_skill("quota", &collision) {
+        SkillMatchOutcome::Matched { entry, .. } => assert_eq!(entry.name, "quota"),
+        other => panic!("expected primary name 'quota' to win, got {other:?}"),
+    }
+
+    // Inline args, deduplication, chaining, swarm board, and compact bare vs prompted.
+    match resolve_skill_invocation("/btw where is X", None, &merged) {
+        ResolvedSkillInvocation::Matched {
+            skill,
+            slash_command,
+            dispatched_text,
+            starts_turn,
+            submit_with_enter,
+        } => {
+            assert_eq!(skill, "btw");
+            assert_eq!(slash_command, "/btw");
+            assert_eq!(dispatched_text, "/btw where is X");
+            assert!(!starts_turn);
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("btw where is X", None, &merged) {
+        ResolvedSkillInvocation::Matched { dispatched_text, submit_with_enter, .. } => {
+            assert_eq!(dispatched_text, "/btw where is X");
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("by the way where is X", None, &merged) {
+        ResolvedSkillInvocation::Matched { dispatched_text, submit_with_enter, .. } => {
+            assert_eq!(dispatched_text, "/btw where is X");
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/copy btw", None, &merged) {
+        ResolvedSkillInvocation::Matched { dispatched_text, starts_turn, submit_with_enter, .. } => {
+            assert_eq!(dispatched_text, "/copy btw");
+            assert!(!starts_turn);
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/btw", Some("/btw repeated"), &merged) {
+        ResolvedSkillInvocation::Matched { dispatched_text, .. } => {
+            assert_eq!(dispatched_text, "/btw repeated");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/plan /grill-me fix auth", None, &merged) {
+        ResolvedSkillInvocation::Matched {
+            slash_command,
+            dispatched_text,
+            starts_turn,
+            submit_with_enter,
+            ..
+        } => {
+            assert_eq!(slash_command, "/plan /grill-me");
+            assert_eq!(dispatched_text, "/plan /grill-me fix auth");
+            assert!(starts_turn);
+            assert!(!submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/swarm", Some("board"), &merged) {
+        ResolvedSkillInvocation::Matched { starts_turn, submit_with_enter, dispatched_text, .. } => {
+            assert_eq!(dispatched_text, "/swarm board");
+            assert!(!starts_turn);
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/swarm", Some("build feature"), &merged) {
+        ResolvedSkillInvocation::Matched { starts_turn, submit_with_enter, .. } => {
+            assert!(starts_turn);
+            assert!(!submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/compact", None, &merged) {
+        ResolvedSkillInvocation::Matched { starts_turn, submit_with_enter, .. } => {
+            assert!(!starts_turn);
+            assert!(submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_skill_invocation("/compact", Some("continue with tests"), &merged) {
+        ResolvedSkillInvocation::Matched { starts_turn, submit_with_enter, .. } => {
+            assert!(starts_turn);
+            assert!(!submit_with_enter);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Multi-word fuzzy queries without exact prefix do NOT falsely split.
+    let fuzzy_entries = vec![
+        make_entry("code-review", "/code-review", SkillKind::Skill),
+        make_entry("codebase-design", "/codebase-design", SkillKind::Skill),
+        make_entry(
+            "improve-codebase-architecture",
+            "/improve-codebase-architecture",
+            SkillKind::Skill,
+        ),
+    ];
+    match resolve_skill_invocation("codebase architecture review", None, &fuzzy_entries) {
+        ResolvedSkillInvocation::NotFound { suggestions } => {
+            assert!(!suggestions.is_empty());
+        }
+        other => panic!("expected NotFound with suggestions, got {other:?}"),
+    }
+
+    // should_refine_skill_prompt checks.
+    assert!(should_refine_skill_prompt("/btw", "where is X"));
+    assert!(should_refine_skill_prompt("/plan", "refactor auth"));
+    assert!(should_refine_skill_prompt("/browser", "check localhost"));
+    assert!(should_refine_skill_prompt("/compact", "keep schema findings"));
+    assert!(should_refine_skill_prompt("grill-me", "design API"));
+    assert!(should_refine_skill_prompt("merge", "now"));
+    assert!(!should_refine_skill_prompt("/copy", "btw"));
+    assert!(!should_refine_skill_prompt("/thinking", "off"));
+    assert!(!should_refine_skill_prompt("/skills", "reload"));
+    assert!(!should_refine_skill_prompt("/swarm", "board"));
+    assert!(!should_refine_skill_prompt("/usage", "now"));
 }
