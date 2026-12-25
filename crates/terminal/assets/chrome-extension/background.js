@@ -11,7 +11,7 @@ function isWebUrl(url) {
   if (typeof url !== "string") {
     return false;
   }
-  return url.startsWith("http://") || url.startsWith("https://");
+  return /^https?:\/\//i.test(url);
 }
 
 function sendResponse(message) {

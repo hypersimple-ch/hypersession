@@ -95,9 +95,6 @@ struct HyprWorkspaceRef {
 #[derive(Debug, Deserialize)]
 struct HyprSpecialWorkspaceJson {
     #[serde(default)]
-    #[allow(dead_code)]
-    id: Option<i64>,
-    #[serde(default)]
     name: String,
 }
 
@@ -325,6 +322,22 @@ impl HyprlandCompositor {
         let stdout = self.run_hyprctl(&["dispatch", "focuswindow", target]).await?;
         check_dispatch_response(&stdout)
     }
+
+    async fn set_special_workspace_visible(
+        &self,
+        name: &str,
+        visible: bool,
+    ) -> Result<bool, CompositorError> {
+        if self.is_special_workspace_visible(name).await? == visible {
+            return Ok(false);
+        }
+        let (_, toggle_arg) = normalize_special_workspace(name);
+        let stdout = self
+            .run_hyprctl(&["dispatch", "togglespecialworkspace", &toggle_arg])
+            .await?;
+        check_dispatch_response(&stdout)?;
+        Ok(true)
+    }
 }
 
 #[async_trait::async_trait]
@@ -363,27 +376,11 @@ impl CompositorControl for HyprlandCompositor {
     }
 
     async fn show_special_workspace(&self, name: &str) -> Result<bool, CompositorError> {
-        if self.is_special_workspace_visible(name).await? {
-            return Ok(false);
-        }
-        let (_, toggle_arg) = normalize_special_workspace(name);
-        let stdout = self
-            .run_hyprctl(&["dispatch", "togglespecialworkspace", &toggle_arg])
-            .await?;
-        check_dispatch_response(&stdout)?;
-        Ok(true)
+        self.set_special_workspace_visible(name, true).await
     }
 
     async fn hide_special_workspace(&self, name: &str) -> Result<bool, CompositorError> {
-        if !self.is_special_workspace_visible(name).await? {
-            return Ok(false);
-        }
-        let (_, toggle_arg) = normalize_special_workspace(name);
-        let stdout = self
-            .run_hyprctl(&["dispatch", "togglespecialworkspace", &toggle_arg])
-            .await?;
-        check_dispatch_response(&stdout)?;
-        Ok(true)
+        self.set_special_workspace_visible(name, false).await
     }
 
     async fn list_clients(&self) -> Result<Vec<CompositorClient>, CompositorError> {

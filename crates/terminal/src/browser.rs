@@ -269,23 +269,26 @@ impl ChromeBridgeHandle {
         &self.socket_path
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
-            let _ = task.await;
+    fn cleanup_sync(&mut self) -> Option<JoinHandle<()>> {
+        let task = self.accept_task.take();
+        if let Some(ref handle) = task {
+            handle.abort();
         }
         self.state.clear_active();
         let _ = std::fs::remove_file(&self.socket_path);
+        task
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.cleanup_sync() {
+            let _ = task.await;
+        }
     }
 }
 
 impl Drop for ChromeBridgeHandle {
     fn drop(&mut self) {
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
-        }
-        self.state.clear_active();
-        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = self.cleanup_sync();
     }
 }
 
@@ -404,6 +407,25 @@ impl ChromeBrowserBackend {
         BrowserError::NotConnected(DISCONNECTED_EXTENSION_MSG.to_string())
     }
 
+    async fn send_bridge_request(
+        &self,
+        req: BridgeRequest,
+        action_label: &str,
+    ) -> Result<BridgeResponse, BrowserError> {
+        let resp = self
+            .bridge_state
+            .send_request(req, self.bridge_timeout)
+            .await
+            .map_err(|_| Self::disconnected_error())?;
+        if !resp.ok {
+            return Err(BrowserError::Bridge(
+                resp.error
+                    .unwrap_or_else(|| format!("Chrome extension {action_label} failed")),
+            ));
+        }
+        Ok(resp)
+    }
+
     async fn show_workspace_if_active(&self) -> Result<bool, BrowserError> {
         if !self.compositor.is_active() {
             return Ok(false);
@@ -500,18 +522,8 @@ impl BrowserBackend for ChromeBrowserBackend {
                 reload: Some(request.reload),
                 tab_id: None,
             };
-            match self
-                .bridge_state
-                .send_request(bridge_req, self.bridge_timeout)
-                .await
-            {
+            match self.send_bridge_request(bridge_req, "open").await {
                 Ok(resp) => {
-                    if !resp.ok {
-                        return Err(BrowserError::Bridge(
-                            resp.error
-                                .unwrap_or_else(|| "Chrome extension open failed".into()),
-                        ));
-                    }
                     let result = resp.result.unwrap_or(serde_json::Value::Null);
                     let tab_id = result.get("tabId").and_then(|v| v.as_i64());
                     let window_id = result.get("windowId").and_then(|v| v.as_i64());
@@ -534,12 +546,10 @@ impl BrowserBackend for ChromeBrowserBackend {
                         workspace_shown,
                     });
                 }
-                Err(BridgeCallError::Disconnected) => {
-                    warn!("chrome bridge disconnected during open; falling back to CLI launcher");
+                Err(BrowserError::NotConnected(_)) => {
+                    warn!("chrome bridge unavailable during open; falling back to CLI launcher");
                 }
-                Err(BridgeCallError::Timeout) => {
-                    warn!("chrome bridge timed out during open; falling back to CLI launcher");
-                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -555,17 +565,7 @@ impl BrowserBackend for ChromeBrowserBackend {
             reload: None,
             tab_id: None,
         };
-        let resp = self
-            .bridge_state
-            .send_request(bridge_req, self.bridge_timeout)
-            .await
-            .map_err(|_| Self::disconnected_error())?;
-        if !resp.ok {
-            return Err(BrowserError::Bridge(
-                resp.error
-                    .unwrap_or_else(|| "Chrome extension list failed".into()),
-            ));
-        }
+        let resp = self.send_bridge_request(bridge_req, "list").await?;
         let tabs = parse_tabs_from_result(resp.result)?;
         Ok(normalize_web_tabs(tabs))
     }
@@ -579,17 +579,7 @@ impl BrowserBackend for ChromeBrowserBackend {
             reload: None,
             tab_id: Some(tab_id),
         };
-        let resp = self
-            .bridge_state
-            .send_request(bridge_req, self.bridge_timeout)
-            .await
-            .map_err(|_| Self::disconnected_error())?;
-        if !resp.ok {
-            return Err(BrowserError::Bridge(
-                resp.error
-                    .unwrap_or_else(|| "Chrome extension focus failed".into()),
-            ));
-        }
+        let resp = self.send_bridge_request(bridge_req, "focus").await?;
         let window_id = resp
             .result
             .as_ref()
@@ -612,17 +602,7 @@ impl BrowserBackend for ChromeBrowserBackend {
             reload: None,
             tab_id: Some(tab_id),
         };
-        let resp = self
-            .bridge_state
-            .send_request(bridge_req, self.bridge_timeout)
-            .await
-            .map_err(|_| Self::disconnected_error())?;
-        if !resp.ok {
-            return Err(BrowserError::Bridge(
-                resp.error
-                    .unwrap_or_else(|| "Chrome extension close failed".into()),
-            ));
-        }
+        let _resp = self.send_bridge_request(bridge_req, "close").await?;
         Ok(BrowserCloseResult { tab_id })
     }
 

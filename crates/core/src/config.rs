@@ -280,12 +280,7 @@ impl AppConfig {
             .map(|p| expand_tilde(&p))
             .unwrap_or_else(|| default_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str)));
 
-        let chrome_bin = get("CHROME_BIN").map(|p| expand_tilde(&p));
-        let chrome_socket_path = get("HYPERSESSION_CHROME_SOCKET")
-            .map(|p| expand_tilde(&p))
-            .unwrap_or_else(|| {
-                default_chrome_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str))
-            });
+        let (chrome_bin, chrome_socket_path) = resolve_chrome_env(env);
 
         let elevenlabs_api_key = get("ELEVENLABS_API_KEY");
         let openai_api_key = get("OPENAI_API_KEY");
@@ -725,20 +720,9 @@ impl AppConfig {
         process_env: &HashMap<String, String>,
     ) -> Result<Self, crate::StoreError> {
         if let Some(mut cfg) = store.load_settings(&db_path, &socket_path)? {
-            let get = |key: &str| -> Option<String> {
-                process_env
-                    .get(key)
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            };
-            cfg.chrome_bin = get("CHROME_BIN").map(|p| expand_tilde(&p));
-            cfg.chrome_socket_path = get("HYPERSESSION_CHROME_SOCKET")
-                .map(|p| expand_tilde(&p))
-                .unwrap_or_else(|| {
-                    default_chrome_socket_path(
-                        process_env.get("XDG_RUNTIME_DIR").map(String::as_str),
-                    )
-                });
+            let (chrome_bin, chrome_socket_path) = resolve_chrome_env(process_env);
+            cfg.chrome_bin = chrome_bin;
+            cfg.chrome_socket_path = chrome_socket_path;
             return Ok(cfg);
         }
 
@@ -839,6 +823,21 @@ pub fn default_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {
     }
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/hypersession-{uid}.sock"))
+}
+
+fn resolve_chrome_env(env: &HashMap<String, String>) -> (Option<PathBuf>, PathBuf) {
+    let get = |key: &str| -> Option<String> {
+        env.get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let chrome_bin = get("CHROME_BIN").map(|p| expand_tilde(&p));
+    let chrome_socket_path = get("HYPERSESSION_CHROME_SOCKET")
+        .map(|p| expand_tilde(&p))
+        .unwrap_or_else(|| {
+            default_chrome_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str))
+        });
+    (chrome_bin, chrome_socket_path)
 }
 
 /// Resolves the default Chrome bridge Unix socket path:
