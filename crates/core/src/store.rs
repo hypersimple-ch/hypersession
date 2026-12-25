@@ -19,6 +19,12 @@ const HISTORY_SUMMARY_CURSOR_KEY: &str = "orchestrator_history_summary_cursor";
 pub enum StoreError {
     #[error("a live agent with the same (cli, pid, proc_start_time) already exists")]
     DuplicateLiveAgent,
+    #[error("empty agent identifier")]
+    EmptyAgentIdentifier,
+    #[error("agent not found: {0}")]
+    AgentNotFound(String),
+    #[error("ambiguous agent '{query}': matches {matches}")]
+    AmbiguousAgent { query: String, matches: String },
     #[error("invalid enum value '{value}' in column '{column}'")]
     InvalidEnum { column: &'static str, value: String },
     #[error("sqlite error: {0}")]
@@ -29,6 +35,59 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
+}
+
+/// Process/window handle captured before async liveness discovery so conditional
+/// transitions (`mark_interrupted_if_handle_matches`, `archive_agent_if_handle_matches`)
+/// never clobber a concurrently promoted or reattached Agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveHandle {
+    pub pid: u32,
+    pub proc_start_time: Option<u64>,
+    pub kitty_window_id: Option<u64>,
+}
+
+impl LiveHandle {
+    pub fn from_agent(agent: &Agent) -> Self {
+        Self {
+            pid: agent.pid,
+            proc_start_time: agent.proc_start_time,
+            kitty_window_id: agent.kitty_window_id,
+        }
+    }
+}
+
+/// New terminal/process handle attached when restoring an `Interrupted` Agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreHandle {
+    pub pid: u32,
+    pub proc_start_time: Option<u64>,
+    pub kitty_socket: Option<String>,
+    pub kitty_window_id: Option<u64>,
+    pub session_id: Option<String>,
+    pub transcript_path: Option<PathBuf>,
+}
+
+/// Result of atomically archiving an Agent together with any live siblings sharing
+/// the same `(cli, kitty_socket, kitty_window_id)` surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveOutcome {
+    pub agent: Agent,
+    pub archived_sibling_ids: Vec<String>,
+    pub already_archived: bool,
+}
+
+/// Resolution precedence mode for [`Store::resolve_agent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveMode {
+    /// Exact ID, then non-archived exact name, then unique non-archived substring
+    /// (ID or name), then archived exact name fallback.
+    Default,
+    /// Exact ID, then `Interrupted` exact name, then any exact name fallback.
+    PreferInterrupted,
+    /// Exact ID, then non-archived exact name, then unique non-archived substring
+    /// (ID or name). Archived Agents are excluded from name/substring matching.
+    LiveOnly,
 }
 
 /// Point-in-time snapshot read under a single store lock.
@@ -91,6 +150,7 @@ impl Store {
                 pending_question_json TEXT,
                 last_turn_source TEXT,
                 last_cursor TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -122,18 +182,20 @@ impl Store {
             "#,
         )?;
         // Idempotent migration for existing databases created before `session_name`,
-        // `previous_status`, or `attention_since` existed.
-        let (has_session_name, has_previous_status, has_attention_since) = {
+        // `previous_status`, `attention_since`, or `generation` existed.
+        let (has_session_name, has_previous_status, has_attention_since, has_generation) = {
             let mut stmt = conn.prepare("PRAGMA table_info(agents)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
             let mut found_session_name = false;
             let mut found_previous_status = false;
             let mut found_attention_since = false;
+            let mut found_generation = false;
             for col in cols {
                 match col?.as_str() {
                     "session_name" => found_session_name = true,
                     "previous_status" => found_previous_status = true,
                     "attention_since" => found_attention_since = true,
+                    "generation" => found_generation = true,
                     _ => {}
                 }
             }
@@ -141,6 +203,7 @@ impl Store {
                 found_session_name,
                 found_previous_status,
                 found_attention_since,
+                found_generation,
             )
         };
         if !has_session_name {
@@ -151,6 +214,12 @@ impl Store {
         }
         if !has_attention_since {
             conn.execute("ALTER TABLE agents ADD COLUMN attention_since TEXT", [])?;
+        }
+        if !has_generation {
+            conn.execute(
+                "ALTER TABLE agents ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
 
         // Idempotent migration: backfill `attention_since` from legacy `attention_queue`
@@ -313,24 +382,31 @@ impl Store {
     /// `archived` nor `interrupted`. Returns `Ok(true)` if the row was updated, or `Ok(false)`
     /// if the row is missing or already `archived`/`interrupted`.
     pub fn transition_live_agent(&self, agent: &Agent) -> Result<bool, StoreError> {
-        self.update_agent_where(agent, "status NOT IN ('archived', 'interrupted')")
+        self.update_agent_where(agent, "status NOT IN ('archived', 'interrupted')", false)
     }
 
     /// Atomically reattaches an `interrupted` agent only if its current persisted status is still
-    /// `interrupted`. Returns `Ok(true)` if the row was updated, or `Ok(false)` if the row is
-    /// missing or no longer `interrupted` (e.g. concurrently archived or already reattached).
+    /// `interrupted`, advancing its persisted `generation`. Returns `Ok(true)` if the row was
+    /// updated, or `Ok(false)` if the row is missing or no longer `interrupted` (e.g.
+    /// concurrently archived or already reattached).
     pub fn reattach_interrupted_agent(&self, agent: &Agent) -> Result<bool, StoreError> {
-        self.update_agent_where(agent, "status = 'interrupted'")
+        self.update_agent_where(agent, "status = 'interrupted'", true)
     }
 
     fn update_agent_where(
         &self,
         agent: &Agent,
         status_predicate: &str,
+        bump_generation: bool,
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let encoded = EncodedAgent::from_agent(agent)?;
         let attention_since_case = attention_since_case_sql("?16", "", "?23");
+        let generation_expr = if bump_generation {
+            "generation = generation + 1,"
+        } else {
+            ""
+        };
         let sql = format!(
             r#"
             UPDATE agents SET
@@ -356,6 +432,7 @@ impl Store {
                 pending_question_json = ?20,
                 last_turn_source = ?21,
                 last_cursor = ?22,
+                {generation_expr}
                 updated_at = ?23
             WHERE id = ?1
               AND {status_predicate}
@@ -393,24 +470,733 @@ impl Store {
         .map_err(map_agent_write_error)
     }
 
-    pub fn get_agent(&self, id: &str) -> Result<Option<Agent>, StoreError> {
+    /// Returns the persisted monotonic turn `generation` for an Agent, if present.
+    pub fn agent_generation(&self, agent_id: &str) -> Result<Option<u64>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT generation FROM agents WHERE id = ?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.map(|v| v.max(0) as u64))
+    }
+
+    /// Records `source` on the live Agent currently matching `(cli, pid)`.
+    /// Persisting on the Agent row avoids PID-keyed in-memory maps and survives PID promotion.
+    pub fn record_turn_source_for_process(
+        &self,
+        cli: AgentCli,
+        pid: u32,
+        source: TurnSource,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
             r#"
-            SELECT
-                id, cli, name, adopted, pid, proc_start_time,
-                kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status, previous_status,
-                attention_since, last_summary, needs_from_user, pending_question_json,
-                last_turn_source, last_cursor, created_at, updated_at
-            FROM agents
+            UPDATE agents
+            SET last_turn_source = ?3,
+                updated_at = ?4
+            WHERE cli = ?1
+              AND pid = ?2
+              AND status NOT IN ('archived', 'interrupted')
+            "#,
+            params![cli.as_str(), i64::from(pid), source.as_str(), now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically marks a live Agent as `Running` for a new turn, clears any pending question
+    /// and `attention_since`, optionally updates `last_turn_source`, and increments `generation`.
+    /// Returns `Ok(Some(new_generation))` if a live row was updated.
+    pub fn record_turn_started(
+        &self,
+        agent_id: &str,
+        source: Option<TurnSource>,
+        now: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET status = 'running',
+                pending_question_json = NULL,
+                attention_since = NULL,
+                last_turn_source = COALESCE(?2, last_turn_source),
+                generation = generation + 1,
+                updated_at = ?3
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#,
+            params![agent_id, source.map(|s| s.as_str()), now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let generation: i64 = tx.query_row(
+            "SELECT generation FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some(generation.max(0) as u64))
+    }
+
+    /// Atomically records a `NeedsInput` transition and pending question on a live Agent,
+    /// preserving `attention_since` when already `needs_input`, and returns the new `generation`.
+    pub fn record_needs_input(
+        &self,
+        agent_id: &str,
+        question: &PendingQuestion,
+        now: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let pending_json = serde_json::to_string(question)?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let attention_since_case = attention_since_case_sql("'needs_input'", "", "?3");
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET status = 'needs_input',
+                pending_question_json = ?2,
+                attention_since = {attention_since_case},
+                generation = generation + 1,
+                updated_at = ?3
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#
+        );
+        let changed = tx.execute(&sql, params![agent_id, pending_json, now])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let generation: i64 = tx.query_row(
+            "SELECT generation FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some(generation.max(0) as u64))
+    }
+
+    /// Atomically clears a live Agent's pending question after the user answers it,
+    /// transitions `NeedsInput` back to `Running`, and increments `generation`.
+    pub fn record_question_answered(
+        &self,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET pending_question_json = NULL,
+                needs_from_user = NULL,
+                status = CASE WHEN status = 'needs_input' THEN 'running' ELSE status END,
+                attention_since = CASE WHEN status = 'needs_input' THEN NULL ELSE attention_since END,
+                generation = generation + 1,
+                updated_at = ?2
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#,
+            params![agent_id, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let generation: i64 = tx.query_row(
+            "SELECT generation FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some(generation.max(0) as u64))
+    }
+
+    /// Atomically records turn completion on a live Agent, defaulting `last_turn_source` to
+    /// `Keyboard` if unset, updating `session_id` when supplied, incrementing `generation`,
+    /// and returning `(new_generation, effective_turn_source)`.
+    pub fn record_turn_completed(
+        &self,
+        agent_id: &str,
+        status: AgentStatus,
+        session_id: Option<&str>,
+        now: &str,
+    ) -> Result<Option<(u64, TurnSource)>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let attention_since_case = attention_since_case_sql("?2", "", "?4");
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET status = ?2,
+                pending_question_json = NULL,
+                session_id = COALESCE(?3, session_id),
+                last_turn_source = COALESCE(last_turn_source, 'keyboard'),
+                attention_since = {attention_since_case},
+                generation = generation + 1,
+                updated_at = ?4
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#
+        );
+        let changed = tx.execute(&sql, params![agent_id, status.as_str(), session_id, now])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let (generation, src_raw): (i64, String) = tx.query_row(
+            "SELECT generation, last_turn_source FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let src = TurnSource::parse(&src_raw).ok_or(StoreError::InvalidEnum {
+            column: "last_turn_source",
+            value: src_raw,
+        })?;
+        tx.commit()?;
+        Ok(Some((generation.max(0) as u64, src)))
+    }
+
+    /// Atomically applies an async turn summary ONLY if the Agent's persisted `generation`
+    /// still equals `expected_generation` and its status is still eligible (neither `archived`,
+    /// `interrupted`, nor `running`). Closes the check-then-act window after `await`.
+    pub fn apply_agent_summary(
+        &self,
+        agent_id: &str,
+        expected_generation: u64,
+        status: Option<AgentStatus>,
+        summary: &str,
+        needs_from_user: Option<&str>,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let next_status = status.map(|s| s.as_str());
+        let attention_since_case =
+            attention_since_case_sql("COALESCE(?3, status)", "", "?6");
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET status = COALESCE(?3, status),
+                attention_since = {attention_since_case},
+                last_summary = ?4,
+                needs_from_user = ?5,
+                updated_at = ?6
+            WHERE id = ?1
+              AND generation = ?2
+              AND status NOT IN ('archived', 'interrupted', 'running')
+            "#
+        );
+        let changed = tx.execute(
+            &sql,
+            params![
+                agent_id,
+                expected_generation as i64,
+                next_status,
+                summary,
+                needs_from_user,
+                now
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically records a voice-dispatched turn start (or skill dispatch) on a live Agent,
+    /// optionally clearing `pending_question` and `needs_from_user`, and increments `generation`.
+    pub fn record_dispatch_started(
+        &self,
+        agent_id: &str,
+        clear_question: bool,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let clear_sql = if clear_question {
+            "pending_question_json = NULL, needs_from_user = NULL,"
+        } else {
+            ""
+        };
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET status = 'running',
+                last_turn_source = 'voice',
+                attention_since = NULL,
+                {clear_sql}
+                generation = generation + 1,
+                updated_at = ?2
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#
+        );
+        let changed = tx.execute(&sql, params![agent_id, now])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically persists question-answer delivery progress on a live Agent, incrementing
+    /// `generation` so any in-flight summary for the previous question state is discarded.
+    pub fn apply_question_progress(
+        &self,
+        agent_id: &str,
+        status: AgentStatus,
+        pending_question: Option<&PendingQuestion>,
+        needs_from_user: Option<&str>,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let pending_json = pending_question.map(serde_json::to_string).transpose()?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let attention_since_case = attention_since_case_sql("?2", "", "?5");
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET status = ?2,
+                pending_question_json = ?3,
+                needs_from_user = ?4,
+                attention_since = {attention_since_case},
+                last_turn_source = 'voice',
+                generation = generation + 1,
+                updated_at = ?5
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#
+        );
+        let changed = tx.execute(
+            &sql,
+            params![agent_id, status.as_str(), pending_json, needs_from_user, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically updates an Agent's `branch_name` without overwriting concurrent lifecycle fields.
+    pub fn update_agent_branch(
+        &self,
+        agent_id: &str,
+        branch_name: &str,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET branch_name = ?2,
+                updated_at = ?3
             WHERE id = ?1
             "#,
+            params![agent_id, branch_name, now],
         )?;
-        stmt.query_row(params![id], row_to_agent)
-            .optional()
-            .map_err(Into::into)
-            .and_then(|opt| opt.transpose())
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically updates an Agent's `model` without overwriting concurrent lifecycle fields.
+    pub fn update_agent_model(
+        &self,
+        agent_id: &str,
+        model: &str,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET model = ?2,
+                updated_at = ?3
+            WHERE id = ?1
+            "#,
+            params![agent_id, model, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically archives an Agent together with any live siblings sharing the same
+    /// `(cli, kitty_socket, kitty_window_id)` surface, bumps `generation` on every archived
+    /// row, and clears Focus if it pointed to the target or any archived sibling.
+    pub fn archive_agent_with_siblings(
+        &self,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<Option<ArchiveOutcome>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(target) = get_agent_with_conn(&tx, agent_id)? else {
+            return Ok(None);
+        };
+        if target.status == AgentStatus::Archived {
+            return Ok(Some(ArchiveOutcome {
+                agent: target,
+                archived_sibling_ids: Vec::new(),
+                already_archived: true,
+            }));
+        }
+
+        tx.execute(
+            r#"
+            UPDATE agents
+            SET status = 'archived',
+                previous_status = NULL,
+                attention_since = NULL,
+                pending_question_json = NULL,
+                generation = generation + 1,
+                updated_at = ?2
+            WHERE id = ?1
+            "#,
+            params![agent_id, now],
+        )?;
+
+        let mut archived_sibling_ids = Vec::new();
+        if let (Some(sock), Some(wid)) = (&target.kitty_socket, target.kitty_window_id) {
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    SELECT id
+                    FROM agents
+                    WHERE id != ?1
+                      AND cli = ?2
+                      AND kitty_socket = ?3
+                      AND kitty_window_id = ?4
+                      AND status NOT IN ('archived', 'interrupted')
+                    "#,
+                )?;
+                let rows = stmt.query_map(
+                    params![agent_id, target.cli.as_str(), sock, wid as i64],
+                    |row| row.get::<_, String>(0),
+                )?;
+                for row in rows {
+                    archived_sibling_ids.push(row?);
+                }
+            }
+            for sib_id in &archived_sibling_ids {
+                tx.execute(
+                    r#"
+                    UPDATE agents
+                    SET status = 'archived',
+                        previous_status = NULL,
+                        attention_since = NULL,
+                        pending_question_json = NULL,
+                        generation = generation + 1,
+                        updated_at = ?2
+                    WHERE id = ?1
+                    "#,
+                    params![sib_id, now],
+                )?;
+            }
+        }
+
+        let focused: Option<String> = tx
+            .query_row(
+                "SELECT value FROM state WHERE key = ?1",
+                params![FOCUS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if focused
+            .as_deref()
+            .is_some_and(|f| f == agent_id || archived_sibling_ids.iter().any(|s| s == f))
+        {
+            tx.execute(
+                r#"
+                INSERT INTO state (key, value) VALUES (?1, NULL)
+                ON CONFLICT(key) DO UPDATE SET value = NULL
+                "#,
+                params![FOCUS_KEY],
+            )?;
+        }
+
+        let archived_agent = get_agent_with_conn(&tx, agent_id)?
+            .expect("target agent must exist after archive update");
+        tx.commit()?;
+        Ok(Some(ArchiveOutcome {
+            agent: archived_agent,
+            archived_sibling_ids,
+            already_archived: false,
+        }))
+    }
+
+    /// Atomically archives a live Agent only if its persisted handle still matches `expected`,
+    /// bumping `generation` and clearing Focus if it pointed to this Agent.
+    pub fn archive_agent_if_handle_matches(
+        &self,
+        agent_id: &str,
+        expected: &LiveHandle,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET status = 'archived',
+                previous_status = NULL,
+                attention_since = NULL,
+                pending_question_json = NULL,
+                generation = generation + 1,
+                updated_at = ?5
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+              AND pid = ?2
+              AND proc_start_time IS ?3
+              AND kitty_window_id IS ?4
+            "#,
+            params![
+                agent_id,
+                i64::from(expected.pid),
+                expected.proc_start_time.map(|v| v as i64),
+                expected.kitty_window_id.map(|v| v as i64),
+                now,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        clear_focus_if_matches(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically marks a live Agent as `Interrupted`, preserving `previous_status`, clearing
+    /// terminal handles and pending question, and bumping `generation`.
+    pub fn mark_interrupted(&self, agent_id: &str, now: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            r#"
+            UPDATE agents
+            SET previous_status = status,
+                status = 'interrupted',
+                attention_since = ?2,
+                pending_question_json = NULL,
+                kitty_socket = NULL,
+                kitty_window_id = NULL,
+                proc_start_time = NULL,
+                generation = generation + 1,
+                updated_at = ?2
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+            "#,
+            params![agent_id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically marks a live Agent as `Interrupted` only if its persisted handle still
+    /// matches `expected`, preventing stale async liveness verdicts from clobbering a
+    /// concurrently promoted or reattached Agent.
+    pub fn mark_interrupted_if_handle_matches(
+        &self,
+        agent_id: &str,
+        expected: &LiveHandle,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            r#"
+            UPDATE agents
+            SET previous_status = status,
+                status = 'interrupted',
+                attention_since = ?5,
+                pending_question_json = NULL,
+                kitty_socket = NULL,
+                kitty_window_id = NULL,
+                proc_start_time = NULL,
+                generation = generation + 1,
+                updated_at = ?5
+            WHERE id = ?1
+              AND status NOT IN ('archived', 'interrupted')
+              AND pid = ?2
+              AND proc_start_time IS ?3
+              AND kitty_window_id IS ?4
+            "#,
+            params![
+                agent_id,
+                i64::from(expected.pid),
+                expected.proc_start_time.map(|v| v as i64),
+                expected.kitty_window_id.map(|v| v as i64),
+                now,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically restores an `Interrupted` Agent with a new live process/window handle,
+    /// clears `previous_status`, `pending_question`, `needs_from_user`, and `attention_since`,
+    /// bumps `generation`, and returns the updated row (or `Ok(None)` if no longer `Interrupted`).
+    pub fn restore_interrupted_agent(
+        &self,
+        agent_id: &str,
+        handle: &RestoreHandle,
+        status: AgentStatus,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let transcript_path = handle
+            .transcript_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let attention_since_case = attention_since_case_sql("?8", "", "?9");
+        let sql = format!(
+            r#"
+            UPDATE agents
+            SET pid = ?2,
+                proc_start_time = ?3,
+                kitty_socket = ?4,
+                kitty_window_id = ?5,
+                session_id = COALESCE(?6, session_id),
+                transcript_path = COALESCE(?7, transcript_path),
+                status = ?8,
+                previous_status = NULL,
+                attention_since = {attention_since_case},
+                pending_question_json = NULL,
+                needs_from_user = NULL,
+                generation = generation + 1,
+                updated_at = ?9
+            WHERE id = ?1
+              AND status = 'interrupted'
+            "#
+        );
+        let changed = tx.execute(
+            &sql,
+            params![
+                agent_id,
+                i64::from(handle.pid),
+                handle.proc_start_time.map(|v| v as i64),
+                handle.kitty_socket,
+                handle.kitty_window_id.map(|v| v as i64),
+                handle.session_id,
+                transcript_path,
+                status.as_str(),
+                now,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Canonical Agent resolver across daemon and tool crates.
+    ///
+    /// - When `query` is `None`, resolves the currently focused Agent.
+    /// - When `query` is `Some(s)` and blank, returns [`StoreError::EmptyAgentIdentifier`].
+    /// - Otherwise tries exact ID first, then applies `mode` precedence rules.
+    pub fn resolve_agent(
+        &self,
+        query: Option<&str>,
+        mode: ResolveMode,
+    ) -> Result<Agent, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(raw) = query else {
+            let focused_id: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM state WHERE key = ?1",
+                    params![FOCUS_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let target_id = focused_id
+                .ok_or_else(|| StoreError::AgentNotFound("<focused>".to_string()))?;
+            return get_agent_with_conn(&conn, &target_id)?
+                .ok_or(StoreError::AgentNotFound(target_id));
+        };
+        let needle = raw.trim();
+        if needle.is_empty() {
+            return Err(StoreError::EmptyAgentIdentifier);
+        }
+        if let Some(exact) = get_agent_with_conn(&conn, needle)? {
+            return Ok(exact);
+        }
+
+        let lower = needle.to_lowercase();
+        let include_archived = mode != ResolveMode::LiveOnly;
+        let agents = list_agents_with_conn(&conn, include_archived)?;
+
+        match mode {
+            ResolveMode::PreferInterrupted => {
+                if let Some(found) = agents.iter().find(|a| {
+                    a.status == AgentStatus::Interrupted && a.name.to_lowercase() == lower
+                }) {
+                    return Ok(found.clone());
+                }
+                agents
+                    .into_iter()
+                    .find(|a| a.name.to_lowercase() == lower)
+                    .ok_or_else(|| StoreError::AgentNotFound(needle.to_string()))
+            }
+            ResolveMode::Default | ResolveMode::LiveOnly => {
+                if let Some(found) = agents
+                    .iter()
+                    .find(|a| a.status != AgentStatus::Archived && a.name.to_lowercase() == lower)
+                {
+                    return Ok(found.clone());
+                }
+                let live_matches: Vec<&Agent> = agents
+                    .iter()
+                    .filter(|a| {
+                        a.status != AgentStatus::Archived
+                            && (a.id.to_lowercase().contains(&lower)
+                                || a.name.to_lowercase().contains(&lower))
+                    })
+                    .collect();
+                if live_matches.len() == 1 {
+                    return Ok(live_matches[0].clone());
+                }
+                if live_matches.len() > 1 {
+                    let matches = live_matches
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(StoreError::AmbiguousAgent {
+                        query: needle.to_string(),
+                        matches,
+                    });
+                }
+                if mode == ResolveMode::Default
+                    && let Some(found) = agents.into_iter().find(|a| a.name.to_lowercase() == lower)
+                {
+                    return Ok(found);
+                }
+                Err(StoreError::AgentNotFound(needle.to_string()))
+            }
+        }
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Option<Agent>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        get_agent_with_conn(&conn, id)
     }
 
     pub fn list_agents(&self, include_archived: bool) -> Result<Vec<Agent>, StoreError> {
@@ -731,6 +1517,46 @@ impl Store {
         let model = read_opt("default_agent_model")?;
         Ok((cli, model))
     }
+}
+
+fn get_agent_with_conn(conn: &Connection, id: &str) -> Result<Option<Agent>, StoreError> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT
+            id, cli, name, adopted, pid, proc_start_time,
+            kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
+            repo_path, worktree_path, branch_name, model, status, previous_status,
+            attention_since, last_summary, needs_from_user, pending_question_json,
+            last_turn_source, last_cursor, created_at, updated_at
+        FROM agents
+        WHERE id = ?1
+        "#,
+    )?;
+    stmt.query_row(params![id], row_to_agent)
+        .optional()
+        .map_err(Into::into)
+        .and_then(|opt| opt.transpose())
+}
+
+fn clear_focus_if_matches(conn: &Connection, agent_id: &str) -> Result<(), StoreError> {
+    let focused: Option<String> = conn
+        .query_row(
+            "SELECT value FROM state WHERE key = ?1",
+            params![FOCUS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if focused.as_deref() == Some(agent_id) {
+        conn.execute(
+            r#"
+            INSERT INTO state (key, value) VALUES (?1, NULL)
+            ON CONFLICT(key) DO UPDATE SET value = NULL
+            "#,
+            params![FOCUS_KEY],
+        )?;
+    }
+    Ok(())
 }
 
 fn list_agents_with_conn(

@@ -590,10 +590,10 @@ impl DaemonRuntime {
             .into_iter()
             .filter(|w| w.status.is_live())
             .collect();
-        let pre_liveness_handles: std::collections::HashMap<String, identity::LiveHandleSnapshot> =
+        let pre_liveness_handles: std::collections::HashMap<String, hypersession_core::LiveHandle> =
             existing
                 .iter()
-                .map(|w| (w.id.clone(), identity::LiveHandleSnapshot::from_agent(w)))
+                .map(|w| (w.id.clone(), hypersession_core::LiveHandle::from_agent(w)))
                 .collect();
         let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
@@ -612,12 +612,8 @@ impl DaemonRuntime {
             if let Some(idx) = identity::find_matching_live_idx(&fresh_existing, &id) {
                 matched_live_ids.insert(fresh_existing[idx].id.clone());
                 let mut next = fresh_existing[idx].clone();
-                let mut dirty = identity::promote_live_identity(
-                    &mut next,
-                    item.pid,
-                    item.proc_start_time,
-                    &self.events,
-                );
+                let mut dirty =
+                    identity::promote_live_identity(&mut next, item.pid, item.proc_start_time);
                 if next.kitty_socket != item.kitty_socket {
                     next.kitty_socket = item.kitty_socket.clone();
                     dirty = true;
@@ -741,28 +737,21 @@ impl DaemonRuntime {
             if !is_clean && !is_dead {
                 continue;
             }
-            let Some(mut fresh) = self.store.get_agent(&current.id)? else {
+            let Some(expected_handle) = pre_liveness_handles.get(&current.id) else {
                 continue;
             };
-            if !fresh.status.is_live() {
-                continue;
-            }
-            if pre_liveness_handles.get(&current.id)
-                != Some(&identity::LiveHandleSnapshot::from_agent(&fresh))
-            {
-                continue;
-            }
             if is_clean {
-                self.bump_turn_generation(&fresh.id);
-                self.events.take_turn_source(fresh.cli, fresh.pid, None);
-                events::mark_agent_archived(&self.store, &mut fresh, &now)?;
-                report.archived.push(fresh.id);
-            } else {
-                self.bump_turn_generation(&fresh.id);
-                self.events.take_turn_source(fresh.cli, fresh.pid, None);
-                if events::mark_agent_interrupted(&self.store, &mut fresh, &now)? {
-                    report.interrupted.push(fresh.id);
+                if self
+                    .store
+                    .archive_agent_if_handle_matches(&current.id, expected_handle, &now)?
+                {
+                    report.archived.push(current.id.clone());
                 }
+            } else if self
+                .store
+                .mark_interrupted_if_handle_matches(&current.id, expected_handle, &now)?
+            {
+                report.interrupted.push(current.id.clone());
             }
         }
 

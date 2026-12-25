@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use hypersession_core::{
-    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_AGENT_CLI, DiscoveredProject, RestoreFailureInfo, Agent,
-    AgentCli, AgentStatus, discover_projects, resolve_project,
+    DEFAULT_AGENT_CLI, DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ResolveMode,
+    RestoreFailureInfo, RestoreHandle, Agent, AgentCli, AgentStatus, discover_projects,
+    resolve_project,
 };
 use hypersession_terminal::{
     CliControlAction, DEFAULT_DIFF_MAX_BYTES, RestoreAgentRequest, SpawnAgentRequest,
@@ -516,40 +517,23 @@ impl DaemonRuntime {
     /// and retaining its git worktree on disk in the reusable pool.
     /// Never auto-deletes worktrees, auto-merges branches, or deletes branches.
     pub async fn archive_agent(&self, agent_id: &str, _force: bool) -> Result<Agent, DaemonError> {
-        let mut archived = self
+        let now = Utc::now().to_rfc3339();
+        let outcome = self
             .store
-            .get_agent(agent_id)?
+            .archive_agent_with_siblings(agent_id, &now)?
             .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
 
-        if archived.status == AgentStatus::Archived {
-            return Ok(archived);
-        }
-
-        let now = Utc::now().to_rfc3339();
-        self.bump_turn_generation(&archived.id);
-        self.events.take_turn_source(archived.cli, archived.pid, None);
-        crate::events::mark_agent_archived(&self.store, &mut archived, &now)?;
-
-        // Also archive any pre-existing live sibling sharing the exact same (cli, kitty_socket, kitty_window_id)
-        // so closing the Kitty window cannot flip a duplicate row into `Interrupted`.
-        for mut sibling in self.store.list_agents(false)? {
-            if sibling.id != archived.id
-                && sibling.status.is_live()
-                && crate::identity::shares_live_surface(&sibling, &archived)
-            {
-                self.bump_turn_generation(&sibling.id);
-                self.events.take_turn_source(sibling.cli, sibling.pid, None);
-                crate::events::mark_agent_archived(&self.store, &mut sibling, &now)?;
-            }
+        if outcome.already_archived {
+            return Ok(outcome.agent);
         }
 
         self.notify_changed();
 
-        if let Err(err) = self.backend.close_agent(&archived).await {
-            warn!(agent_id = %archived.id, %err, "failed to close agent surface during archive");
+        if let Err(err) = self.backend.close_agent(&outcome.agent).await {
+            warn!(agent_id = %outcome.agent.id, %err, "failed to close agent surface during archive");
         }
 
-        Ok(archived)
+        Ok(outcome.agent)
     }
 
     /// Recreates an Agent's branch on its existing worktree from a different local base branch
@@ -563,7 +547,7 @@ impl DaemonRuntime {
         branch_name: Option<&str>,
         force: bool,
     ) -> Result<Agent, DaemonError> {
-        let mut agent = self.resolve_target_agent(agent_id)?;
+        let agent = self.store.resolve_agent(agent_id, ResolveMode::Default)?;
         crate::dispatch::ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         let target_path = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
@@ -583,15 +567,17 @@ impl DaemonRuntime {
 
         reset_worktree_branch(target_path, &branch, base_branch, force)?;
 
-        agent.branch_name = Some(branch);
-        agent.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_agent(&agent)?;
+        let now = Utc::now().to_rfc3339();
+        let updated = self
+            .store
+            .update_agent_branch(&agent.id, &branch, &now)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
         self.notify_changed();
 
-        self.control_agent_cli(Some(&agent.id), CliControlAction::Clear)
+        self.control_agent_cli(Some(&updated.id), CliControlAction::Clear)
             .await?;
 
-        Ok(agent)
+        Ok(updated)
     }
 
     /// Returns all currently `Interrupted` Agents.
@@ -602,28 +588,6 @@ impl DaemonRuntime {
             .into_iter()
             .filter(|a| a.status == AgentStatus::Interrupted)
             .collect())
-    }
-
-    fn resolve_agent_by_id_or_name(&self, reference: &str) -> Result<Agent, DaemonError> {
-        let needle = reference.trim();
-        if needle.is_empty() {
-            return Err(DaemonError::InvalidInput(
-                "agent identifier or name is required".to_string(),
-            ));
-        }
-        if let Some(found) = self.store.get_agent(needle)? {
-            return Ok(found);
-        }
-        let lower = needle.to_lowercase();
-        let all = self.store.list_agents(true)?;
-        if let Some(found) = all.iter().find(|a| {
-            a.status == AgentStatus::Interrupted && a.name.to_lowercase() == lower
-        }) {
-            return Ok(found.clone());
-        }
-        all.into_iter()
-            .find(|a| a.name.to_lowercase() == lower)
-            .ok_or_else(|| DaemonError::AgentNotFound(needle.to_string()))
     }
 
     /// Restores a single `Interrupted` Agent in place, keeping its ID, name, worktree, branch,
@@ -637,7 +601,9 @@ impl DaemonRuntime {
             .ok_or_else(|| {
                 DaemonError::InvalidInput("agent identifier or name is required".to_string())
             })?;
-        let mut agent = self.resolve_agent_by_id_or_name(target_ref)?;
+        let agent = self
+            .store
+            .resolve_agent(Some(target_ref), ResolveMode::PreferInterrupted)?;
         if agent.status != AgentStatus::Interrupted {
             return Err(DaemonError::InvalidInput(format!(
                 "agent '{}' is {} (expected interrupted)",
@@ -677,36 +643,37 @@ impl DaemonRuntime {
         };
 
         let handle = self.backend.restore_agent(&req).await?;
-
-        agent.pid = handle.pid;
-        agent.proc_start_time = handle.proc_start_time;
-        agent.kitty_socket = handle.kitty_socket;
-        agent.kitty_window_id = handle.kitty_window_id;
-        if handle.session_id.is_some() {
-            agent.session_id = handle.session_id;
-        }
-        if handle.transcript_path.is_some() {
-            agent.transcript_path = handle.transcript_path;
-        }
-        agent.status = if effective_resume_turn {
+        let next_status = if effective_resume_turn {
             AgentStatus::Running
         } else {
             AgentStatus::Idle
         };
-        agent.previous_status = None;
-        agent.pending_question = None;
-        agent.needs_from_user = None;
-        agent.updated_at = Utc::now().to_rfc3339();
-
-        self.store.upsert_agent(&agent)?;
+        let restore_handle = RestoreHandle {
+            pid: handle.pid,
+            proc_start_time: handle.proc_start_time,
+            kitty_socket: handle.kitty_socket,
+            kitty_window_id: handle.kitty_window_id,
+            session_id: handle.session_id,
+            transcript_path: handle.transcript_path,
+        };
+        let now = Utc::now().to_rfc3339();
+        let restored = self
+            .store
+            .restore_interrupted_agent(&agent.id, &restore_handle, next_status, &now)?
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(format!(
+                    "agent '{}' is no longer interrupted",
+                    agent.id
+                ))
+            })?;
 
         if params.focus {
-            self.store.set_focus(Some(&agent.id))?;
-            self.backend.present_agent(&agent).await?;
+            self.store.set_focus(Some(&restored.id))?;
+            self.backend.present_agent(&restored).await?;
         }
 
         self.notify_changed();
-        Ok(agent)
+        Ok(restored)
     }
 
     /// Restores all currently `Interrupted` Agents without shifting Focus.

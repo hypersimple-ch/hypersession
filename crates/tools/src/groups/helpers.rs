@@ -1,5 +1,5 @@
-use hypersession_core::{Agent, AgentStatus, PendingQuestion};
-use hypersession_daemon::{DaemonError, DaemonRuntime};
+use hypersession_core::{Agent, AgentStatus, PendingQuestion, ResolveMode};
+use hypersession_daemon::DaemonRuntime;
 use serde_json::{Map, Value, json};
 
 pub(crate) fn compact_agent_json(agent: &Agent) -> Value {
@@ -107,53 +107,9 @@ pub fn resolve_optional_agent_id(
 }
 
 pub fn resolve_agent_id(runtime: &DaemonRuntime, query: &str) -> Result<String, String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err("empty agent identifier".to_string());
-    }
-
-    if let Some(exact) = runtime
+    runtime
         .store()
-        .get_agent(trimmed)
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(exact.id);
-    }
-
-    let lower = trimmed.to_lowercase();
-    let agents: Vec<Agent> = runtime
-        .store()
-        .list_agents(true)
-        .map_err(|e| e.to_string())?;
-
-    // Prefer live exact name match, then live substring match, then archived exact name match.
-    if let Some(w) = agents
-        .iter()
-        .find(|w| w.status != AgentStatus::Archived && w.name.to_lowercase() == lower)
-    {
-        return Ok(w.id.clone());
-    }
-    let live_matches: Vec<&Agent> = agents
-        .iter()
-        .filter(|w| {
-            w.status != AgentStatus::Archived
-                && (w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower))
-        })
-        .collect();
-    if live_matches.len() == 1 {
-        return Ok(live_matches[0].id.clone());
-    }
-    if live_matches.len() > 1 {
-        let names = live_matches
-            .iter()
-            .map(|w| w.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!("ambiguous agent '{trimmed}': matches {names}"));
-    }
-    if let Some(w) = agents.iter().find(|w| w.name.to_lowercase() == lower) {
-        return Ok(w.id.clone());
-    }
-
-    Err(DaemonError::AgentNotFound(trimmed.to_string()).to_string())
+        .resolve_agent(Some(query), ResolveMode::Default)
+        .map(|agent| agent.id)
+        .map_err(|e| e.to_string())
 }
