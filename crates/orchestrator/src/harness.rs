@@ -1,35 +1,35 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole,
-    PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnSummarizer,
-    VoiceProvider, VoiceState,
+    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, ToolSpec, VoiceProvider,
+    VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
-use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
+use hypersession_tools::{ToolProgressEvent, ToolRegistry};
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, IdleActivityTracker,
     LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, REALTIME_SAMPLE_RATE, RealtimeModel,
     RealtimeSession, StandbyQueues, VoiceError, WakeReason, compute_rms,
     open_default_audio_or_null, pcm16_le_to_f32,
 };
-use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::tool_runner::{CompletedToolOutcome, ToolCompletion, ToolRunner};
+use crate::transcript_buffer::TranscriptBuffer;
+use crate::visual_focus::{AgentRef, VisualFocusFollower};
 use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
 
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
 const HARNESS_EVENT_CAPACITY: usize = 128;
 const AWAITING_TOOL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-const DISPATCH_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
@@ -104,633 +104,6 @@ impl Drop for OrchestratorHarnessHandle {
     }
 }
 
-struct InFlightTool {
-    cancel_tx: watch::Sender<bool>,
-    cancelled: bool,
-    changes_focus: bool,
-    done_rx: watch::Receiver<bool>,
-    _task: JoinHandle<()>,
-}
-
-struct ToolCompletion {
-    call_id: String,
-    name: String,
-    arguments: Value,
-    dispatched_message: Option<String>,
-    output: Value,
-    cancelled: bool,
-    transcript_watermark: Option<TranscriptWatermark>,
-    clear_transcript_on_error: bool,
-}
-
-#[derive(Debug, Clone)]
-struct RecentDispatch {
-    agent_id: String,
-    mode: String,
-    raw_message_norm: String,
-    dispatched_message_norm: String,
-    output: Value,
-    recorded_at: Instant,
-}
-
-fn normalize_dispatch_message(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '…'))
-        .trim()
-        .to_lowercase()
-}
-
-fn has_structured_question_args(args: &Value) -> bool {
-    args.get("option").is_some_and(|v| !v.is_null())
-        || args.get("options").is_some_and(|v| !v.is_null())
-        || args.get("answers").is_some_and(|v| !v.is_null())
-}
-
-fn dispatch_mode_str(args: &Value) -> &str {
-    args.get("mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("steer")
-}
-
-enum ToolTranscriptPlan {
-    None,
-    ClearOnly {
-        watermark: TranscriptWatermark,
-        clear_on_error: bool,
-    },
-    Refine {
-        mode: PromptRefinementMode,
-        target_field: &'static str,
-        summarizer: TurnSummarizer,
-        dialogue: Vec<PromptDialogueTurn>,
-        watermark: TranscriptWatermark,
-    },
-    /// Defers `is_dispatch_answering_question` until in-flight Focus-changing
-    /// tools complete so Focus-dependent question detection uses fresh state.
-    DeferredDispatch {
-        runtime: Arc<DaemonRuntime>,
-        summarizer: TurnSummarizer,
-        dialogue: Vec<PromptDialogueTurn>,
-        watermark: TranscriptWatermark,
-    },
-}
-
-async fn wait_for_focus_tools(
-    mut waits: Vec<watch::Receiver<bool>>,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    for rx in &mut waits {
-        loop {
-            if *cancel_rx.borrow() {
-                return false;
-            }
-            if *rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        return false;
-                    }
-                }
-                res = rx.changed() => {
-                    if res.is_err() || *rx.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    !*cancel_rx.borrow()
-}
-
-fn send_cancelled_completion(
-    done_tx: &watch::Sender<bool>,
-    tx: &mpsc::UnboundedSender<ToolCompletion>,
-    call_id: String,
-    name: String,
-    arguments: Value,
-) {
-    let _ = done_tx.send(true);
-    let _ = tx.send(ToolCompletion {
-        call_id,
-        name,
-        arguments,
-        dispatched_message: None,
-        output: Value::Null,
-        cancelled: true,
-        transcript_watermark: None,
-        clear_transcript_on_error: false,
-    });
-}
-
-async fn refine_and_apply_prompt(
-    summarizer: &TurnSummarizer,
-    mode: PromptRefinementMode,
-    dialogue: Vec<PromptDialogueTurn>,
-    target_field: &str,
-    arguments: &mut Value,
-    cancel_rx: &watch::Receiver<bool>,
-    call_id: &str,
-    tool: &str,
-) -> bool {
-    let input = PromptRefinementInput { mode, dialogue };
-    let refined = summarizer.refine_prompt(&input).await;
-    if *cancel_rx.borrow() {
-        debug!(
-            call_id = %call_id,
-            tool = %tool,
-            target_field,
-            "prompt refinement discarded because tool call was cancelled"
-        );
-        return false;
-    }
-    if !refined.trim().is_empty()
-        && let Some(obj) = arguments.as_object_mut()
-    {
-        let before = obj
-            .get(target_field)
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let changed = before.as_deref() != Some(refined.as_str());
-        info!(
-            call_id = %call_id,
-            tool = %tool,
-            target_field,
-            changed,
-            before_chars = before.as_deref().map_or(0, |s| s.chars().count()),
-            after_chars = refined.chars().count(),
-            "applied refined prompt to tool arguments"
-        );
-        debug!(
-            call_id = %call_id,
-            tool = %tool,
-            target_field,
-            before = before.as_deref().unwrap_or(""),
-            after = %refined,
-            "refined tool prompt diff"
-        );
-        obj.insert(target_field.to_string(), Value::String(refined));
-    }
-    true
-}
-
-fn has_non_empty_str_arg(args: &Value, key: &str) -> bool {
-    args.get(key)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
-fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) -> bool {
-    if arguments
-        .get("mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        == Some("interrupt")
-    {
-        return false;
-    }
-    if arguments.get("option").is_some_and(|v| !v.is_null())
-        || arguments.get("options").is_some_and(|v| !v.is_null())
-        || arguments.get("answers").is_some_and(|v| !v.is_null())
-    {
-        return true;
-    }
-    let agent_arg = arguments.get("agent").and_then(Value::as_str);
-    runtime
-        .find_target_agent(agent_arg)
-        .is_some_and(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
-}
-
-fn plan_tool_transcript(
-    name: &str,
-    arguments: &Value,
-    runtime: &Arc<DaemonRuntime>,
-    transcript_buffer: &TranscriptBuffer,
-    defer_focus_check: bool,
-) -> ToolTranscriptPlan {
-    if !transcript_buffer.has_user_speech() {
-        return ToolTranscriptPlan::None;
-    }
-    match name {
-        "dispatch_to_agent" => {
-            if defer_focus_check {
-                let (dialogue, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::DeferredDispatch {
-                    runtime: runtime.clone(),
-                    summarizer: runtime.summarizer().clone(),
-                    dialogue,
-                    watermark,
-                }
-            } else if is_dispatch_answering_question(arguments, runtime) {
-                let (_, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::ClearOnly {
-                    watermark,
-                    clear_on_error: false,
-                }
-            } else {
-                let (dialogue, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::Refine {
-                    mode: PromptRefinementMode::Dispatch,
-                    target_field: "message",
-                    summarizer: runtime.summarizer().clone(),
-                    dialogue,
-                    watermark,
-                }
-            }
-        }
-        "create_agent" if has_non_empty_str_arg(arguments, "prompt") => {
-            let (dialogue, watermark) = transcript_buffer.snapshot();
-            ToolTranscriptPlan::Refine {
-                mode: PromptRefinementMode::InlineAgentCreate,
-                target_field: "prompt",
-                summarizer: runtime.summarizer().clone(),
-                dialogue,
-                watermark,
-            }
-        }
-        "call_skill" => {
-            if has_non_empty_str_arg(arguments, "prompt") {
-                let skill_name = arguments
-                    .get("skill")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string();
-                let (dialogue, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::Refine {
-                    mode: PromptRefinementMode::Skill { skill_name },
-                    target_field: "prompt",
-                    summarizer: runtime.summarizer().clone(),
-                    dialogue,
-                    watermark,
-                }
-            } else {
-                let (_, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::ClearOnly {
-                    watermark,
-                    clear_on_error: false,
-                }
-            }
-        }
-        "answer_agent_question" => {
-            let (_, watermark) = transcript_buffer.snapshot();
-            ToolTranscriptPlan::ClearOnly {
-                watermark,
-                clear_on_error: false,
-            }
-        }
-        "read_agent_context"
-        | "get_agent_diff"
-        | "list_agents"
-        | "list_projects"
-        | "list_models"
-        | "cancel_agent"
-        | "archive_agent"
-        | "reset_agent_branch"
-        | "control_agent_cli"
-        | "drain_attention_queue" => {
-            let (_, watermark) = transcript_buffer.snapshot();
-            ToolTranscriptPlan::ClearOnly {
-                watermark,
-                clear_on_error: true,
-            }
-        }
-        _ => ToolTranscriptPlan::None,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TranscriptWatermark {
-    last_turn_id: u64,
-    pending_delta_turn_id: Option<u64>,
-    pending_delta_len: usize,
-}
-
-#[derive(Debug)]
-struct TranscriptBuffer {
-    next_turn_id: u64,
-    completed_turns: Vec<(u64, PromptDialogueTurn)>,
-    pending_user_deltas: String,
-    pending_delta_turn_id: Option<u64>,
-}
-
-impl Default for TranscriptBuffer {
-    fn default() -> Self {
-        Self {
-            next_turn_id: 1,
-            completed_turns: Vec::new(),
-            pending_user_deltas: String::new(),
-            pending_delta_turn_id: None,
-        }
-    }
-}
-
-impl TranscriptBuffer {
-    fn alloc_turn_id(&mut self) -> u64 {
-        let id = self.next_turn_id;
-        self.next_turn_id = self.next_turn_id.saturating_add(1);
-        id
-    }
-
-    fn has_user_speech(&self) -> bool {
-        self.completed_turns
-            .iter()
-            .any(|(_, turn)| turn.role == PromptDialogueRole::User)
-            || !self.pending_user_deltas.trim().is_empty()
-    }
-
-    fn push_user_delta(&mut self, delta: &str) {
-        self.pending_user_deltas.push_str(delta);
-        if self.pending_delta_turn_id.is_none() && !self.pending_user_deltas.trim().is_empty() {
-            self.pending_delta_turn_id = Some(self.alloc_turn_id());
-        }
-    }
-
-    fn complete_user_turn(&mut self, transcript: &str) {
-        self.pending_user_deltas.clear();
-        let pending_id = self.pending_delta_turn_id.take();
-        if !transcript.trim().is_empty() {
-            let id = pending_id.unwrap_or_else(|| self.alloc_turn_id());
-            self.completed_turns.push((
-                id,
-                PromptDialogueTurn {
-                    role: PromptDialogueRole::User,
-                    text: transcript.to_string(),
-                },
-            ));
-        }
-    }
-
-    fn complete_assistant_turn(&mut self, transcript: &str) {
-        if !transcript.trim().is_empty() && self.has_user_speech() {
-            let id = self.alloc_turn_id();
-            self.completed_turns.push((
-                id,
-                PromptDialogueTurn {
-                    role: PromptDialogueRole::Orchestrator,
-                    text: transcript.to_string(),
-                },
-            ));
-        }
-    }
-
-    fn snapshot(&self) -> (Vec<PromptDialogueTurn>, TranscriptWatermark) {
-        let mut turns = Vec::with_capacity(self.completed_turns.len() + 1);
-        let mut last_turn_id = 0u64;
-        for (id, turn) in &self.completed_turns {
-            last_turn_id = last_turn_id.max(*id);
-            turns.push(turn.clone());
-        }
-        let (pending_delta_turn_id, pending_delta_len) =
-            if !self.pending_user_deltas.trim().is_empty() {
-                if let Some(pid) = self.pending_delta_turn_id {
-                    last_turn_id = last_turn_id.max(pid);
-                }
-                turns.push(PromptDialogueTurn {
-                    role: PromptDialogueRole::User,
-                    text: self.pending_user_deltas.trim().to_string(),
-                });
-                (self.pending_delta_turn_id, self.pending_user_deltas.len())
-            } else {
-                (None, 0)
-            };
-        (
-            turns,
-            TranscriptWatermark {
-                last_turn_id,
-                pending_delta_turn_id,
-                pending_delta_len,
-            },
-        )
-    }
-
-    fn clear_up_to(&mut self, wm: TranscriptWatermark) {
-        self.completed_turns.retain(|(id, _)| *id > wm.last_turn_id);
-        if wm.pending_delta_turn_id.is_some()
-            && self.pending_delta_turn_id == wm.pending_delta_turn_id
-        {
-            if self.pending_user_deltas.len() <= wm.pending_delta_len {
-                self.pending_user_deltas.clear();
-                self.pending_delta_turn_id = None;
-            } else if self.pending_user_deltas.is_char_boundary(wm.pending_delta_len) {
-                let remaining = self.pending_user_deltas[wm.pending_delta_len..]
-                    .trim_start()
-                    .to_string();
-                if remaining.is_empty() {
-                    self.pending_user_deltas.clear();
-                    self.pending_delta_turn_id = None;
-                } else {
-                    self.pending_user_deltas = remaining;
-                    self.pending_delta_turn_id = Some(self.alloc_turn_id());
-                }
-            }
-        }
-        if let Some(first_user_idx) = self
-            .completed_turns
-            .iter()
-            .position(|(_, turn)| turn.role == PromptDialogueRole::User)
-        {
-            self.completed_turns.drain(..first_user_idx);
-        } else {
-            self.completed_turns.clear();
-        }
-    }
-
-    fn clear(&mut self) {
-        self.completed_turns.clear();
-        self.pending_user_deltas.clear();
-        self.pending_delta_turn_id = None;
-    }
-}
-
-struct AgentRef {
-    id: String,
-    name: String,
-}
-
-/// Scans streaming assistant transcript deltas across chunk boundaries for
-/// active (non-`Archived`) Agent names using case-insensitive word-boundary matching,
-/// deduplicating consecutive mentions of the same Agent.
-#[derive(Debug, Default)]
-struct VisualFocusFollower {
-    rolling: String,
-    prev_was_word_char: bool,
-    last_agent_id: Option<String>,
-}
-
-impl VisualFocusFollower {
-    fn is_word_char(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-
-    fn push_delta(&mut self, delta: &str, active_agents: &[AgentRef]) -> Vec<String> {
-        self.rolling.push_str(delta);
-        self.scan(active_agents, false)
-    }
-
-    fn flush(&mut self, active_agents: &[AgentRef]) -> Vec<String> {
-        let matched = self.scan(active_agents, true);
-        self.reset();
-        matched
-    }
-
-    fn reset(&mut self) {
-        self.rolling.clear();
-        self.prev_was_word_char = false;
-        self.last_agent_id = None;
-    }
-
-    fn scan(&mut self, active_agents: &[AgentRef], flush: bool) -> Vec<String> {
-        if self.rolling.is_empty() {
-            return Vec::new();
-        }
-
-        let mut candidates: Vec<(&str, Vec<char>)> = active_agents
-            .iter()
-            .filter_map(|agent| {
-                let trimmed = agent.name.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let chars: Vec<char> = trimmed.to_lowercase().chars().collect();
-                if chars.is_empty() {
-                    None
-                } else {
-                    Some((agent.id.as_str(), chars))
-                }
-            })
-            .collect();
-        if candidates.is_empty() {
-            if flush {
-                self.rolling.clear();
-                self.prev_was_word_char = false;
-            }
-            return Vec::new();
-        }
-        // Longest name first so e.g. "alpha-api" beats "alpha" at the same offset.
-        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-        let max_pat_chars = candidates[0].1.len();
-
-        let mut lower: Vec<(char, usize, usize)> = Vec::with_capacity(self.rolling.len());
-        for (orig_start, c) in self.rolling.char_indices() {
-            let orig_end = orig_start + c.len_utf8();
-            for lc in c.to_lowercase() {
-                lower.push((lc, orig_start, orig_end));
-            }
-        }
-
-        let mut emitted = Vec::new();
-        let mut consumed_byte = 0usize;
-        let mut i = 0usize;
-        let mut pending_end_match_start: Option<usize> = None;
-
-        while i < lower.len() {
-            let start_ok = if i == 0 {
-                !self.prev_was_word_char
-            } else {
-                !Self::is_word_char(lower[i - 1].0)
-            };
-
-            if start_ok {
-                let mut matched_len = None;
-                let mut matched_id = None;
-                for (id, pat) in &candidates {
-                    let plen = pat.len();
-                    if i + plen <= lower.len()
-                        && pat
-                            .iter()
-                            .enumerate()
-                            .all(|(k, &pc)| lower[i + k].0 == pc)
-                    {
-                        if i + plen < lower.len() {
-                            if !Self::is_word_char(lower[i + plen].0) {
-                                matched_len = Some(plen);
-                                matched_id = Some(*id);
-                                break;
-                            }
-                        } else if flush {
-                            matched_len = Some(plen);
-                            matched_id = Some(*id);
-                            break;
-                        } else {
-                            // Touching end of current delta without trailing delimiter;
-                            // retain from here until more text or completion arrives.
-                            pending_end_match_start = Some(lower[i].1);
-                            break;
-                        }
-                    }
-                }
-
-                if let (Some(plen), Some(id)) = (matched_len, matched_id) {
-                    if self.last_agent_id.as_deref() != Some(id) {
-                        self.last_agent_id = Some(id.to_string());
-                        emitted.push(id.to_string());
-                    }
-                    consumed_byte = lower[i + plen - 1].2;
-                    i += plen;
-                    continue;
-                }
-                if pending_end_match_start.is_some() {
-                    break;
-                }
-            }
-            i += 1;
-        }
-
-        if flush {
-            self.rolling.clear();
-            self.prev_was_word_char = false;
-            return emitted;
-        }
-
-        let mut trim_to = consumed_byte;
-        if let Some(pending_start) = pending_end_match_start {
-            trim_to = trim_to.max(pending_start);
-        } else if self.rolling.len().saturating_sub(trim_to) > max_pat_chars.saturating_mul(4) + 64
-        {
-            // Bound rolling buffer while keeping enough suffix for any cross-chunk Agent name.
-            let keep_min = max_pat_chars.saturating_mul(4) + 8;
-            let raw_target = self.rolling.len().saturating_sub(keep_min);
-            if raw_target > trim_to {
-                let safe_target = self
-                    .rolling
-                    .char_indices()
-                    .map(|(idx, _)| idx)
-                    .find(|&idx| idx >= raw_target)
-                    .unwrap_or(self.rolling.len());
-                trim_to = safe_target;
-            }
-        }
-
-        if trim_to > 0 {
-            if let Some(last_trimmed) = self.rolling[..trim_to].chars().next_back() {
-                self.prev_was_word_char = Self::is_word_char(last_trimmed);
-            }
-            self.rolling.drain(..trim_to);
-        }
-
-        emitted
-    }
-}
-
-struct PendingVisualSwitch {
-    due_at: tokio::time::Instant,
-    agent_id: String,
-}
-
-async fn sleep_until_next_visual_switch(queue: &VecDeque<PendingVisualSwitch>) {
-    if let Some(front) = queue.front() {
-        tokio::time::sleep_until(front.due_at).await;
-    } else {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Consolidated Orchestrator agent loop composing `DaemonRuntime`, `ToolRegistry`,
 /// `RealtimeModel` adapters, `PromptProfile`, and `AudioIo`.
 pub struct OrchestratorHarness {
@@ -759,12 +132,10 @@ pub struct OrchestratorHarness {
     last_synced_instructions: String,
     session_resumed: bool,
     compacting: Arc<AtomicBool>,
-    in_flight_tools: HashMap<String, InFlightTool>,
+    tool_runner: ToolRunner,
     awaiting_tool_response_since: Option<Instant>,
-    last_dispatch: Option<RecentDispatch>,
     transcript_buffer: TranscriptBuffer,
     visual_focus_follower: VisualFocusFollower,
-    pending_visual_switches: VecDeque<PendingVisualSwitch>,
 }
 
 impl OrchestratorHarness {
@@ -808,12 +179,10 @@ impl OrchestratorHarness {
             last_synced_instructions: String::new(),
             session_resumed: false,
             compacting: Arc::new(AtomicBool::new(false)),
-            in_flight_tools: HashMap::new(),
+            tool_runner: ToolRunner::default(),
             awaiting_tool_response_since: None,
-            last_dispatch: None,
             transcript_buffer: TranscriptBuffer::default(),
             visual_focus_follower: VisualFocusFollower::default(),
-            pending_visual_switches: VecDeque::new(),
         }
     }
 
@@ -910,42 +279,9 @@ impl OrchestratorHarness {
         !self.activity.user_speaking
             && !self.activity.assistant_responding
             && !self.activity.output_audio_playing
-            && self.in_flight_tools.is_empty()
+            && self.tool_runner.is_empty()
             && !self.is_awaiting_tool_response()
             && self.activity.playback_ends_at_ms <= now
-    }
-
-    fn match_duplicate_dispatch(&mut self, arguments: &Value) -> Option<(String, Value)> {
-        if self.transcript_buffer.has_user_speech() || has_structured_question_args(arguments) {
-            return None;
-        }
-        let raw_message = arguments.get("message").and_then(Value::as_str)?;
-        let norm = normalize_dispatch_message(raw_message);
-        if norm.is_empty() {
-            return None;
-        }
-        let recent = self.last_dispatch.as_ref()?;
-        if recent.recorded_at.elapsed() > DISPATCH_DEDUP_WINDOW {
-            self.last_dispatch = None;
-            return None;
-        }
-        let mode = dispatch_mode_str(arguments);
-        if mode != recent.mode {
-            return None;
-        }
-        let agent_arg = arguments.get("agent").and_then(Value::as_str);
-        let resolved_id = self.runtime.find_target_agent(agent_arg).map(|a| a.id);
-        if resolved_id.as_deref() != Some(recent.agent_id.as_str()) {
-            return None;
-        }
-        if norm != recent.raw_message_norm && norm != recent.dispatched_message_norm {
-            return None;
-        }
-        let mut output = recent.output.clone();
-        if let Some(obj) = output.as_object_mut() {
-            obj.insert("already_dispatched".to_string(), Value::Bool(true));
-        }
-        Some((recent.agent_id.clone(), output))
     }
 
     fn sync_voice_state_to_runtime(&self) {
@@ -1067,8 +403,7 @@ impl OrchestratorHarness {
     }
 
     fn cancel_pending_visual_switches(&mut self) {
-        self.pending_visual_switches.clear();
-        self.visual_focus_follower.reset();
+        self.visual_focus_follower.cancel();
     }
 
     fn active_agents_for_visual_focus(&self) -> Vec<AgentRef> {
@@ -1092,30 +427,19 @@ impl OrchestratorHarness {
         let now_ms = self.now_ms();
         self.sync_playback_ends_at(now_ms);
         let delay_ms = self.activity.playback_ends_at_ms.saturating_sub(now_ms);
-        let base_due = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
-        for agent_id in agent_ids {
-            let due_at = self
-                .pending_visual_switches
-                .back()
-                .map_or(base_due, |prev| prev.due_at.max(base_due));
-            self.pending_visual_switches
-                .push_back(PendingVisualSwitch { due_at, agent_id });
-        }
+        self.visual_focus_follower
+            .schedule_switches(agent_ids, delay_ms, tokio::time::Instant::now());
         self.flush_due_visual_switches().await;
     }
 
     async fn flush_due_visual_switches(&mut self) {
-        let now = tokio::time::Instant::now();
-        while self
-            .pending_visual_switches
-            .front()
-            .is_some_and(|item| item.due_at <= now)
-        {
-            if let Some(item) = self.pending_visual_switches.pop_front()
-                && let Err(err) = self.runtime.present_agent_visual(&item.agent_id).await
-            {
+        let due = self
+            .visual_focus_follower
+            .drain_due_switches(tokio::time::Instant::now());
+        for agent_id in due {
+            if let Err(err) = self.runtime.present_agent_visual(&agent_id).await {
                 debug!(
-                    agent_id = %item.agent_id,
+                    agent_id = %agent_id,
                     %err,
                     "visual-only agent presentation failed"
                 );
@@ -1137,7 +461,7 @@ impl OrchestratorHarness {
         self.session_resumed = false;
         self.standby.clear_audio();
         self.awaiting_tool_response_since = None;
-        self.last_dispatch = None;
+        self.tool_runner.clear_last_dispatch();
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
@@ -1169,10 +493,7 @@ impl OrchestratorHarness {
     }
 
     fn cancel_all_in_flight_tools(&mut self) {
-        for (_, mut entry) in self.in_flight_tools.drain() {
-            entry.cancelled = true;
-            let _ = entry.cancel_tx.send(true);
-        }
+        self.tool_runner.cancel_all();
         self.activity.in_flight_tool_calls = 0;
     }
 
@@ -1182,7 +503,7 @@ impl OrchestratorHarness {
         }
         let now = self.now_ms();
         self.sync_playback_ends_at(now);
-        self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+        self.activity.in_flight_tool_calls = self.tool_runner.in_flight_count();
         if self.activity.is_busy(now) {
             self.mark_active();
             return false;
@@ -1387,7 +708,7 @@ impl OrchestratorHarness {
             let next = st.provider;
             self.provider = next;
             self.awaiting_tool_response_since = None;
-            self.last_dispatch = None;
+            self.tool_runner.clear_last_dispatch();
             self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
@@ -1521,7 +842,7 @@ impl OrchestratorHarness {
                 Some(pcm16) = mic_rx.recv() => {
                     self.handle_mic_frame(pcm16).await;
                 }
-                _ = sleep_until_next_visual_switch(&self.pending_visual_switches), if !self.pending_visual_switches.is_empty() => {
+                _ = self.visual_focus_follower.sleep_until_next(), if self.visual_focus_follower.has_pending() => {
                     self.flush_due_visual_switches().await;
                 }
                 _ = idle_tick.tick() => {
@@ -1594,63 +915,30 @@ impl OrchestratorHarness {
     }
 
     async fn handle_tool_completion(&mut self, done: ToolCompletion) {
-        let was_cancelled = self
-            .in_flight_tools
-            .remove(&done.call_id)
-            .is_some_and(|e| e.cancelled)
-            || done.cancelled;
-        self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+        let outcome =
+            self.tool_runner
+                .finish_tool_call(done, &self.registry, &mut self.transcript_buffer);
+        self.activity.in_flight_tool_calls = self.tool_runner.in_flight_count();
         self.mark_active();
 
-        if was_cancelled {
-            if done.name == "dispatch_to_agent" {
-                self.last_dispatch = None;
+        let (call_id, name, ok, log_text, output) = match outcome {
+            CompletedToolOutcome::Cancelled { call_id, name } => {
+                self.emit_event(HarnessEvent::ToolCancelled { call_id, name });
+                return;
             }
-            self.emit_event(HarnessEvent::ToolCancelled {
-                call_id: done.call_id,
-                name: done.name,
-            });
-            return;
-        }
+            CompletedToolOutcome::Completed {
+                call_id,
+                name,
+                ok,
+                log_text,
+                output,
+            } => (call_id, name, ok, log_text, output),
+        };
 
-        let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
-        if done.name == "dispatch_to_agent" {
-            if ok
-                && !has_structured_question_args(&done.arguments)
-                && let Some(raw_msg) = done.arguments.get("message").and_then(Value::as_str)
-                && let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str)
-            {
-                let raw_message_norm = normalize_dispatch_message(raw_msg);
-                let dispatched_message_norm = done
-                    .dispatched_message
-                    .as_deref()
-                    .map(normalize_dispatch_message)
-                    .unwrap_or_else(|| raw_message_norm.clone());
-                if !raw_message_norm.is_empty() || !dispatched_message_norm.is_empty() {
-                    self.last_dispatch = Some(RecentDispatch {
-                        agent_id: agent_id.to_string(),
-                        mode: dispatch_mode_str(&done.arguments).to_string(),
-                        raw_message_norm,
-                        dispatched_message_norm,
-                        output: done.output.clone(),
-                        recorded_at: Instant::now(),
-                    });
-                } else {
-                    self.last_dispatch = None;
-                }
-            } else {
-                self.last_dispatch = None;
-            }
-        }
-        if (ok || done.clear_transcript_on_error)
-            && let Some(wm) = done.transcript_watermark
-        {
-            self.transcript_buffer.clear_up_to(wm);
-        }
         // Single-source OrchestratorRole::Tool SQLite persistence.
         info!(
-            call_id = %done.call_id,
-            tool = %done.name,
+            call_id = %call_id,
+            tool = %name,
             ok,
             summary = %log_text,
             "orchestrator tool call completed"
@@ -1658,25 +946,22 @@ impl OrchestratorHarness {
         self.persist_message(
             OrchestratorRole::Tool,
             &log_text,
-            Some(done.name.clone()),
+            Some(name.clone()),
             Some(ok),
         );
         self.emit_event(HarnessEvent::ToolCompleted {
-            call_id: done.call_id.clone(),
-            name: done.name.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
             ok,
         });
 
         if let Some(session) = self.session.as_mut() {
-            match session
-                .send_tool_output(&done.call_id, &done.name, &done.output)
-                .await
-            {
+            match session.send_tool_output(&call_id, &name, &output).await {
                 Ok(()) => {
                     self.awaiting_tool_response_since = Some(Instant::now());
                 }
                 Err(err) => {
-                    warn!(%err, tool = %done.name, "failed to send tool output to session");
+                    warn!(%err, tool = %name, "failed to send tool output to session");
                 }
             }
         }
@@ -1704,7 +989,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.awaiting_tool_response_since = None;
-                self.last_dispatch = None;
+                self.tool_runner.clear_last_dispatch();
                 self.cancel_all_in_flight_tools();
                 self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
@@ -1716,7 +1001,7 @@ impl OrchestratorHarness {
                 self.playback_ring.flush();
                 self.cancel_pending_visual_switches();
                 self.awaiting_tool_response_since = None;
-                self.last_dispatch = None;
+                self.tool_runner.clear_last_dispatch();
                 self.activity.user_speaking = true;
                 self.activity.output_audio_playing = false;
                 self.activity.playback_ends_at_ms = 0;
@@ -1735,7 +1020,7 @@ impl OrchestratorHarness {
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
                 if !delta.trim().is_empty() {
-                    self.last_dispatch = None;
+                    self.tool_runner.clear_last_dispatch();
                 }
                 self.transcript_buffer.push_user_delta(&delta);
                 self.runtime.append_streaming_delta(
@@ -1750,7 +1035,7 @@ impl OrchestratorHarness {
             } => {
                 self.mark_active();
                 if !transcript.trim().is_empty() {
-                    self.last_dispatch = None;
+                    self.tool_runner.clear_last_dispatch();
                 }
                 self.transcript_buffer.complete_user_turn(&transcript);
                 self.runtime
@@ -1816,22 +1101,25 @@ impl OrchestratorHarness {
             ModelEvent::ToolCallRequested {
                 call_id,
                 name,
-                mut arguments,
+                arguments,
             } => {
                 info!(call_id = %call_id, tool = %name, "orchestrator tool call requested");
                 debug!(call_id = %call_id, tool = %name, args = %arguments, "orchestrator tool call arguments");
                 self.mark_active();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
-                if name == "dispatch_to_agent"
-                    && let Some((agent_id, dedup_output)) =
-                        self.match_duplicate_dispatch(&arguments)
-                {
+                if let Some((agent_id, dedup_output)) = self.tool_runner.match_duplicate_dispatch(
+                    &name,
+                    &arguments,
+                    &self.registry,
+                    &self.runtime,
+                    self.transcript_buffer.has_user_speech(),
+                ) {
                     info!(
                         call_id = %call_id,
                         tool = %name,
                         agent_id = %agent_id,
-                        "deduplicated duplicate dispatch_to_agent tool call without new user speech"
+                        "deduplicated duplicate tool call without new user speech"
                     );
                     self.emit_event(HarnessEvent::ToolCompleted {
                         call_id: call_id.clone(),
@@ -1853,180 +1141,20 @@ impl OrchestratorHarness {
                     }
                     return;
                 }
-                if name == "call_skill"
-                    && !has_non_empty_str_arg(&arguments, "prompt")
-                    && let Some(obj) = arguments.as_object_mut()
-                {
-                    obj.remove("prompt");
-                }
-                let pending_focus_waits: Vec<watch::Receiver<bool>> =
-                    if matches!(name.as_str(), "dispatch_to_agent" | "call_skill") {
-                        self.in_flight_tools
-                            .values()
-                            .filter(|t| t.changes_focus && !t.cancelled)
-                            .map(|t| t.done_rx.clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                let changes_focus = match name.as_str() {
-                    "switch_focus" | "drain_attention_queue" => true,
-                    "create_agent" => arguments
-                        .get("focus")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                    "dispatch_to_agent"
-                    | "call_skill"
-                    | "read_agent_context"
-                    | "cancel_agent"
-                    | "reset_agent_branch"
-                    | "control_agent_cli" => has_non_empty_str_arg(&arguments, "agent"),
-                    _ => false,
-                };
-                let transcript_plan = plan_tool_transcript(
-                    &name,
-                    &arguments,
-                    &self.runtime,
-                    &self.transcript_buffer,
-                    !pending_focus_waits.is_empty(),
-                );
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                let (done_tx, done_rx) = watch::channel(false);
-                let ctx =
-                    ToolContext::new(name.clone(), Some(cancel_rx), Some(progress_tx.clone()));
-                let registry = self.registry.clone();
-                let tx = tool_done_tx.clone();
-                let call_id_task = call_id.clone();
-                let name_task = name.clone();
-                let mut cancel_rx_check = cancel_tx.subscribe();
-                let task = tokio::spawn(async move {
-                    let args_for_log = arguments.clone();
-                    if !pending_focus_waits.is_empty()
-                        && !wait_for_focus_tools(pending_focus_waits, &mut cancel_rx_check).await
-                    {
-                        send_cancelled_completion(
-                            &done_tx,
-                            &tx,
-                            call_id_task,
-                            name_task,
-                            args_for_log,
-                        );
-                        return;
-                    }
-                    let (transcript_watermark, clear_transcript_on_error) = match transcript_plan {
-                        ToolTranscriptPlan::None => (None, false),
-                        ToolTranscriptPlan::ClearOnly {
-                            watermark,
-                            clear_on_error,
-                        } => (Some(watermark), clear_on_error),
-                        ToolTranscriptPlan::Refine {
-                            mode,
-                            target_field,
-                            summarizer,
-                            dialogue,
-                            watermark,
-                        } => {
-                            if !refine_and_apply_prompt(
-                                &summarizer,
-                                mode,
-                                dialogue,
-                                target_field,
-                                &mut arguments,
-                                &cancel_rx_check,
-                                &call_id_task,
-                                &name_task,
-                            )
-                            .await
-                            {
-                                send_cancelled_completion(
-                                    &done_tx,
-                                    &tx,
-                                    call_id_task,
-                                    name_task,
-                                    args_for_log,
-                                );
-                                return;
-                            }
-                            (Some(watermark), false)
-                        }
-                        ToolTranscriptPlan::DeferredDispatch {
-                            runtime,
-                            summarizer,
-                            dialogue,
-                            watermark,
-                        } => {
-                            if is_dispatch_answering_question(&arguments, &runtime) {
-                                debug!(
-                                    call_id = %call_id_task,
-                                    tool = %name_task,
-                                    reason = "answering_question",
-                                    "skipped prompt refinement"
-                                );
-                            } else if !refine_and_apply_prompt(
-                                &summarizer,
-                                PromptRefinementMode::Dispatch,
-                                dialogue,
-                                "message",
-                                &mut arguments,
-                                &cancel_rx_check,
-                                &call_id_task,
-                                &name_task,
-                            )
-                            .await
-                            {
-                                send_cancelled_completion(
-                                    &done_tx,
-                                    &tx,
-                                    call_id_task,
-                                    name_task,
-                                    args_for_log,
-                                );
-                                return;
-                            }
-                            (Some(watermark), false)
-                        }
-                    };
-                    let dispatched_message = if name_task == "dispatch_to_agent" {
-                        arguments
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    } else {
-                        None
-                    };
-                    let output = registry.execute(&name_task, arguments, ctx).await;
-                    let _ = done_tx.send(true);
-                    let cancelled = *cancel_rx_check.borrow();
-                    let _ = tx.send(ToolCompletion {
-                        call_id: call_id_task,
-                        name: name_task,
-                        arguments: args_for_log,
-                        dispatched_message,
-                        output,
-                        cancelled,
-                        transcript_watermark,
-                        clear_transcript_on_error,
-                    });
-                });
-                self.in_flight_tools.insert(
+                self.tool_runner.spawn_tool_call(
                     call_id,
-                    InFlightTool {
-                        cancel_tx,
-                        cancelled: false,
-                        changes_focus,
-                        done_rx,
-                        _task: task,
-                    },
+                    name,
+                    arguments,
+                    self.registry.clone(),
+                    self.runtime.clone(),
+                    &self.transcript_buffer,
+                    tool_done_tx.clone(),
+                    progress_tx.clone(),
                 );
-                self.activity.in_flight_tool_calls = self.in_flight_tools.len();
+                self.activity.in_flight_tool_calls = self.tool_runner.in_flight_count();
             }
             ModelEvent::ToolCallCancelled { ids } => {
-                for id in ids {
-                    if let Some(entry) = self.in_flight_tools.get_mut(&id) {
-                        entry.cancelled = true;
-                        let _ = entry.cancel_tx.send(true);
-                    }
-                }
+                self.tool_runner.cancel_ids(&ids);
             }
             ModelEvent::TurnBoundary { .. } => {
                 self.awaiting_tool_response_since = None;
@@ -2066,87 +1194,6 @@ impl OrchestratorHarness {
             }
         }
     }
-}
-
-fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
-    let ok = output.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let mut ctx_parts: Vec<&str> = Vec::new();
-
-    if let Some(agent) = output
-        .pointer("/agent/name")
-        .and_then(Value::as_str)
-        .or_else(|| args.get("agent").and_then(Value::as_str))
-        .or_else(|| output.get("agentId").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        ctx_parts.push(agent);
-    }
-
-    match name {
-        "call_skill" => {
-            if let Some(skill) = output
-                .get("skill")
-                .and_then(Value::as_str)
-                .or_else(|| output.get("query").and_then(Value::as_str))
-                .or_else(|| args.get("skill").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                ctx_parts.push(skill);
-            }
-        }
-        "control_agent_cli" => {
-            if let Some(action) = args
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                ctx_parts.push(action);
-            }
-        }
-        "reset_agent_branch" => {
-            if let Some(base_branch) = args
-                .get("baseBranch")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                ctx_parts.push(base_branch);
-            }
-        }
-        _ => {}
-    }
-
-    let header = if ctx_parts.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}({})", ctx_parts.join(", "))
-    };
-
-    let text = if ok {
-        format!("{header}: ok")
-    } else if let Some(err) = output
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("{header}: error: {err}")
-    } else if name == "call_skill"
-        && let Some(status) = output
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        format!("{header}: {status}")
-    } else {
-        format!("{header}: error: unknown error")
-    };
-
-    (ok, text)
 }
 
 async fn next_session_event(

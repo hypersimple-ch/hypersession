@@ -3,6 +3,9 @@
 pub mod controller;
 pub mod harness;
 pub mod prompt;
+mod tool_runner;
+mod transcript_buffer;
+mod visual_focus;
 
 pub use controller::OrchestratorController;
 pub use harness::{
