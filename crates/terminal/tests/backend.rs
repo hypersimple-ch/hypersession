@@ -525,14 +525,22 @@ async fn discover_for_reconcile_consumes_clean_exit_markers_and_applies_agy_fall
 
     let mut agy_fallback_idle =
         sample_agent("agy-idle-open", AgentCli::Agy, 201, Some("unix:/tmp/k"), Some(10));
+    agy_fallback_idle.adopted = true;
     agy_fallback_idle.status = AgentStatus::Idle;
+
+    let mut agy_spawned_idle_open =
+        sample_agent("agy-spawned-idle-open", AgentCli::Agy, 205, Some("unix:/tmp/k"), Some(10));
+    agy_spawned_idle_open.adopted = false;
+    agy_spawned_idle_open.status = AgentStatus::Idle;
 
     let mut agy_fallback_running =
         sample_agent("agy-running-open", AgentCli::Agy, 202, Some("unix:/tmp/k"), Some(11));
+    agy_fallback_running.adopted = true;
     agy_fallback_running.status = AgentStatus::Running;
 
     let mut agy_idle_closed =
         sample_agent("agy-idle-closed", AgentCli::Agy, 203, Some("unix:/tmp/k"), Some(12));
+    agy_idle_closed.adopted = true;
     agy_idle_closed.status = AgentStatus::Idle;
 
     let mut omp_unmarked_open =
@@ -544,6 +552,7 @@ async fn discover_for_reconcile_consumes_clean_exit_markers_and_applies_agy_fall
             agy_marked,
             omp_marked,
             agy_fallback_idle,
+            agy_spawned_idle_open,
             agy_fallback_running,
             agy_idle_closed,
             omp_unmarked_open,
@@ -566,6 +575,7 @@ async fn discover_for_reconcile_consumes_clean_exit_markers_and_applies_agy_fall
     assert_eq!(
         report.dead_agent_ids,
         vec![
+            "agy-spawned-idle-open".to_string(),
             "agy-running-open".to_string(),
             "agy-idle-closed".to_string(),
             "omp-idle-open".to_string(),

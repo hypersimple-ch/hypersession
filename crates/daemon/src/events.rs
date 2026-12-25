@@ -407,25 +407,9 @@ impl DaemonRuntime {
                     return Ok(None);
                 };
                 if clean {
-                    agent.status = AgentStatus::Archived;
-                    agent.previous_status = None;
-                    agent.pending_question = None;
-                    agent.updated_at = now;
-                    self.store.upsert_agent(&agent)?;
-                    let _ = self.store.remove_attention_for_agent(&agent.id)?;
-                    if self.store.get_focus()?.as_deref() == Some(agent.id.as_str()) {
-                        self.store.set_focus(None)?;
-                    }
+                    mark_agent_archived(&self.store, &mut agent, &now)?;
                 } else {
-                    agent.previous_status = Some(agent.status);
-                    agent.status = AgentStatus::Interrupted;
-                    agent.pending_question = None;
-                    agent.kitty_socket = None;
-                    agent.kitty_window_id = None;
-                    agent.proc_start_time = None;
-                    agent.updated_at = now;
-                    self.store.upsert_agent(&agent)?;
-                    sync_attention_for_agent_status(&self.store, &agent)?;
+                    mark_agent_interrupted(&self.store, &mut agent, &now)?;
                 }
                 self.events.take_turn_source(cli, pid, None);
                 self.notify_changed();
@@ -630,6 +614,45 @@ pub(crate) fn sync_attention_for_agent_status(
         });
     let item = enqueue_attention(store, agent, reason, &summary, agent.needs_from_user.clone())?;
     Ok(Some(item))
+}
+
+/// Archives an Agent, clears its pending question and previous status, removes any
+/// Attention Queue entry, and clears logical Focus if this Agent was focused.
+/// Live handle fields are preserved so reconciliation does not re-adopt it.
+pub(crate) fn mark_agent_archived(
+    store: &hypersession_core::Store,
+    agent: &mut Agent,
+    now: &str,
+) -> Result<(), DaemonError> {
+    agent.status = AgentStatus::Archived;
+    agent.previous_status = None;
+    agent.pending_question = None;
+    agent.updated_at = now.to_string();
+    store.upsert_agent(agent)?;
+    let _ = store.remove_attention_for_agent(&agent.id)?;
+    if store.get_focus()?.as_deref() == Some(agent.id.as_str()) {
+        store.set_focus(None)?;
+    }
+    Ok(())
+}
+
+/// Transitions an Agent to `Interrupted`, preserving its prior status, clearing
+/// pending question and live terminal handles, and syncing the Attention Queue.
+pub(crate) fn mark_agent_interrupted(
+    store: &hypersession_core::Store,
+    agent: &mut Agent,
+    now: &str,
+) -> Result<(), DaemonError> {
+    agent.previous_status = Some(agent.status);
+    agent.status = AgentStatus::Interrupted;
+    agent.pending_question = None;
+    agent.kitty_socket = None;
+    agent.kitty_window_id = None;
+    agent.proc_start_time = None;
+    agent.updated_at = now.to_string();
+    store.upsert_agent(agent)?;
+    sync_attention_for_agent_status(store, agent)?;
+    Ok(())
 }
 
 pub fn pending_question_text(q: &PendingQuestion) -> String {

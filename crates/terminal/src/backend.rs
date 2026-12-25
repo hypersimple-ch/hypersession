@@ -622,7 +622,8 @@ impl AgentBackend for KittyAgentBackend {
                     current.proc_start_time,
                 ) {
                     cleanly_exited_agent_ids.push(current.id.clone());
-                } else if current.cli == AgentCli::Agy
+                } else if current.adopted
+                    && current.cli == AgentCli::Agy
                     && current.status != AgentStatus::Running
                     && !window_closed
                     && is_window_open_reachable(&current.kitty_socket, current.kitty_window_id)

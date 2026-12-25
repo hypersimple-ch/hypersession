@@ -536,15 +536,8 @@ impl DaemonRuntime {
         }
 
         let mut archived = agent;
-        archived.status = AgentStatus::Archived;
-        archived.previous_status = None;
-        archived.pending_question = None;
-        archived.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_agent(&archived)?;
-        let _ = self.store.remove_attention_for_agent(&archived.id)?;
-        if self.store.get_focus()?.as_deref() == Some(archived.id.as_str()) {
-            self.store.set_focus(None)?;
-        }
+        let now = Utc::now().to_rfc3339();
+        crate::events::mark_agent_archived(&self.store, &mut archived, &now)?;
         self.notify_changed();
         Ok(archived)
     }

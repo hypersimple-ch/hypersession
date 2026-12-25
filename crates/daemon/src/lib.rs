@@ -694,31 +694,14 @@ impl DaemonRuntime {
             .iter()
             .map(String::as_str)
             .collect();
-        let focused_id = self.store.get_focus()?;
         for current in &existing {
             if clean_set.contains(current.id.as_str()) {
                 let mut archived = current.clone();
-                archived.status = AgentStatus::Archived;
-                archived.previous_status = None;
-                archived.pending_question = None;
-                archived.updated_at = now.clone();
-                self.store.upsert_agent(&archived)?;
-                let _ = self.store.remove_attention_for_agent(&archived.id)?;
-                if focused_id.as_deref() == Some(archived.id.as_str()) {
-                    self.store.set_focus(None)?;
-                }
+                events::mark_agent_archived(&self.store, &mut archived, &now)?;
                 report.archived.push(archived.id);
             } else if dead_set.contains(current.id.as_str()) {
                 let mut interrupted = current.clone();
-                interrupted.previous_status = Some(current.status);
-                interrupted.status = AgentStatus::Interrupted;
-                interrupted.pending_question = None;
-                interrupted.kitty_socket = None;
-                interrupted.kitty_window_id = None;
-                interrupted.proc_start_time = None;
-                interrupted.updated_at = now.clone();
-                self.store.upsert_agent(&interrupted)?;
-                events::sync_attention_for_agent_status(&self.store, &interrupted)?;
+                events::mark_agent_interrupted(&self.store, &mut interrupted, &now)?;
                 report.interrupted.push(interrupted.id);
             }
         }
@@ -1096,36 +1079,43 @@ async fn handle_connection(
                 focus,
             }) => {
                 if all {
-                    match runtime
-                        .restore_all_interrupted(resume_turn, prompt.as_deref())
-                        .await
-                    {
-                        Ok(batch) => {
-                            let message = if batch.failed.is_empty() {
-                                format!("restored {} agent(s)", batch.restored.len())
-                            } else {
-                                format!(
-                                    "restored {} agent(s), {} failed",
-                                    batch.restored.len(),
-                                    batch.failed.len()
-                                )
-                            };
-                            let failed = if batch.failed.is_empty() {
-                                None
-                            } else {
-                                Some(batch.failed)
-                            };
-                            CtlResponse::Ok {
-                                message: Some(message),
-                                status: Some(runtime.status()),
-                                stopped_agents: None,
-                                restored_agents: Some(batch.restored),
-                                failed_restores: failed,
-                            }
+                    if agent.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                        CtlResponse::Err {
+                            error: "restore error: cannot combine 'all' with a specific 'agent'"
+                                .to_string(),
                         }
-                        Err(err) => CtlResponse::Err {
-                            error: format!("restore error: {err}"),
-                        },
+                    } else {
+                        match runtime
+                            .restore_all_interrupted(resume_turn, prompt.as_deref())
+                            .await
+                        {
+                            Ok(batch) => {
+                                let message = if batch.failed.is_empty() {
+                                    format!("restored {} agent(s)", batch.restored.len())
+                                } else {
+                                    format!(
+                                        "restored {} agent(s), {} failed",
+                                        batch.restored.len(),
+                                        batch.failed.len()
+                                    )
+                                };
+                                let failed = if batch.failed.is_empty() {
+                                    None
+                                } else {
+                                    Some(batch.failed)
+                                };
+                                CtlResponse::Ok {
+                                    message: Some(message),
+                                    status: Some(runtime.status()),
+                                    stopped_agents: None,
+                                    restored_agents: Some(batch.restored),
+                                    failed_restores: failed,
+                                }
+                            }
+                            Err(err) => CtlResponse::Err {
+                                error: format!("restore error: {err}"),
+                            },
+                        }
                     }
                 } else {
                     match runtime
