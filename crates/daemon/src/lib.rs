@@ -237,8 +237,11 @@ impl DaemonRuntime {
         }
     }
 
-    /// Refocuses the Kitty tab/window hosting the Hypersession TUI.
-    pub async fn focus_tui(&self) -> Result<(), DaemonError> {
+    /// Refocuses the Kitty tab/window hosting the Hypersession TUI, or toggles back
+    /// to the remembered previous window when already focused on the TUI.
+    pub async fn focus_tui(
+        &self,
+    ) -> Result<hypersession_terminal::FocusTuiOutcome, DaemonError> {
         let target = self
             .tui_window
             .lock()
@@ -249,8 +252,13 @@ impl DaemonRuntime {
                     "hypersession is running in headless mode (no TUI window)".to_string(),
                 )
             })?;
-        self.backend.focus_tui(&target, std::process::id()).await?;
-        Ok(())
+        let outcome = self.backend.focus_tui(&target, std::process::id()).await?;
+        Ok(outcome)
+    }
+
+    /// Clears any remembered previous `focus-tui` target (for example when the TUI loses focus).
+    pub fn clear_previous_focus_target(&self) {
+        self.backend.clear_previous_focus_target();
     }
 
     pub fn summarizer(&self) -> &TurnSummarizer {
@@ -1064,8 +1072,8 @@ async fn handle_connection(
         }
         let response = match serde_json::from_str::<CtlRequest>(trimmed) {
             Ok(CtlRequest::FocusTui) => match runtime.focus_tui().await {
-                Ok(()) => CtlResponse::Ok {
-                    message: Some("tui_focused".to_string()),
+                Ok(outcome) => CtlResponse::Ok {
+                    message: Some(outcome.as_str().to_string()),
                     status: Some(runtime.status()),
                     stopped_agents: None,
                     restored_agents: None,
