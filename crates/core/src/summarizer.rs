@@ -11,6 +11,7 @@ use serde_json::json;
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Worker names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
 pub const MAX_COMPACTED_HISTORY_CHARS: usize = 800;
+pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "You transform raw spoken transcripts (and optional intervening Orchestrator clarifying questions) into a clear, self-contained coding Worker prompt. Restructure hesitant or rambling speech into clear, coherent prose strictly in the user's original language: never translate. Preserve 100% of domain terms, technical identifiers, file and symbol names, constraints, nuances, examples, and loose hint keywords. Strip fillers, hesitations, verbal connectors, repetitions, Orchestrator addressing prefixes (such as \"dis lui de\", \"transmets au worker\", \"tell the worker to\"), meta Q&A framing, and target routing or project selection framing. Merge clarifying exchanges into one unified prompt without inventing requirements or summarizing away detail. Follow the target mode instructions: for Dispatch, strip addressing and routing framing; for Skill, strip skill invocation framing and keep only the prompt arguments; for InlineWorkerCreate, strip Worker setup and project selection framing and keep only the task instructions. Output only the refined Worker prompt as plain text, with no preamble, quotes, or commentary.";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -39,6 +40,33 @@ pub struct SummaryResult {
     pub summary: String,
     pub needs_from_user: Option<String>,
     pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDialogueRole {
+    User,
+    Orchestrator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDialogueTurn {
+    pub role: PromptDialogueRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptRefinementMode {
+    Dispatch,
+    Skill { skill_name: String },
+    InlineWorkerCreate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptRefinementInput {
+    pub mode: PromptRefinementMode,
+    pub dialogue: Vec<PromptDialogueTurn>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +365,103 @@ impl TurnSummarizer {
             .ok_or(())?;
         Ok(compact_text(content, MAX_COMPACTED_HISTORY_CHARS))
     }
+
+    pub async fn refine_prompt(&self, input: &PromptRefinementInput) -> String {
+        let fallback = deterministic_fallback_refined_prompt(input);
+        if fallback.is_empty() {
+            return String::new();
+        }
+
+        let cfg = self.snapshot_config();
+        let Some(api_key) = cfg.api_key.as_deref() else {
+            return fallback;
+        };
+
+        match self
+            .call_refine_prompt_api(&cfg.api_url, api_key, &cfg.model, input)
+            .await
+        {
+            Ok(refined) if !refined.is_empty() => refined,
+            _ => fallback,
+        }
+    }
+
+    async fn call_refine_prompt_api(
+        &self,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+        input: &PromptRefinementInput,
+    ) -> Result<String, ()> {
+        let user_prompt = build_prompt_refinement_user_prompt(input)?;
+        let body = json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": PROMPT_REFINEMENT_SYSTEM_PROMPT },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+
+        let resp = self
+            .client
+            .post(api_url)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?;
+        Ok(content.to_string())
+    }
+}
+
+fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, ()> {
+    let mode_line = match &input.mode {
+        PromptRefinementMode::Dispatch => {
+            "Target mode: Dispatch to the focused Worker. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
+        }
+        PromptRefinementMode::Skill { skill_name } => {
+            format!(
+                "Target mode: Skill prompt for '{skill_name}'. Strip skill invocation framing and keep only the prompt arguments for the skill."
+            )
+        }
+        PromptRefinementMode::InlineWorkerCreate => {
+            "Target mode: Inline Worker creation prompt. Strip Worker setup, creation, and project selection framing and keep only the task instructions for the new Worker.".to_string()
+        }
+    };
+
+    let lines: Vec<String> = input
+        .dialogue
+        .iter()
+        .filter_map(|turn| {
+            let text = turn.text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                let label = match turn.role {
+                    PromptDialogueRole::User => "User",
+                    PromptDialogueRole::Orchestrator => "Orchestrator",
+                };
+                Some(format!("[{label}] {text}"))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return Err(());
+    }
+
+    Ok(format!("{mode_line}\n\nDialogue:\n{}", lines.join("\n")))
 }
 
 fn normalize_api_key(api_key: Option<String>) -> Option<String> {
@@ -461,6 +586,16 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
             }
         }
     }
+}
+
+pub fn deterministic_fallback_refined_prompt(input: &PromptRefinementInput) -> String {
+    input
+        .dialogue
+        .iter()
+        .filter(|turn| turn.role == PromptDialogueRole::User)
+        .flat_map(|turn| turn.text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn compact_text(input: &str, max_chars: usize) -> String {

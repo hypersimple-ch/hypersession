@@ -12,7 +12,8 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::{
-    HarnessConfig, HarnessEvent, OrchestratorHarness, PromptProfile, UltraBriefBilingualProfile,
+    HarnessConfig, HarnessEvent, OrchestratorHarness, OrchestratorHarnessHandle, PromptProfile,
+    UltraBriefBilingualProfile,
 };
 use hypersession_terminal::DiscoveryPaths;
 use hypersession_tools::{Tool, ToolContext, builtin_tool_registry};
@@ -2011,6 +2012,586 @@ async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focu
         backend.presented_worker_ids.lock().unwrap().as_slice(),
         &[worker_id]
     );
+
+    handle.shutdown().await;
+}
+
+async fn spawn_refiner_mock(
+    responses: Vec<(&'static str, String, Duration)>,
+) -> (
+    String,
+    Arc<tokio::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured.clone();
+
+    let handle = tokio::spawn(async move {
+        for (status_line, body, delay) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let headers = &s[..header_end];
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            captured_clone
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/v1/chat/completions"), captured, handle)
+}
+
+fn refiner_ok_body(text: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": { "content": text }
+        }]
+    })
+    .to_string()
+}
+
+fn setup_dispatch_harness(
+    summarizer_url: String,
+    summarizer_key: Option<&str>,
+) -> (
+    Arc<DaemonRuntime>,
+    Arc<Store>,
+    Arc<fake_backend::FakeWorkerBackend>,
+    Arc<FakeRealtimeModel>,
+    Arc<Mutex<FakeModelState>>,
+    OrchestratorHarnessHandle,
+) {
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), summarizer_url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    if let Some(key) = summarizer_key {
+        env.insert("SUMMARIZER_API_KEY".into(), key.into());
+    }
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let worker = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
+    store.upsert_worker(&worker).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    (runtime, store, backend, model, state, handle)
+}
+
+#[tokio::test]
+async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_when_buffer_empty() {
+    let refined = "Refactorise la gestion du backoff dans reconnect.rs sans modifier DEFAULT_IDLE_SLEEP_MS, et ajoute un test unitaire pour le cas zero retry.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let (_runtime, store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Euh dis lui de refactorer le backoff dans reconnect.rs sans casser DEFAULT_IDLE_SLEEP_MS, et ajoute un test pour zero retry.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-ref-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "refactor backoff" }),
+    });
+
+    wait_for("first dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-ref-1")
+    })
+    .await;
+
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].worker_id, "w-nav");
+        assert_eq!(dispatches[0].message, refined);
+    }
+
+    let tool_logs: Vec<String> = store
+        .list_orchestrator_messages(20)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == OrchestratorRole::Tool)
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(tool_logs, vec!["dispatch_to_worker(Nav): ok".to_string()]);
+    assert!(!tool_logs[0].contains("DEFAULT_IDLE_SLEEP_MS"));
+
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("refactorer le backoff"));
+    drop(reqs);
+
+    // Subsequent non-voice dispatch with empty transcript buffer bypasses the refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-text-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "explicit text dispatch" }),
+    });
+
+    wait_for("second dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-text-2")
+    })
+    .await;
+
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 2);
+        assert_eq!(dispatches[1].message, "explicit text dispatch");
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_merges_multiturn_qa_ignores_unsolicited_greeting_and_uses_pending_deltas() {
+    let refined_first = "Migre la table users avec un index unique sur email tout en préservant la compatibilité SQLite.";
+    let refined_second = "Ajoute un test couvrant l'index unique email.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined_first), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined_second), Duration::ZERO),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Unsolicited greeting before any user speech must not enter the buffer.
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Bonjour, je suis prêt.".into(),
+    });
+    // Multi-turn pause + clarifying Q&A exchange.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Euh dis lui de migrer la table users".into(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Avec index unique sur email ?".into(),
+    });
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Oui, et garde la compatibilité SQLite.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-qa-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "migrate users" }),
+    });
+
+    wait_for("first qa dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-qa-1")
+    })
+    .await;
+
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, refined_first);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let (_, body) = reqs[0].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("Bonjour, je suis prêt."), "{user_prompt}");
+        let p1 = user_prompt.find("[User] Euh dis lui de migrer la table users").unwrap();
+        let p2 = user_prompt.find("[Orchestrator] Avec index unique sur email ?").unwrap();
+        let p3 = user_prompt.find("[User] Oui, et garde la compatibilité SQLite.").unwrap();
+        assert!(p1 < p2 && p2 < p3, "turns out of order: {user_prompt}");
+    }
+
+    // Async transcription provider: deltas arrive without UserTranscriptCompleted.
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("u3".into()),
+        delta: "Ajoute ".into(),
+    });
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("u3".into()),
+        delta: "un test sur l'index unique".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-delta-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "add test" }),
+    });
+
+    wait_for("delta dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-delta-2")
+    })
+    .await;
+
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, refined_second);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("migrer la table users"), "{user_prompt}");
+        assert!(user_prompt.contains("[User] Ajoute un test sur l'index unique"), "{user_prompt}");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_and_http_500() {
+    let expected = "Fix backoff in reconnect.rs Yes keep DEFAULT_IDLE_SLEEP_MS.";
+
+    // Case 1: missing Summarizer API key.
+    let (_rt1, _st1, backend1, model1, state1, handle1) =
+        setup_dispatch_harness("http://127.0.0.1:1/v1/chat/completions".into(), None);
+    wait_for("missing-key connect", || {
+        state1.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model1.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "  Fix   backoff\tin reconnect.rs ".into(),
+    });
+    model1.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+    });
+    model1.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Yes keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+    model1.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-nokey".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "short paraphrase" }),
+    });
+    wait_for("missing-key dispatch", || {
+        state1
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-nokey")
+    })
+    .await;
+    assert_eq!(backend1.dispatches.lock().unwrap()[0].message, expected);
+    handle1.shutdown().await;
+
+    // Case 2: HTTP 500 error.
+    let (err_url, _cap, _srv) = spawn_refiner_mock(vec![(
+        "500 Internal Server Error",
+        "{}".into(),
+        Duration::ZERO,
+    )])
+    .await;
+    let (_rt2, _st2, backend2, model2, state2, handle2) =
+        setup_dispatch_harness(err_url, Some("sk-err"));
+    wait_for("http-500 connect", || {
+        state2.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model2.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "  Fix   backoff\tin reconnect.rs ".into(),
+    });
+    model2.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+    });
+    model2.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Yes keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+    model2.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-500".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "short paraphrase" }),
+    });
+    wait_for("http-500 dispatch", || {
+        state2
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-500")
+    })
+    .await;
+    assert_eq!(backend2.dispatches.lock().unwrap()[0].message, expected);
+    handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispatch_buffer() {
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            refiner_ok_body("Refined parser prompt"),
+            Duration::from_millis(200),
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined fuzz prompt"),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined fuzz prompt"),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined delta prefix"),
+            Duration::from_millis(200),
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined delta followup"),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-wm"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Mid-turn completed follow-up while c1 refinement is in flight.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Fix parser edge case".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fix parser" }),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Also add fuzz test".into(),
+    });
+
+    wait_for("c-wm-1 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-1")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[0].message,
+        "Refined parser prompt"
+    );
+
+    // 2. Failed dispatch must NOT clear the buffered follow-up.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-fail".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "MissingWorker", "message": "fuzz" }),
+    });
+    wait_for("c-wm-fail completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-fail")
+    })
+    .await;
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-wm-fail")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+
+    // 3. Retry dispatch to Focus still refines the preserved follow-up speech only.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-retry".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fuzz" }),
+    });
+    wait_for("c-wm-retry completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-retry")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "Refined fuzz prompt"
+    );
+    {
+        let reqs = captured.lock().await;
+        for idx in [1usize, 2usize] {
+            let (_, body) = reqs[idx].split_once("\r\n\r\n").unwrap();
+            let payload: Value = serde_json::from_str(body).unwrap();
+            let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+            assert!(!user_prompt.contains("Fix parser edge case"), "{user_prompt}");
+            assert!(user_prompt.contains("Also add fuzz test"), "{user_prompt}");
+        }
+    }
+
+    // 4. Mid-turn delta appended to the same pending buffer while refinement is in flight.
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("d1".into()),
+        delta: "Fix lexer ".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-d-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fix lexer" }),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("d1".into()),
+        delta: "and add snapshot test".into(),
+    });
+    wait_for("c-d-1 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-d-1")
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-d-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "snapshot" }),
+    });
+    wait_for("c-d-2 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-d-2")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[3].message,
+        "Refined delta followup"
+    );
+    {
+        let reqs = captured.lock().await;
+        let (_, body) = reqs[4].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("Fix lexer"), "{user_prompt}");
+        assert!(user_prompt.contains("and add snapshot test"), "{user_prompt}");
+    }
 
     handle.shutdown().await;
 }

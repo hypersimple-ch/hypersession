@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    ContextUsage, OrchestratorMessage, OrchestratorRole, ToolSpec, TurnBoundaryDecision,
-    VoiceProvider, VoiceState,
+    ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole, PromptDialogueTurn,
+    PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, VoiceProvider,
+    VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
@@ -113,6 +114,145 @@ struct ToolCompletion {
     arguments: Value,
     output: Value,
     cancelled: bool,
+    transcript_watermark: Option<TranscriptWatermark>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranscriptWatermark {
+    last_turn_id: u64,
+    pending_delta_turn_id: Option<u64>,
+    pending_delta_len: usize,
+}
+
+#[derive(Debug)]
+struct TranscriptBuffer {
+    next_turn_id: u64,
+    completed_turns: Vec<(u64, PromptDialogueTurn)>,
+    pending_user_deltas: String,
+    pending_delta_turn_id: Option<u64>,
+}
+
+impl Default for TranscriptBuffer {
+    fn default() -> Self {
+        Self {
+            next_turn_id: 1,
+            completed_turns: Vec::new(),
+            pending_user_deltas: String::new(),
+            pending_delta_turn_id: None,
+        }
+    }
+}
+
+impl TranscriptBuffer {
+    fn alloc_turn_id(&mut self) -> u64 {
+        let id = self.next_turn_id;
+        self.next_turn_id = self.next_turn_id.saturating_add(1);
+        id
+    }
+
+    fn has_user_speech(&self) -> bool {
+        self.completed_turns
+            .iter()
+            .any(|(_, turn)| turn.role == PromptDialogueRole::User)
+            || !self.pending_user_deltas.trim().is_empty()
+    }
+
+    fn push_user_delta(&mut self, delta: &str) {
+        self.pending_user_deltas.push_str(delta);
+        if self.pending_delta_turn_id.is_none() && !self.pending_user_deltas.trim().is_empty() {
+            self.pending_delta_turn_id = Some(self.alloc_turn_id());
+        }
+    }
+
+    fn complete_user_turn(&mut self, transcript: &str) {
+        self.pending_user_deltas.clear();
+        let pending_id = self.pending_delta_turn_id.take();
+        if !transcript.trim().is_empty() {
+            let id = pending_id.unwrap_or_else(|| self.alloc_turn_id());
+            self.completed_turns.push((
+                id,
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: transcript.to_string(),
+                },
+            ));
+        }
+    }
+
+    fn complete_assistant_turn(&mut self, transcript: &str) {
+        if !transcript.trim().is_empty() && self.has_user_speech() {
+            let id = self.alloc_turn_id();
+            self.completed_turns.push((
+                id,
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::Orchestrator,
+                    text: transcript.to_string(),
+                },
+            ));
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<PromptDialogueTurn>, TranscriptWatermark) {
+        let mut turns = Vec::with_capacity(self.completed_turns.len() + 1);
+        let mut last_turn_id = 0u64;
+        for (id, turn) in &self.completed_turns {
+            last_turn_id = last_turn_id.max(*id);
+            turns.push(turn.clone());
+        }
+        let (pending_delta_turn_id, pending_delta_len) =
+            if !self.pending_user_deltas.trim().is_empty() {
+                if let Some(pid) = self.pending_delta_turn_id {
+                    last_turn_id = last_turn_id.max(pid);
+                }
+                turns.push(PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: self.pending_user_deltas.trim().to_string(),
+                });
+                (self.pending_delta_turn_id, self.pending_user_deltas.len())
+            } else {
+                (None, 0)
+            };
+        (
+            turns,
+            TranscriptWatermark {
+                last_turn_id,
+                pending_delta_turn_id,
+                pending_delta_len,
+            },
+        )
+    }
+
+    fn clear_up_to(&mut self, wm: TranscriptWatermark) {
+        self.completed_turns.retain(|(id, _)| *id > wm.last_turn_id);
+        if wm.pending_delta_turn_id.is_some()
+            && self.pending_delta_turn_id == wm.pending_delta_turn_id
+        {
+            if self.pending_user_deltas.len() <= wm.pending_delta_len {
+                self.pending_user_deltas.clear();
+                self.pending_delta_turn_id = None;
+            } else if self.pending_user_deltas.is_char_boundary(wm.pending_delta_len) {
+                let remaining = self.pending_user_deltas[wm.pending_delta_len..]
+                    .trim_start()
+                    .to_string();
+                if remaining.is_empty() {
+                    self.pending_user_deltas.clear();
+                    self.pending_delta_turn_id = None;
+                } else {
+                    self.pending_user_deltas = remaining;
+                    self.pending_delta_turn_id = Some(self.alloc_turn_id());
+                }
+            }
+        }
+        if let Some(first_user_idx) = self
+            .completed_turns
+            .iter()
+            .position(|(_, turn)| turn.role == PromptDialogueRole::User)
+        {
+            self.completed_turns.drain(..first_user_idx);
+        } else {
+            self.completed_turns.clear();
+        }
+    }
 }
 
 /// Consolidated Orchestrator agent loop composing `DaemonRuntime`, `ToolRegistry`,
@@ -142,6 +282,7 @@ pub struct OrchestratorHarness {
     compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
     announced_attention_ids: HashSet<String>,
+    transcript_buffer: TranscriptBuffer,
 }
 
 impl OrchestratorHarness {
@@ -184,6 +325,7 @@ impl OrchestratorHarness {
             compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
             announced_attention_ids: HashSet::new(),
+            transcript_buffer: TranscriptBuffer::default(),
         }
     }
 
@@ -814,6 +956,9 @@ impl OrchestratorHarness {
         }
 
         let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
+        if ok && let Some(wm) = done.transcript_watermark {
+            self.transcript_buffer.clear_up_to(wm);
+        }
         // Single-source OrchestratorRole::Tool SQLite persistence.
         self.persist_message(
             OrchestratorRole::Tool,
@@ -878,6 +1023,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
+                self.transcript_buffer.push_user_delta(&delta);
                 self.runtime.append_streaming_delta(
                     OrchestratorRole::User,
                     item_id.as_deref(),
@@ -889,6 +1035,7 @@ impl OrchestratorHarness {
                 transcript,
             } => {
                 self.mark_active();
+                self.transcript_buffer.complete_user_turn(&transcript);
                 self.runtime
                     .finish_streaming_message(OrchestratorRole::User, item_id.as_deref());
                 if !transcript.trim().is_empty() {
@@ -925,6 +1072,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::AssistantTranscriptCompleted { transcript } => {
                 self.mark_active();
+                self.transcript_buffer.complete_assistant_turn(&transcript);
                 self.runtime
                     .finish_streaming_message(OrchestratorRole::Assistant, None);
                 if !transcript.trim().is_empty() {
@@ -934,11 +1082,19 @@ impl OrchestratorHarness {
             ModelEvent::ToolCallRequested {
                 call_id,
                 name,
-                arguments,
+                mut arguments,
             } => {
                 self.mark_active();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
+                let refinement = if name == "dispatch_to_worker"
+                    && self.transcript_buffer.has_user_speech()
+                {
+                    let (turns, watermark) = self.transcript_buffer.snapshot();
+                    Some((self.runtime.summarizer().clone(), turns, watermark))
+                } else {
+                    None
+                };
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let ctx =
                     ToolContext::new(name.clone(), Some(cancel_rx), Some(progress_tx.clone()));
@@ -949,6 +1105,31 @@ impl OrchestratorHarness {
                 let cancel_rx_check = cancel_tx.subscribe();
                 let task = tokio::spawn(async move {
                     let args_for_log = arguments.clone();
+                    let mut transcript_watermark = None;
+                    if let Some((summarizer, turns, watermark)) = refinement {
+                        let input = PromptRefinementInput {
+                            mode: PromptRefinementMode::Dispatch,
+                            dialogue: turns,
+                        };
+                        let refined = summarizer.refine_prompt(&input).await;
+                        if *cancel_rx_check.borrow() {
+                            let _ = tx.send(ToolCompletion {
+                                call_id: call_id_task,
+                                name: name_task,
+                                arguments: args_for_log,
+                                output: Value::Null,
+                                cancelled: true,
+                                transcript_watermark: None,
+                            });
+                            return;
+                        }
+                        if !refined.trim().is_empty()
+                            && let Some(obj) = arguments.as_object_mut()
+                        {
+                            obj.insert("message".to_string(), Value::String(refined));
+                        }
+                        transcript_watermark = Some(watermark);
+                    }
                     let output = registry.execute(&name_task, arguments, ctx).await;
                     let cancelled = *cancel_rx_check.borrow();
                     let _ = tx.send(ToolCompletion {
@@ -957,6 +1138,7 @@ impl OrchestratorHarness {
                         arguments: args_for_log,
                         output,
                         cancelled,
+                        transcript_watermark,
                     });
                 });
                 self.in_flight_tools.insert(
