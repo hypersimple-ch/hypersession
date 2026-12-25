@@ -149,6 +149,16 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("call_skill"));
     assert!(instructions.contains("pending_question"));
     assert!(instructions.contains("Pass `option`"));
+    assert!(instructions.contains("`browser`"));
+    assert!(instructions.contains("explicit user request or when directly helpful"));
+    assert!(instructions.contains("NEVER call `action: \"close\"` spontaneously"));
+    assert!(instructions.contains("\"Ouvert.\""));
+    assert!(instructions.contains("\"Opened.\""));
+    assert!(instructions.contains("\"Fermé.\""));
+    assert!(instructions.contains("\"Closed.\""));
+    assert!(instructions.contains("\"Caché.\""));
+    assert!(instructions.contains("\"Hidden.\""));
+    assert!(instructions.contains("without reading raw URLs aloud unless asked"));
 
     let mut w_needs = sample_agent("w4", "Db", AgentStatus::NeedsInput, Some("Waiting"));
     w_needs.pending_question = Some(hypersession_core::PendingQuestion {

@@ -6,7 +6,7 @@ pub mod tool;
 
 pub use groups::{
     GROUP_ATTENTION, GROUP_AGENTS_CONTROL, GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
-    builtin_tool_registry, register_builtin_tools,
+    GROUP_BROWSER, builtin_tool_registry, register_builtin_tools,
 };
 pub use registry::ToolRegistry;
 pub use tool::{

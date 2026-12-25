@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod browser;
 pub mod config;
 pub mod frontend;
 pub mod logging;
@@ -13,6 +14,11 @@ pub use attention::{
     agent_priority_rank, attention_reason_for_status, cmp_agents_by_attention_priority,
     default_attention_summary, derive_attention_items, evaluate_turn_boundary,
     format_turn_boundary_prompt, format_turn_boundary_prompt_with_questions, preview_turn_boundary,
+};
+pub use browser::{
+    BROWSER_LIST_MAX_TABS, BrowserBackend, BrowserCloseResult, BrowserError, BrowserFocusResult,
+    BrowserHideResult, BrowserListResult, BrowserOpenRequest, BrowserOpenResult, BrowserTab,
+    DEFAULT_SPECIAL_WORKSPACE, NoopBrowserBackend, normalize_web_tabs, validate_web_url,
 };
 pub use config::{
     AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
