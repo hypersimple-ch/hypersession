@@ -511,6 +511,11 @@ impl TranscriptBuffer {
     }
 }
 
+struct AgentRef {
+    id: String,
+    name: String,
+}
+
 /// Scans streaming assistant transcript deltas across chunk boundaries for
 /// active (non-`Archived`) Agent names using case-insensitive word-boundary matching,
 /// deduplicating consecutive mentions of the same Agent.
@@ -526,15 +531,14 @@ impl VisualFocusFollower {
         c.is_alphanumeric() || c == '_'
     }
 
-    fn push_delta(&mut self, delta: &str, active_agents: &[(String, String)]) -> Vec<String> {
+    fn push_delta(&mut self, delta: &str, active_agents: &[AgentRef]) -> Vec<String> {
         self.rolling.push_str(delta);
         self.scan(active_agents, false)
     }
 
-    fn flush(&mut self, active_agents: &[(String, String)]) -> Vec<String> {
+    fn flush(&mut self, active_agents: &[AgentRef]) -> Vec<String> {
         let matched = self.scan(active_agents, true);
-        self.rolling.clear();
-        self.prev_was_word_char = false;
+        self.reset();
         matched
     }
 
@@ -544,15 +548,15 @@ impl VisualFocusFollower {
         self.last_agent_id = None;
     }
 
-    fn scan(&mut self, active_agents: &[(String, String)], flush: bool) -> Vec<String> {
+    fn scan(&mut self, active_agents: &[AgentRef], flush: bool) -> Vec<String> {
         if self.rolling.is_empty() {
             return Vec::new();
         }
 
         let mut candidates: Vec<(&str, Vec<char>)> = active_agents
             .iter()
-            .filter_map(|(id, name)| {
-                let trimmed = name.trim();
+            .filter_map(|agent| {
+                let trimmed = agent.name.trim();
                 if trimmed.is_empty() {
                     return None;
                 }
@@ -560,7 +564,7 @@ impl VisualFocusFollower {
                 if chars.is_empty() {
                     None
                 } else {
-                    Some((id.as_str(), chars))
+                    Some((agent.id.as_str(), chars))
                 }
             })
             .collect();
@@ -979,14 +983,17 @@ impl OrchestratorHarness {
         self.visual_focus_follower.reset();
     }
 
-    fn active_agents_for_visual_focus(&self) -> Vec<(String, String)> {
+    fn active_agents_for_visual_focus(&self) -> Vec<AgentRef> {
         self.runtime
             .store()
             .list_agents(false)
             .unwrap_or_default()
             .into_iter()
             .filter(|a| a.status != AgentStatus::Archived)
-            .map(|a| (a.id, a.name))
+            .map(|a| AgentRef {
+                id: a.id,
+                name: a.name,
+            })
             .collect()
     }
 

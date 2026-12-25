@@ -4855,6 +4855,62 @@ async fn harness_visual_focus_enforces_word_boundaries_longest_match_and_end_flu
 }
 
 #[tokio::test]
+async fn harness_visual_focus_switches_again_when_next_turn_repeats_same_agent() {
+    let (runtime, store, backend) = test_runtime_with_fake_backend();
+    let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
+    a1.pid = 2111;
+    store.upsert_agent(&a1).unwrap();
+
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "On commence avec Alpha.".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "On commence avec Alpha.".to_string(),
+    });
+    wait_for("first turn presents Alpha", || {
+        *backend.presented_agent_ids.lock().unwrap() == vec!["a1".to_string()]
+    })
+    .await;
+
+    // Next consecutive assistant turn starts by naming the same Agent again;
+    // flush() must have reset last_agent_id so visual focus switches again.
+    model.emit(ModelEvent::AssistantTranscriptDelta {
+        delta: "Alpha attend toujours ta réponse.".to_string(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Alpha attend toujours ta réponse.".to_string(),
+    });
+    wait_for("second turn presents Alpha again", || {
+        *backend.presented_agent_ids.lock().unwrap() == vec!["a1".to_string(), "a1".to_string()]
+    })
+    .await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn harness_delays_visual_focus_switch_by_remaining_playback_buffer() {
     let (runtime, store, backend) = test_runtime_with_fake_backend();
     let mut a1 = sample_agent("a1", "Alpha", AgentStatus::Completed);
