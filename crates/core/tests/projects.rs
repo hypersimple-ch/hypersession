@@ -1,4 +1,24 @@
-use hypersession_core::projects::{ProjectResolveError, discover_projects, resolve_project};
+use hypersession_core::projects::{ProjectResolveError, discover_projects, project_name, resolve_project};
+
+#[test]
+fn project_name_handles_sibling_main_layout_and_regular_dirs() {
+    assert_eq!(
+        project_name(std::path::Path::new(
+            "/home/user/Codes/hypersession/hypersession-main"
+        )),
+        "hypersession"
+    );
+    assert_eq!(
+        project_name(std::path::Path::new(
+            "/home/user/Codes/other/hypersession-main"
+        )),
+        "hypersession-main"
+    );
+    assert_eq!(
+        project_name(std::path::Path::new("/home/user/Codes/cao-voice")),
+        "cao-voice"
+    );
+}
 
 fn make_git_repo(path: &std::path::Path) {
     std::fs::create_dir_all(path.join(".git")).unwrap();

@@ -53,7 +53,7 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn project_name(path: &Path) -> String {
+pub fn project_name(path: &Path) -> String {
     let dir_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

@@ -459,6 +459,11 @@ impl GeminiLiveSession {
             }
 
             if sc.get("interrupted").and_then(Value::as_bool) == Some(true) {
+                debug!(
+                    provider = "gemini",
+                    assistant_buf_len = self.assistant_transcript_buf.len(),
+                    "gemini live interrupted"
+                );
                 self.flush_assistant_transcript(&mut out);
                 out.push(ModelEvent::SpeechStarted);
             }
@@ -498,10 +503,18 @@ impl GeminiLiveSession {
             }
 
             if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
-                self.flush_user_transcript(&mut out);
-                self.flush_assistant_transcript(&mut out);
                 let in_progress = sc.get("interactionStatus").and_then(Value::as_str)
                     == Some("IN_PROGRESS");
+                debug!(
+                    provider = "gemini",
+                    in_progress,
+                    in_flight_tool_calls = self.in_flight_tool_calls,
+                    user_buf_len = self.user_transcript_buf.len(),
+                    assistant_buf_len = self.assistant_transcript_buf.len(),
+                    "gemini live turnComplete"
+                );
+                self.flush_user_transcript(&mut out);
+                self.flush_assistant_transcript(&mut out);
                 if !in_progress && self.in_flight_tool_calls == 0 {
                     out.push(ModelEvent::TurnBoundary {
                         provider: VoiceProvider::Gemini,
@@ -530,6 +543,13 @@ impl GeminiLiveSession {
                     .to_string();
                 let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 self.in_flight_tool_calls += 1;
+                info!(
+                    provider = "gemini",
+                    call_id = %call_id,
+                    tool = %name,
+                    in_flight = self.in_flight_tool_calls,
+                    "gemini live tool call received"
+                );
                 out.push(ModelEvent::ToolCallRequested {
                     call_id,
                     name,
@@ -629,6 +649,12 @@ impl RealtimeSession for GeminiLiveSession {
         output: &Value,
     ) -> Result<(), VoiceError> {
         self.in_flight_tool_calls = self.in_flight_tool_calls.saturating_sub(1);
+        debug!(
+            provider = "gemini",
+            call_id,
+            tool = tool_name,
+            "sending gemini live toolResponse"
+        );
         let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
         let response_obj = match output {
             Value::Object(_) => output.clone(),

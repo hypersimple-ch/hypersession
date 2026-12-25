@@ -12,7 +12,7 @@ pub use attention::{
 };
 pub use config::{
     AppConfig, ConfigError, DEFAULT_AGENT_CLI, default_db_path, default_socket_path,
-    expand_tilde, legacy_dotenv_paths,
+    expand_tilde, legacy_dotenv_paths, log_path_for_db,
 };
 pub use frontend::{
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,
@@ -20,7 +20,7 @@ pub use frontend::{
 };
 pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
-    resolve_project,
+    project_name, resolve_project,
 };
 pub use store::{Store, StoreError};
 pub use summarizer::{

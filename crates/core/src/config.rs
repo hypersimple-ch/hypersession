@@ -642,6 +642,15 @@ pub fn default_db_path(xdg_state_home: Option<&str>, home: Option<&str>) -> Path
         .join("hypersession.db")
 }
 
+/// Derives the TUI log file path alongside the SQLite database file
+/// (`<db_dir>/hypersession.log`, falling back to `hypersession.log`).
+pub fn log_path_for_db(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("hypersession.log"),
+        _ => PathBuf::from("hypersession.log"),
+    }
+}
+
 /// Resolves the default Unix control socket path:
 /// `$XDG_RUNTIME_DIR/hypersession.sock`, falling back to `/tmp/hypersession-$UID.sock`.
 pub fn default_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {

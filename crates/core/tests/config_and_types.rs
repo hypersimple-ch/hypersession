@@ -473,3 +473,22 @@ fn legacy_openai_summarizer_model_only_applies_to_openai_endpoint() {
     assert_eq!(cfg_no_keys.summarizer_model, DEFAULT_SUMMARIZER_MODEL);
     assert_eq!(cfg_no_keys.summarizer_api_key, None);
 }
+
+#[test]
+fn log_path_for_db_places_hypersession_log_alongside_db() {
+    use hypersession_core::log_path_for_db;
+    use std::path::Path;
+
+    assert_eq!(
+        log_path_for_db(Path::new("/home/daap/.local/state/hypersession/hypersession.db")),
+        Path::new("/home/daap/.local/state/hypersession/hypersession.log")
+    );
+    assert_eq!(
+        log_path_for_db(Path::new("/tmp/custom/hs.db")),
+        Path::new("/tmp/custom/hypersession.log")
+    );
+    assert_eq!(
+        log_path_for_db(Path::new("hypersession.db")),
+        Path::new("hypersession.log")
+    );
+}

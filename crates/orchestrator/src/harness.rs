@@ -1188,6 +1188,13 @@ impl OrchestratorHarness {
             self.transcript_buffer.clear_up_to(wm);
         }
         // Single-source OrchestratorRole::Tool SQLite persistence.
+        info!(
+            call_id = %done.call_id,
+            tool = %done.name,
+            ok,
+            summary = %log_text,
+            "orchestrator tool call completed"
+        );
         self.persist_message(
             OrchestratorRole::Tool,
             &log_text,
@@ -1313,6 +1320,8 @@ impl OrchestratorHarness {
                 name,
                 mut arguments,
             } => {
+                info!(call_id = %call_id, tool = %name, "orchestrator tool call requested");
+                debug!(call_id = %call_id, tool = %name, args = %arguments, "orchestrator tool call arguments");
                 self.mark_active();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);

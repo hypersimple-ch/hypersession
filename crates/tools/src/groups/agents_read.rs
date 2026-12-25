@@ -81,7 +81,7 @@ impl Tool for ListProjectsTool {
         ToolSpec {
             name: "list_projects".to_string(),
             group: GROUP_AGENTS_READ.to_string(),
-            description: "List configured local git repos available for spawning Agents."
+            description: "List configured local git repos available for spawning Agents. Do NOT call this before create_agent when the user already named a project (create_agent resolves project names directly); only call when the user asks what projects exist or after create_agent fails to resolve a project."
                 .to_string(),
             parameters: json!({
                 "type": "object",

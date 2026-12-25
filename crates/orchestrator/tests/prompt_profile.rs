@@ -94,6 +94,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
         history_summary: None,
         history_text: Some(history),
         resumed_from_sleep: true,
+        recent_projects: Vec::new(),
     };
 
     let instructions = profile.build_instructions(&ctx);
@@ -392,4 +393,83 @@ async fn compact_orchestrator_history_thresholds_cursor_and_resume_prompt_render
 
     // Only 6 post-cursor messages remain, so re-running compaction is a no-op.
     assert!(!compact_orchestrator_history(&store, &summarizer).await.unwrap());
+}
+
+#[test]
+fn ultra_brief_profile_renders_recent_projects_as_partial_list_only_when_present() {
+    let profile = UltraBriefBilingualProfile;
+
+    let empty_ctx = PromptContext::default();
+    let empty_instructions = profile.build_instructions(&empty_ctx);
+    assert!(
+        !empty_instructions.contains("Recent projects"),
+        "Recent projects section must be omitted when empty"
+    );
+
+    let ctx = PromptContext {
+        recent_projects: vec!["hypersession".into(), "gaia".into()],
+        ..Default::default()
+    };
+    let instructions = profile.build_instructions(&ctx);
+    assert!(
+        instructions.contains("Recent projects (partial list, last 2 used; other projects still exist and can be passed directly to `create_agent` or discovered via `list_projects`): hypersession, gaia"),
+        "unexpected Recent projects section in:\n{instructions}"
+    );
+}
+
+#[test]
+fn build_session_config_populates_up_to_five_existing_recent_projects_deduped_and_canonicalized() {
+    use hypersession_orchestrator::MAX_RECENT_PROJECTS;
+
+    assert_eq!(MAX_RECENT_PROJECTS, 5);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+
+    // Real directories (including a <name>/<name>-main layout).
+    let hs_main = base.join("hypersession").join("hypersession-main");
+    let gaia = base.join("gaia");
+    let alpha = base.join("alpha");
+    let beta = base.join("beta");
+    let gamma = base.join("gamma");
+    let delta = base.join("delta");
+    for dir in [&hs_main, &gaia, &alpha, &beta, &gamma, &delta] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let deleted = base.join("deleted-repo");
+
+    let store = Store::open_in_memory().unwrap();
+    let entries: Vec<(&str, u32, PathBuf, AgentStatus, &str)> = vec![
+        // Oldest valid project (should be evicted by the 5 more recent valid projects).
+        ("a0", 100, delta.clone(), AgentStatus::Archived, "2026-12-24T01:00:00Z"),
+        ("a1", 101, gamma.clone(), AgentStatus::Archived, "2026-12-24T02:00:00Z"),
+        ("a2", 102, beta.clone(), AgentStatus::Archived, "2026-12-24T03:00:00Z"),
+        ("a3", 103, alpha.clone(), AgentStatus::Archived, "2026-12-24T04:00:00Z"),
+        // Duplicate entry for gaia (older).
+        ("a4", 104, gaia.clone(), AgentStatus::Archived, "2026-12-24T05:00:00Z"),
+        ("a5", 105, hs_main.clone(), AgentStatus::Running, "2026-12-24T06:00:00Z"),
+        // Newer duplicate entry for gaia (must promote gaia without duplicating).
+        ("a6", 106, gaia.clone(), AgentStatus::Idle, "2026-12-24T07:00:00Z"),
+        // Newest entry points to a deleted directory (must be skipped).
+        ("a7", 107, deleted, AgentStatus::Archived, "2026-12-24T08:00:00Z"),
+    ];
+    for (id, pid, repo_path, status, ts) in entries {
+        let mut agent = sample_agent(id, id, status, None);
+        agent.pid = pid;
+        agent.repo_path = repo_path;
+        agent.created_at = ts.into();
+        agent.updated_at = ts.into();
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    let cfg = build_session_config(&UltraBriefBilingualProfile, &store, vec![], false);
+    assert!(
+        cfg.instructions.contains(
+            "Recent projects (partial list, last 5 used; other projects still exist and can be passed directly to `create_agent` or discovered via `list_projects`): gaia, hypersession, alpha, beta, gamma"
+        ),
+        "unexpected instructions:\n{}",
+        cfg.instructions
+    );
+    assert!(!cfg.instructions.contains("deleted-repo"));
+    assert!(!cfg.instructions.contains("delta"));
 }

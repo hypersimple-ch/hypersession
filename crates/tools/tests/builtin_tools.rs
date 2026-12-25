@@ -335,7 +335,25 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         assert_eq!(group_of.get(name).map(String::as_str), Some(grp), "{name}");
     }
 
-    // 1. list_projects
+    // 1. list_projects (schema description discourages calling it before create_agent)
+    let list_projects_spec = active_specs
+        .iter()
+        .find(|s| s.name == "list_projects")
+        .expect("list_projects spec");
+    assert!(
+        list_projects_spec
+            .description
+            .contains("Do NOT call this before create_agent"),
+        "unexpected list_projects description: {}",
+        list_projects_spec.description
+    );
+    assert!(
+        list_projects_spec
+            .description
+            .contains("after create_agent fails"),
+        "unexpected list_projects description: {}",
+        list_projects_spec.description
+    );
     let r = registry
         .execute("list_projects", json!({}), ToolContext::default())
         .await;

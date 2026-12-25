@@ -1,3 +1,5 @@
+mod logging;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -8,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, RuntimeFrontend, Store, VoiceProvider, default_db_path,
-    default_socket_path, legacy_dotenv_paths,
+    default_socket_path, legacy_dotenv_paths, log_path_for_db,
 };
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
@@ -127,9 +129,9 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     if cli.headless || cli.command.is_some() {
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_writer(io::stderr)
@@ -185,6 +187,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     std::env::var("HOME").ok().as_deref(),
                 )
             });
+            if !cli.headless {
+                let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+                let log_path = log_path_for_db(&db_path);
+                logging::init_tui_file_logging(&log_path, env_filter);
+            }
             run_daemon(db_path, socket_path, cli.headless).await
         }
     }

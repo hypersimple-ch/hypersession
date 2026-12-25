@@ -10,8 +10,8 @@ pub use harness::{
 };
 pub use prompt::{
     COMPACT_KEEP_RECENT_ENTRIES, COMPACT_MIN_UNCOMPACTED_CHARS, COMPACT_MIN_UNCOMPACTED_ENTRIES,
-    DEFAULT_HISTORY_CHAR_BUDGET, MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_CHARS, PromptContext,
-    PromptProfile, UltraBriefBilingualProfile, build_orchestrator_instructions,
+    DEFAULT_HISTORY_CHAR_BUDGET, MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_CHARS, MAX_RECENT_PROJECTS,
+    PromptContext, PromptProfile, UltraBriefBilingualProfile, build_orchestrator_instructions,
     build_session_config, compact_orchestrator_history, format_conversation_history,
     format_conversation_history_with_agents,
 };

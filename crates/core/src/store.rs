@@ -275,6 +275,31 @@ impl Store {
         Ok(out)
     }
 
+    /// Returns up to `limit` distinct non-empty `repo_path` values from the `agents`
+    /// table (including archived Agents), ordered by most recent `updated_at` descending.
+    pub fn list_recent_project_paths(&self, limit: usize) -> Result<Vec<PathBuf>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT repo_path
+            FROM agents
+            WHERE TRIM(repo_path) != ''
+            GROUP BY repo_path
+            ORDER BY MAX(updated_at) DESC, MAX(created_at) DESC, repo_path ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(PathBuf::from(row?));
+        }
+        Ok(paths)
+    }
+
     pub fn get_focus(&self) -> Result<Option<String>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let val: Option<String> = conn

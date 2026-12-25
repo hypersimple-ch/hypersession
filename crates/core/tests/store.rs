@@ -490,3 +490,63 @@ fn store_persists_orchestrator_history_summary_cursor_and_messages_since() {
         vec!["m5"]
     );
 }
+
+#[test]
+fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
+    let store = Store::open_in_memory().unwrap();
+
+    // Limit 0 returns empty immediately.
+    assert_eq!(store.list_recent_project_paths(0).unwrap(), Vec::<PathBuf>::new());
+
+    let mut a1 = sample_agent("a1", AgentCli::Agy, 101, Some(1));
+    a1.repo_path = PathBuf::from("/tmp/proj-alpha");
+    a1.status = AgentStatus::Archived;
+    a1.created_at = "2026-12-24T01:00:00Z".into();
+    a1.updated_at = "2026-12-24T01:00:00Z".into();
+
+    let mut a2 = sample_agent("a2", AgentCli::Agy, 102, Some(2));
+    a2.repo_path = PathBuf::from("/tmp/proj-beta");
+    a2.status = AgentStatus::Running;
+    a2.created_at = "2026-12-24T02:00:00Z".into();
+    a2.updated_at = "2026-12-24T02:00:00Z".into();
+
+    // Newer archived agent on alpha promotes alpha above beta.
+    let mut a3 = sample_agent("a3", AgentCli::Omp, 103, Some(3));
+    a3.repo_path = PathBuf::from("/tmp/proj-alpha");
+    a3.status = AgentStatus::Archived;
+    a3.created_at = "2026-12-24T03:00:00Z".into();
+    a3.updated_at = "2026-12-24T03:00:00Z".into();
+
+    let mut a4 = sample_agent("a4", AgentCli::Agy, 104, Some(4));
+    a4.repo_path = PathBuf::from("/tmp/proj-gamma");
+    a4.status = AgentStatus::Idle;
+    a4.created_at = "2026-12-24T04:00:00Z".into();
+    a4.updated_at = "2026-12-24T04:00:00Z".into();
+
+    // Empty / whitespace repo_path must be ignored.
+    let mut a5 = sample_agent("a5", AgentCli::Agy, 105, Some(5));
+    a5.repo_path = PathBuf::from("   ");
+    a5.created_at = "2026-12-24T05:00:00Z".into();
+    a5.updated_at = "2026-12-24T05:00:00Z".into();
+
+    for a in [&a1, &a2, &a3, &a4, &a5] {
+        store.upsert_agent(a).unwrap();
+    }
+
+    assert_eq!(store.list_recent_project_paths(0).unwrap(), Vec::<PathBuf>::new());
+    assert_eq!(
+        store.list_recent_project_paths(10).unwrap(),
+        vec![
+            PathBuf::from("/tmp/proj-gamma"),
+            PathBuf::from("/tmp/proj-alpha"),
+            PathBuf::from("/tmp/proj-beta"),
+        ]
+    );
+    assert_eq!(
+        store.list_recent_project_paths(2).unwrap(),
+        vec![
+            PathBuf::from("/tmp/proj-gamma"),
+            PathBuf::from("/tmp/proj-alpha"),
+        ]
+    );
+}
