@@ -27,6 +27,136 @@ pub const DEFAULT_SUMMARIZER_MODEL: &str = "gemini-3.5-flash-lite";
 pub const OPENAI_FALLBACK_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const OPENAI_FALLBACK_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
 pub const DEFAULT_AGENT_CLI: AgentCli = AgentCli::Omp;
+pub const DEFAULT_TUI_FOCUS_SHORTCUT: &str = "super+section";
+
+/// Parsed, validated, and canonically formatted keyboard shortcut chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub modifiers: Vec<String>,
+    pub key: String,
+}
+
+impl ShortcutSpec {
+    /// Canonical lowercase `+`-joined format (e.g. `"super+section"`, `"ctrl+shift+h"`, `"home"`).
+    pub fn canonical(&self) -> String {
+        if self.modifiers.is_empty() {
+            self.key.clone()
+        } else {
+            format!("{}+{}", self.modifiers.join("+"), self.key)
+        }
+    }
+
+    /// Kitty `map` key chord (identical to canonical form).
+    pub fn kitty_chord(&self) -> String {
+        self.canonical()
+    }
+
+    /// Hyprland `(mods, key)` pair suitable for `bind("<mods>", "<key>", ...)`.
+    pub fn hyprland_mods_and_key(&self) -> (String, String) {
+        let mods = self
+            .modifiers
+            .iter()
+            .map(|m| m.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let key = if self.key.len() == 1 && self.key.as_bytes()[0].is_ascii_alphabetic() {
+            self.key.to_ascii_uppercase()
+        } else {
+            match self.key.as_str() {
+                "home" => "Home".to_string(),
+                "tab" => "Tab".to_string(),
+                "escape" => "Escape".to_string(),
+                "space" => "Space".to_string(),
+                other => other.to_string(),
+            }
+        };
+        (mods, key)
+    }
+
+    /// Sway/i3 `bindsym` key chord (e.g. `"$mod+section"`, `"$mod+Shift+h"`).
+    pub fn sway_chord(&self) -> String {
+        let mut parts: Vec<String> = self
+            .modifiers
+            .iter()
+            .map(|m| match m.as_str() {
+                "super" => "$mod".to_string(),
+                "ctrl" => "Ctrl".to_string(),
+                "alt" => "Mod1".to_string(),
+                "shift" => "Shift".to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        parts.push(self.key.clone());
+        parts.join("+")
+    }
+}
+
+fn is_forbidden_shortcut_char(c: char) -> bool {
+    c.is_control() || matches!(c, '"' | '\'' | '`' | ';' | '\\')
+}
+
+/// Parses and validates a keyboard shortcut string such as `"super+section"`,
+/// `"super+§"`, `"SUPER + Shift + H"`, or `"home"`.
+pub fn parse_shortcut(raw: &str) -> Result<ShortcutSpec, String> {
+    if raw.chars().any(is_forbidden_shortcut_char) {
+        return Err(format!("shortcut contains invalid characters: '{raw}'"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("shortcut cannot be empty".to_string());
+    }
+
+    let tokens: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return Err(format!("invalid shortcut syntax: '{trimmed}'"));
+    }
+    if tokens.iter().any(|t| t.chars().any(char::is_whitespace)) {
+        return Err(format!("shortcut token cannot contain whitespace: '{trimmed}'"));
+    }
+
+    let key_token = tokens[tokens.len() - 1];
+    let mut has_super = false;
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+
+    for mod_tok in &tokens[..tokens.len() - 1] {
+        match mod_tok.to_ascii_lowercase().as_str() {
+            "super" | "meta" | "mod" => has_super = true,
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" => has_alt = true,
+            "shift" => has_shift = true,
+            other => {
+                return Err(format!("unknown shortcut modifier '{other}' in '{trimmed}'"));
+            }
+        }
+    }
+
+    let key_lower = key_token.to_lowercase();
+    let key = match key_lower.as_str() {
+        "§" | "section" => "section".to_string(),
+        "super" | "meta" | "mod" | "ctrl" | "control" | "alt" | "shift" => {
+            return Err(format!("shortcut must include a non-modifier key: '{trimmed}'"));
+        }
+        other => other.to_string(),
+    };
+
+    let mut modifiers = Vec::new();
+    if has_super {
+        modifiers.push("super".to_string());
+    }
+    if has_ctrl {
+        modifiers.push("ctrl".to_string());
+    }
+    if has_alt {
+        modifiers.push("alt".to_string());
+    }
+    if has_shift {
+        modifiers.push("shift".to_string());
+    }
+
+    Ok(ShortcutSpec { modifiers, key })
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -34,6 +164,8 @@ pub enum ConfigError {
     InvalidVoiceProvider(String),
     #[error("invalid DEFAULT_AGENT_CLI value '{0}' (expected 'omp' or 'agy')")]
     InvalidAgentCli(String),
+    #[error("invalid TUI_FOCUS_SHORTCUT value: {0}")]
+    InvalidShortcut(String),
     #[error("invalid numeric value for {key}: '{value}'")]
     InvalidNumber { key: &'static str, value: String },
     #[error("failed to read dotenv file {path}: {source}")]
@@ -73,6 +205,7 @@ pub struct AppConfig {
     pub project_roots: Vec<PathBuf>,
     pub default_agent_cli: AgentCli,
     pub default_agent_model: Option<String>,
+    pub tui_focus_shortcut: String,
 }
 
 /// Return `$XDG_CONFIG_HOME/hypersession/.env` (fallback `~/.config/hypersession/.env`).
@@ -209,6 +342,12 @@ impl AppConfig {
             None => DEFAULT_AGENT_CLI,
         };
         let default_agent_model = get("DEFAULT_AGENT_MODEL");
+        let tui_focus_shortcut = match get("TUI_FOCUS_SHORTCUT") {
+            Some(raw) => parse_shortcut(&raw)
+                .map_err(ConfigError::InvalidShortcut)?
+                .canonical(),
+            None => DEFAULT_TUI_FOCUS_SHORTCUT.to_string(),
+        };
         let gemini_custom_vocabulary = get("GEMINI_CUSTOM_VOCABULARY")
             .map(|raw| parse_custom_vocabulary(&raw))
             .unwrap_or_default();
@@ -269,6 +408,7 @@ impl AppConfig {
             project_roots,
             default_agent_cli,
             default_agent_model,
+            tui_focus_shortcut,
         })
     }
 
@@ -302,6 +442,7 @@ impl AppConfig {
             project_roots: vec![expand_tilde("~/Codes")],
             default_agent_cli: DEFAULT_AGENT_CLI,
             default_agent_model: None,
+            tui_focus_shortcut: DEFAULT_TUI_FOCUS_SHORTCUT.to_string(),
         }
     }
 
@@ -384,6 +525,7 @@ impl AppConfig {
                 Some(self.default_agent_cli.as_str().to_string()),
             ),
             ("default_agent_model", clean(&self.default_agent_model)),
+            ("tui_focus_shortcut", Some(self.tui_focus_shortcut.clone())),
         ]
     }
 
@@ -510,6 +652,11 @@ impl AppConfig {
         }
         if entries.contains_key("default_agent_model") {
             cfg.default_agent_model = opt("default_agent_model");
+        }
+        if let Some(raw) = opt("tui_focus_shortcut") {
+            cfg.tui_focus_shortcut = parse_shortcut(&raw)
+                .map_err(ConfigError::InvalidShortcut)?
+                .canonical();
         }
 
         Ok(cfg)

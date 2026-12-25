@@ -12,8 +12,9 @@ pub use attention::{
     format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
 pub use config::{
-    AppConfig, ConfigError, DEFAULT_AGENT_CLI, default_db_path, default_socket_path,
-    expand_tilde, legacy_dotenv_paths, log_path_for_db,
+    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
+    default_db_path, default_socket_path, expand_tilde, legacy_dotenv_paths, log_path_for_db,
+    parse_shortcut,
 };
 pub use frontend::{
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,

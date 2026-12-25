@@ -121,6 +121,24 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     let sp = run_ctl(&sock, &["switch-provider"]);
     assert_eq!(sp["status"]["provider"], "openai");
 
+    let ft = isolated_command(&bin_path())
+        .arg("--socket")
+        .arg(&sock)
+        .arg("ctl")
+        .arg("focus-tui")
+        .output()
+        .expect("failed to invoke hypersession ctl focus-tui");
+    assert!(!ft.status.success(), "focus-tui should fail in headless mode");
+    let ft_json: serde_json::Value =
+        serde_json::from_slice(&ft.stdout).expect("focus-tui stdout should be valid JSON");
+    assert!(
+        ft_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("headless"),
+        "expected headless error, got: {ft_json}"
+    );
+
     // 4. SIGTERM removes socket cleanly.
     kill_and_wait(child, "-TERM");
     assert!(!sock.exists(), "socket should be removed on SIGTERM");

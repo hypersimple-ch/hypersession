@@ -581,6 +581,7 @@ pub enum CtlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<VoiceProvider>,
     },
+    FocusTui,
     Status,
     AgentEvent {
         event: AgentEvent,

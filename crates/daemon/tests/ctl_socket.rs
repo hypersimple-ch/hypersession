@@ -204,3 +204,39 @@ async fn ctl_server_refuses_live_instance_and_recovers_stale_socket() {
     recovered.shutdown().await;
     assert!(!sock.exists());
 }
+
+#[tokio::test]
+async fn ctl_focus_tui_errors_in_headless_mode_and_succeeds_with_tui_target() {
+    use hypersession_terminal::TuiWindowTarget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+
+    let server = start_ctl_server(sock.clone(), runtime.clone()).await.unwrap();
+
+    // Headless mode (no tui_window registered) returns clear error.
+    let err_resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    match err_resp {
+        CtlResponse::Err { error } => assert!(error.contains("headless"), "unexpected error: {error}"),
+        other => panic!("expected Err, got {other:?}"),
+    }
+
+    // With a TuiWindowTarget registered, FocusTui invokes backend.focus_tui (default no-op backend in unit tests? KittyAgentBackend tries socket).
+    // Test via a tiny stub backend would require support module; verify that once registered we hit the backend instead of headless error.
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some("unix:/tmp/nonexistent-hypersession-test-kitty".to_string()),
+        kitty_window_id: Some(12345),
+        kitty_pid: None,
+    }));
+    let backend_resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    match backend_resp {
+        CtlResponse::Err { error } => assert!(!error.contains("headless"), "should have dispatched to backend, got: {error}"),
+        CtlResponse::Ok { message, .. } => assert_eq!(message.as_deref(), Some("tui_focused")),
+    }
+
+    server.shutdown().await;
+}

@@ -757,13 +757,20 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     let mut state = TuiState::default();
     state.settings = Some(SettingsState::new(cfg));
 
-    let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(110, 46)).unwrap();
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
     let rendered = buffer_text(&terminal);
 
-    for section in ["Agent Defaults", "Projects", "Voice", "Summarizer", "API Keys"] {
+    for section in [
+        "Agent Defaults",
+        "Shortcuts",
+        "Projects",
+        "Voice",
+        "Summarizer",
+        "API Keys",
+    ] {
         assert!(
             rendered.contains(section),
             "missing section '{section}':\n{rendered}"
@@ -773,6 +780,7 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     for key in [
         "default_agent_cli",
         "default_agent_model",
+        "tui_focus_shortcut",
         "project_roots",
         "voice_provider",
         "voice_speed",
@@ -1405,4 +1413,50 @@ fn tui_agents_pane_shows_session_name_hides_cli_and_dims_branch() {
         }
     }
     assert!(found_dark_gray, "branch [feat/auth] should be styled Color::DarkGray");
+}
+
+#[test]
+fn settings_tui_focus_shortcut_cycles_presets_normalizes_and_rejects_invalid() {
+    let cfg = AppConfig::defaults(
+        PathBuf::from("/tmp/sc.db"),
+        PathBuf::from("/tmp/sc.sock"),
+    );
+    let mut state = SettingsState::new(cfg);
+    assert_eq!(state.config.tui_focus_shortcut, "super+section");
+
+    while state.selected_field() != SettingsField::TuiFocusShortcut {
+        state.move_down();
+    }
+
+    // Cycle presets with Right/Left.
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(state.config.tui_focus_shortcut, "super+home");
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(state.config.tui_focus_shortcut, "super+section");
+
+    // Inline edit normalizes "super+§" to "super+section".
+    state.editing = Some("SUPER + §".to_string());
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(state.config.tui_focus_shortcut, "super+section");
+    assert_eq!(state.error, None);
+
+    // Invalid shortcut keeps editing open and shows an inline error.
+    state.editing = Some("bogus+key".to_string());
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.editing.is_some());
+    assert!(state.error.as_deref().unwrap_or("").contains("unknown shortcut modifier"));
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.editing.is_none());
+
+    // Valid custom shortcut saves cleanly.
+    state.editing = Some("alt+h".to_string());
+    let _ = handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(state.config.tui_focus_shortcut, "alt+h");
+    match handle_settings_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+        SettingsKeyOutcome::Save(saved, notice) => {
+            assert_eq!(saved.tui_focus_shortcut, "alt+h");
+            assert!(notice.contains("Settings saved"));
+        }
+        other => panic!("expected Save, got {other:?}"),
+    }
 }

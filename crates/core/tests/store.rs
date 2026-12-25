@@ -234,6 +234,7 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
         project_roots: vec![PathBuf::from("/tmp/root-a"), PathBuf::from("/tmp/root-b")],
         default_agent_cli: AgentCli::Agy,
         default_agent_model: Some("gemini-4-neon-high".into()),
+        tui_focus_shortcut: "super+home".into(),
     };
 
     store.save_settings(&cfg).unwrap();

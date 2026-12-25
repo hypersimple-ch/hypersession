@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::config::{
-    MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots,
+    MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots, parse_shortcut,
 };
 use hypersession_core::{AppConfig, AgentCli};
 use ratatui::Frame;
@@ -23,9 +23,19 @@ pub const DEFAULT_AGENT_MODEL_PRESETS: &[&str] = &[
     "anthropic/claude-opus-5-5",
 ];
 
+/// Preset values cycled with `Left`/`Right` on `SettingsField::TuiFocusShortcut`.
+pub const TUI_FOCUS_SHORTCUT_PRESETS: &[&str] = &[
+    "super+section",
+    "super+home",
+    "alt+h",
+    "ctrl+shift+h",
+    "home",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     AgentDefaults,
+    Shortcuts,
     Projects,
     Voice,
     Summarizer,
@@ -36,6 +46,7 @@ impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
             Self::AgentDefaults => "Agent Defaults",
+            Self::Shortcuts => "Shortcuts",
             Self::Projects => "Projects",
             Self::Voice => "Voice",
             Self::Summarizer => "Summarizer",
@@ -48,6 +59,7 @@ impl SettingsSection {
 pub enum SettingsField {
     DefaultAgentCli,
     DefaultAgentModel,
+    TuiFocusShortcut,
     ProjectRoots,
     VoiceProvider,
     VoiceSpeed,
@@ -76,6 +88,7 @@ impl SettingsField {
     pub const ALL: &'static [SettingsField] = &[
         Self::DefaultAgentCli,
         Self::DefaultAgentModel,
+        Self::TuiFocusShortcut,
         Self::ProjectRoots,
         Self::VoiceProvider,
         Self::VoiceSpeed,
@@ -103,6 +116,7 @@ impl SettingsField {
     pub fn section(self) -> SettingsSection {
         match self {
             Self::DefaultAgentCli | Self::DefaultAgentModel => SettingsSection::AgentDefaults,
+            Self::TuiFocusShortcut => SettingsSection::Shortcuts,
             Self::ProjectRoots => SettingsSection::Projects,
             Self::VoiceProvider
             | Self::VoiceSpeed
@@ -131,6 +145,7 @@ impl SettingsField {
         match self {
             Self::DefaultAgentCli => "default_agent_cli",
             Self::DefaultAgentModel => "default_agent_model",
+            Self::TuiFocusShortcut => "tui_focus_shortcut",
             Self::ProjectRoots => "project_roots",
             Self::VoiceProvider => "voice_provider",
             Self::VoiceSpeed => "voice_speed",
@@ -369,6 +384,7 @@ impl SettingsState {
             SettingsField::DefaultAgentModel => {
                 self.config.default_agent_model.clone().unwrap_or_default()
             }
+            SettingsField::TuiFocusShortcut => self.config.tui_focus_shortcut.clone(),
             SettingsField::ProjectRoots => self
                 .config
                 .project_roots
@@ -464,6 +480,21 @@ impl SettingsState {
         self.config.default_agent_model = (!next.is_empty()).then(|| next.to_string());
     }
 
+    pub fn cycle_shortcut_preset(&mut self, forward: bool) {
+        let current = self.config.tui_focus_shortcut.trim();
+        let len = TUI_FOCUS_SHORTCUT_PRESETS.len();
+        let next_idx = match TUI_FOCUS_SHORTCUT_PRESETS
+            .iter()
+            .position(|preset| *preset == current)
+        {
+            Some(idx) if forward => (idx + 1) % len,
+            Some(idx) => (idx + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        self.config.tui_focus_shortcut = TUI_FOCUS_SHORTCUT_PRESETS[next_idx].to_string();
+    }
+
     pub fn apply_field_value(&mut self, field: SettingsField, raw: &str) -> Result<(), String> {
         let trimmed = raw.trim();
         let opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -471,6 +502,10 @@ impl SettingsState {
             SettingsField::DefaultAgentCli | SettingsField::VoiceProvider => {}
             SettingsField::DefaultAgentModel => {
                 self.config.default_agent_model = opt;
+            }
+            SettingsField::TuiFocusShortcut => {
+                let spec = parse_shortcut(trimmed)?;
+                self.config.tui_focus_shortcut = spec.canonical();
             }
             SettingsField::ProjectRoots => {
                 self.config.project_roots = parse_project_roots(trimmed);
@@ -574,6 +609,7 @@ impl SettingsState {
 
         let immediate_changed = self.config.default_agent_cli != self.original.default_agent_cli
             || self.config.default_agent_model != self.original.default_agent_model
+            || self.config.tui_focus_shortcut != self.original.tui_focus_shortcut
             || self.config.project_roots != self.original.project_roots
             || self.config.summarizer_api_url != self.original.summarizer_api_url
             || self.config.summarizer_api_key != self.original.summarizer_api_key
@@ -799,6 +835,10 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 && matches!(key.code, KeyCode::Left | KeyCode::Right)
             {
                 state.cycle_model_preset(key.code == KeyCode::Right);
+            } else if field == SettingsField::TuiFocusShortcut
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                state.cycle_shortcut_preset(key.code == KeyCode::Right);
             } else if key.code == KeyCode::Char(' ') {
                 state.editing = Some(state.field_raw_value(field));
             }
@@ -886,7 +926,10 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
                 "  (Space/e: manage)",
                 Style::default().fg(Color::DarkGray),
             ));
-        } else if is_selected && field == SettingsField::DefaultAgentModel {
+        } else if is_selected
+            && (field == SettingsField::DefaultAgentModel
+                || field == SettingsField::TuiFocusShortcut)
+        {
             spans.push(Span::styled(
                 "  (←/→: preset, e: edit)",
                 Style::default().fg(Color::DarkGray),

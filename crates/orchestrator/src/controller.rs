@@ -202,11 +202,23 @@ impl RuntimeFrontend for OrchestratorController {
                 Ok(FrontendOutcome::SettingsLoaded { config })
             }
             FrontendCommand::SaveSettings { config } => {
+                let prev_shortcut = self
+                    .runtime
+                    .store()
+                    .load_settings(&self.db_path, &self.socket_path)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.tui_focus_shortcut);
                 self.runtime
                     .store()
                     .save_settings(&config)
                     .map_err(|err| FrontendError::new(err.to_string()))?;
                 self.runtime.apply_settings_config(&config);
+                if prev_shortcut.as_deref() != Some(config.tui_focus_shortcut.as_str()) {
+                    self.runtime
+                        .sync_tui_focus_shortcut(&config.tui_focus_shortcut)
+                        .map_err(FrontendError::new)?;
+                }
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }

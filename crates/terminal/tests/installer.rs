@@ -31,6 +31,9 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
         hooks_path: hooks_path.clone(),
         omp_extensions_dir: omp_ext_dir.clone(),
         hypersession_bin: "/usr/local/bin/hypersession".to_string(),
+        kitty_config_dir: None,
+        hypr_user_keybinds_path: None,
+        tui_focus_shortcut: "super+section".to_string(),
     };
 
     let report1 = install(&opts).unwrap();
@@ -129,4 +132,88 @@ fn ensure_agy_workspace_trusted_creates_preserves_and_is_idempotent() {
             std::fs::canonicalize(&ws2).unwrap().to_string_lossy(),
         ])
     );
+}
+
+#[test]
+fn install_kitty_config_creates_managed_conf_and_appends_include_idempotently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kitty_dir = tmp.path().join("kitty");
+    std::fs::create_dir_all(&kitty_dir).unwrap();
+    let kitty_conf = kitty_dir.join("kitty.conf");
+    let original = "allow_remote_control yes\nlisten_on unix:/tmp/kitty-{kitty_pid}\n";
+    std::fs::write(&kitty_conf, original).unwrap();
+
+    let conf_path = hypersession_terminal::install_kitty_config(
+        &kitty_dir,
+        "/usr/local/bin/hypersession",
+        "super+§",
+    )
+    .unwrap();
+    assert_eq!(conf_path, kitty_dir.join("hypersession.conf"));
+    let managed = std::fs::read_to_string(&conf_path).unwrap();
+    assert!(managed.contains("map super+section launch --type=background /usr/local/bin/hypersession ctl focus-tui"));
+
+    let after_kitty = std::fs::read_to_string(&kitty_conf).unwrap();
+    assert!(after_kitty.starts_with(original));
+    assert_eq!(after_kitty.matches("include hypersession.conf").count(), 1);
+
+    // Updating the shortcut updates hypersession.conf and does not duplicate include.
+    hypersession_terminal::install_kitty_config(
+        &kitty_dir,
+        "/usr/local/bin/hypersession",
+        "alt+h",
+    )
+    .unwrap();
+    let managed2 = std::fs::read_to_string(&conf_path).unwrap();
+    assert!(managed2.contains("map alt+h launch --type=background /usr/local/bin/hypersession ctl focus-tui"));
+    assert!(!managed2.contains("super+section"));
+    let after_kitty2 = std::fs::read_to_string(&kitty_conf).unwrap();
+    assert_eq!(after_kitty, after_kitty2);
+}
+
+#[test]
+fn sync_hyprland_lua_keybind_inserts_updates_and_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing.lua");
+    assert!(!hypersession_terminal::sync_hyprland_lua_keybind(
+        &missing,
+        "/usr/local/bin/hypersession",
+        "super+section"
+    )
+    .unwrap());
+
+    let lua_path = tmp.path().join("user_keybinds.lua");
+    let original = "bind(\"ALT\", \"section\", exec_cmd(\"recover.sh\"), { description = \"recover\" })\n";
+    std::fs::write(&lua_path, original).unwrap();
+
+    assert!(hypersession_terminal::sync_hyprland_lua_keybind(
+        &lua_path,
+        "/usr/local/bin/hypersession",
+        "super+§"
+    )
+    .unwrap());
+    let after1 = std::fs::read_to_string(&lua_path).unwrap();
+    assert!(after1.starts_with(original));
+    assert!(after1.contains("bind(\"SUPER\", \"section\", exec_cmd(\"/usr/local/bin/hypersession ctl focus-tui\")"));
+
+    // Idempotent second run.
+    assert!(!hypersession_terminal::sync_hyprland_lua_keybind(
+        &lua_path,
+        "/usr/local/bin/hypersession",
+        "super+section"
+    )
+    .unwrap());
+
+    // Updating shortcut replaces managed block in place.
+    assert!(hypersession_terminal::sync_hyprland_lua_keybind(
+        &lua_path,
+        "/usr/local/bin/hypersession",
+        "SUPER + Shift + H"
+    )
+    .unwrap());
+    let after2 = std::fs::read_to_string(&lua_path).unwrap();
+    assert!(after2.starts_with(original));
+    assert!(after2.contains("bind(\"SUPER SHIFT\", \"H\", exec_cmd(\"/usr/local/bin/hypersession ctl focus-tui\")"));
+    assert!(!after2.contains("bind(\"SUPER\", \"section\""));
+    assert_eq!(after2.matches("BEGIN HYPERSESSION MANAGED KEYBINDS").count(), 1);
 }

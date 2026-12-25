@@ -1,16 +1,26 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
+use hypersession_core::config::{DEFAULT_TUI_FOCUS_SHORTCUT, parse_shortcut};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
+use crate::kitty::discover_kitty_sockets_in;
+
 pub const OMP_EXTENSION_FILENAME: &str = "hypersession-bridge.ts";
 pub const OMP_EXTENSION_SOURCE: &str = include_str!("../assets/hypersession-bridge.ts");
+pub const KITTY_CONF_FILENAME: &str = "hypersession.conf";
+
+const HYPR_BEGIN_MARKER: &str = "-- BEGIN HYPERSESSION MANAGED KEYBINDS";
+const HYPR_END_MARKER: &str = "-- END HYPERSESSION MANAGED KEYBINDS";
 
 #[derive(Debug, Error)]
 pub enum InstallError {
     #[error("failed to resolve home directory")]
     NoHomeDir,
+    #[error("invalid shortcut: {0}")]
+    InvalidShortcut(String),
     #[error("invalid existing JSON in {path}: {source}")]
     InvalidJson {
         path: PathBuf,
@@ -30,6 +40,9 @@ pub struct InstallOptions {
     pub hooks_path: PathBuf,
     pub omp_extensions_dir: PathBuf,
     pub hypersession_bin: String,
+    pub kitty_config_dir: Option<PathBuf>,
+    pub hypr_user_keybinds_path: Option<PathBuf>,
+    pub tui_focus_shortcut: String,
 }
 
 impl InstallOptions {
@@ -46,6 +59,14 @@ impl InstallOptions {
             hooks_path: home.join(".gemini").join("config").join("hooks.json"),
             omp_extensions_dir: home.join(".omp").join("agent").join("extensions"),
             hypersession_bin: bin,
+            kitty_config_dir: Some(home.join(".config").join("kitty")),
+            hypr_user_keybinds_path: Some(
+                home.join(".config")
+                    .join("hypr")
+                    .join("UserConfigs")
+                    .join("user_keybinds.lua"),
+            ),
+            tui_focus_shortcut: DEFAULT_TUI_FOCUS_SHORTCUT.to_string(),
         })
     }
 }
@@ -54,8 +75,18 @@ impl InstallOptions {
 pub struct InstallReport {
     pub hooks_path: PathBuf,
     pub omp_extension_path: PathBuf,
+    pub kitty_conf_path: Option<PathBuf>,
+    pub hypr_keybinds_path: Option<PathBuf>,
     pub kitty_snippets: String,
     pub compositor_snippets: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortcutSyncReport {
+    pub kitty_conf_path: Option<PathBuf>,
+    pub hypr_keybinds_path: Option<PathBuf>,
+    pub kitty_reloaded: bool,
+    pub hypr_reloaded: bool,
 }
 
 fn quote_command_if_needed(bin: &str) -> String {
@@ -252,12 +283,192 @@ pub fn install_omp_extension(extensions_dir: &Path) -> Result<PathBuf, InstallEr
     Ok(target)
 }
 
-pub fn kitty_keybinding_snippets(hypersession_bin: &str) -> String {
+fn escape_lua_string(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Idempotently writes `<kitty_dir>/hypersession.conf` and ensures `<kitty_dir>/kitty.conf`
+/// includes it without disturbing any existing configuration lines.
+pub fn install_kitty_config(
+    kitty_dir: &Path,
+    hypersession_bin: &str,
+    focus_shortcut: &str,
+) -> Result<PathBuf, InstallError> {
+    let spec = parse_shortcut(focus_shortcut).map_err(InstallError::InvalidShortcut)?;
     let bin = quote_command_if_needed(hypersession_bin);
+    let chord = spec.kitty_chord();
+
+    let conf_path = kitty_dir.join(KITTY_CONF_FILENAME);
+    let conf_content = format!(
+        "# Managed by hypersession (updated via `hypersession install` or TUI Settings)\nallow_remote_control yes\nmap {chord} launch --type=background {bin} ctl focus-tui\n"
+    );
+    let needs_write = match std::fs::read_to_string(&conf_path) {
+        Ok(existing) => existing != conf_content,
+        Err(_) => true,
+    };
+    if needs_write {
+        atomic_write_bytes(&conf_path, conf_content.as_bytes())?;
+    }
+
+    let kitty_conf_path = kitty_dir.join("kitty.conf");
+    if kitty_conf_path.exists() {
+        let existing =
+            std::fs::read_to_string(&kitty_conf_path).map_err(|source| InstallError::Io {
+                path: kitty_conf_path.clone(),
+                source,
+            })?;
+        let has_include = existing.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && (trimmed == "include hypersession.conf"
+                    || trimmed == "include ./hypersession.conf")
+        });
+        if !has_include {
+            let mut next = existing;
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str("\n# hypersession\ninclude hypersession.conf\n");
+            atomic_write_bytes(&kitty_conf_path, next.as_bytes())?;
+        }
+    } else {
+        atomic_write_bytes(&kitty_conf_path, b"include hypersession.conf\n")?;
+    }
+
+    Ok(conf_path)
+}
+
+/// Idempotently inserts or updates the Hypersession managed keybind block inside a
+/// Hyprland Lua keybinds file (`user_keybinds.lua`). Returns `Ok(true)` if the file
+/// was modified, or `Ok(false)` if unchanged or missing.
+pub fn sync_hyprland_lua_keybind(
+    lua_path: &Path,
+    hypersession_bin: &str,
+    focus_shortcut: &str,
+) -> Result<bool, InstallError> {
+    if !lua_path.exists() {
+        return Ok(false);
+    }
+    let spec = parse_shortcut(focus_shortcut).map_err(InstallError::InvalidShortcut)?;
+    let (mods, key) = spec.hyprland_mods_and_key();
+    let bin = escape_lua_string(&quote_command_if_needed(hypersession_bin));
+    let block = format!(
+        "{HYPR_BEGIN_MARKER}\nbind(\"{mods}\", \"{key}\", exec_cmd(\"{bin} ctl focus-tui\"), {{ description = \"Focus Hypersession TUI\" }})\n{HYPR_END_MARKER}"
+    );
+
+    let existing = std::fs::read_to_string(lua_path).map_err(|source| InstallError::Io {
+        path: lua_path.to_path_buf(),
+        source,
+    })?;
+
+    let updated = if let (Some(start), Some(end_rel)) = (
+        existing.find(HYPR_BEGIN_MARKER),
+        existing.find(HYPR_END_MARKER),
+    ) && end_rel >= start
+    {
+        let end = end_rel + HYPR_END_MARKER.len();
+        format!("{}{}{}", &existing[..start], block, &existing[end..])
+    } else {
+        let mut next = existing.trim_end_matches('\n').to_string();
+        if !next.is_empty() {
+            next.push_str("\n\n");
+        }
+        next.push_str(&block);
+        next.push('\n');
+        next
+    };
+
+    if updated == existing {
+        return Ok(false);
+    }
+    atomic_write_bytes(lua_path, updated.as_bytes())?;
+    Ok(true)
+}
+
+/// Applies `focus_shortcut` to `~/.config/kitty/hypersession.conf` and
+/// `~/.config/hypr/UserConfigs/user_keybinds.lua` (when present) and triggers
+/// best-effort live reloads of Kitty and Hyprland.
+pub fn apply_tui_focus_shortcut(
+    focus_shortcut: &str,
+    hypersession_bin: Option<&str>,
+) -> Result<ShortcutSyncReport, InstallError> {
+    let spec = parse_shortcut(focus_shortcut).map_err(InstallError::InvalidShortcut)?;
+    let canonical = spec.canonical();
+    let home = dirs::home_dir().ok_or(InstallError::NoHomeDir)?;
+    let resolved_bin = hypersession_bin
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "hypersession".to_string());
+
+    let mut report = ShortcutSyncReport::default();
+
+    let kitty_dir = home.join(".config").join("kitty");
+    if kitty_dir.is_dir() {
+        let conf_path = install_kitty_config(&kitty_dir, &resolved_bin, &canonical)?;
+        report.kitty_conf_path = Some(conf_path);
+        let env_socket = std::env::var("KITTY_LISTEN_ON").ok();
+        let sockets = discover_kitty_sockets_in(Path::new("/tmp"), env_socket.as_deref());
+        let mut reloaded = false;
+        for sock in sockets {
+            if let Ok(status) = Command::new("kitty")
+                .args(["@", "--to", &sock, "load-config"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                && status.success()
+            {
+                reloaded = true;
+            }
+        }
+        report.kitty_reloaded = reloaded;
+    }
+
+    let hypr_lua = home
+        .join(".config")
+        .join("hypr")
+        .join("UserConfigs")
+        .join("user_keybinds.lua");
+    if hypr_lua.is_file() {
+        let changed = sync_hyprland_lua_keybind(&hypr_lua, &resolved_bin, &canonical)?;
+        report.hypr_keybinds_path = Some(hypr_lua);
+        if changed
+            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+            && let Ok(status) = Command::new("hyprctl")
+                .arg("reload")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        {
+            report.hypr_reloaded = status.success();
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn kitty_keybinding_snippets(hypersession_bin: &str) -> String {
+    kitty_keybinding_snippets_with_shortcut(hypersession_bin, DEFAULT_TUI_FOCUS_SHORTCUT)
+}
+
+pub fn kitty_keybinding_snippets_with_shortcut(
+    hypersession_bin: &str,
+    focus_shortcut: &str,
+) -> String {
+    let bin = quote_command_if_needed(hypersession_bin);
+    let chord = parse_shortcut(focus_shortcut)
+        .map(|s| s.kitty_chord())
+        .unwrap_or_else(|_| DEFAULT_TUI_FOCUS_SHORTCUT.to_string());
     format!(
         r#"# kitty.conf
 allow_remote_control yes
 listen_on unix:/tmp/kitty
+map {chord} launch --type=background {bin} ctl focus-tui
 map ctrl+shift+m launch --type=background {bin} ctl toggle-mute
 map ctrl+shift+p launch --type=background {bin} ctl ptt-toggle
 map ctrl+shift+v launch --type=background {bin} ctl toggle-voice
@@ -266,9 +477,22 @@ map ctrl+shift+o launch --type=background {bin} ctl switch-provider"#
 }
 
 pub fn compositor_keybinding_snippets(hypersession_bin: &str) -> String {
+    compositor_keybinding_snippets_with_shortcut(hypersession_bin, DEFAULT_TUI_FOCUS_SHORTCUT)
+}
+
+pub fn compositor_keybinding_snippets_with_shortcut(
+    hypersession_bin: &str,
+    focus_shortcut: &str,
+) -> String {
     let bin = quote_command_if_needed(hypersession_bin);
+    let spec = parse_shortcut(focus_shortcut)
+        .or_else(|_| parse_shortcut(DEFAULT_TUI_FOCUS_SHORTCUT))
+        .expect("default shortcut is valid");
+    let (hypr_mods, hypr_key) = spec.hyprland_mods_and_key();
+    let sway_chord = spec.sway_chord();
     format!(
         r#"# Hyprland (hyprland.conf)
+bind = {hypr_mods}, {hypr_key}, exec, {bin} ctl focus-tui
 bind = SUPER, M, exec, {bin} ctl toggle-mute
 bind = SUPER, Space, exec, {bin} ctl ptt-down
 bindr = SUPER, Space, exec, {bin} ctl ptt-up
@@ -276,6 +500,7 @@ bind = SUPER SHIFT, V, exec, {bin} ctl toggle-voice
 bind = SUPER SHIFT, P, exec, {bin} ctl switch-provider
 
 # Sway / i3
+# bindsym {sway_chord} exec {bin} ctl focus-tui
 # bindsym $mod+m exec {bin} ctl toggle-mute
 # bindsym $mod+space exec {bin} ctl ptt-down
 # bindsym --release $mod+space exec {bin} ctl ptt-up
@@ -287,10 +512,33 @@ bind = SUPER SHIFT, P, exec, {bin} ctl switch-provider
 pub fn install(options: &InstallOptions) -> Result<InstallReport, InstallError> {
     merge_agy_hooks(&options.hooks_path, &options.hypersession_bin)?;
     let omp_extension_path = install_omp_extension(&options.omp_extensions_dir)?;
+    let kitty_conf_path = match &options.kitty_config_dir {
+        Some(dir) => Some(install_kitty_config(
+            dir,
+            &options.hypersession_bin,
+            &options.tui_focus_shortcut,
+        )?),
+        None => None,
+    };
+    let hypr_keybinds_path = match &options.hypr_user_keybinds_path {
+        Some(path) if path.exists() => {
+            sync_hyprland_lua_keybind(path, &options.hypersession_bin, &options.tui_focus_shortcut)?;
+            Some(path.clone())
+        }
+        _ => None,
+    };
     Ok(InstallReport {
         hooks_path: options.hooks_path.clone(),
         omp_extension_path,
-        kitty_snippets: kitty_keybinding_snippets(&options.hypersession_bin),
-        compositor_snippets: compositor_keybinding_snippets(&options.hypersession_bin),
+        kitty_conf_path,
+        hypr_keybinds_path,
+        kitty_snippets: kitty_keybinding_snippets_with_shortcut(
+            &options.hypersession_bin,
+            &options.tui_focus_shortcut,
+        ),
+        compositor_snippets: compositor_keybinding_snippets_with_shortcut(
+            &options.hypersession_bin,
+            &options.tui_focus_shortcut,
+        ),
     })
 }

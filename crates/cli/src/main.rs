@@ -7,9 +7,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, MAX_LOG_FILE_BYTES, RotatingLogFile, RuntimeFrontend,
-    Store, VoiceProvider, default_db_path, default_socket_path, legacy_dotenv_paths,
-    log_path_for_db,
+    AppConfig, CtlRequest, CtlResponse, DEFAULT_TUI_FOCUS_SHORTCUT, MAX_LOG_FILE_BYTES,
+    RotatingLogFile, RuntimeFrontend, Store, VoiceProvider, default_db_path, default_socket_path,
+    legacy_dotenv_paths, log_path_for_db,
 };
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
@@ -19,8 +19,8 @@ use hypersession_orchestrator::{
     UltraBriefBilingualProfile,
 };
 use hypersession_terminal::{
-    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyAgentBackend, AgentBackend,
-    handle_agy_hook, install,
+    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyAgentBackend, TuiWindowTarget,
+    AgentBackend, apply_tui_focus_shortcut, handle_agy_hook, install,
 };
 use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
@@ -81,6 +81,7 @@ enum CtlAction {
     PttToggle,
     ToggleVoice,
     SwitchProvider,
+    FocusTui,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -169,6 +170,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 CtlAction::SwitchProvider => CtlRequest::SwitchProvider {
                     provider: provider.map(Into::into),
                 },
+                CtlAction::FocusTui => CtlRequest::FocusTui,
             };
             let resp = send_ctl_request(&socket_path, &req)
                 .await
@@ -181,14 +183,32 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Some(Commands::Hook { .. }) => unreachable!("handled synchronously in main"),
         Some(Commands::Install) => {
-            let opts =
+            let db_path = cli.db.unwrap_or_else(|| {
+                default_db_path(
+                    std::env::var("XDG_STATE_HOME").ok().as_deref(),
+                    std::env::var("HOME").ok().as_deref(),
+                )
+            });
+            let shortcut = Store::open(&db_path)
+                .ok()
+                .and_then(|store| store.load_settings(&db_path, &socket_path).ok().flatten())
+                .map(|cfg| cfg.tui_focus_shortcut)
+                .unwrap_or_else(|| DEFAULT_TUI_FOCUS_SHORTCUT.to_string());
+            let mut opts =
                 InstallOptions::default_options(None).map_err(|err| anyhow::anyhow!(err))?;
+            opts.tui_focus_shortcut = shortcut;
             let report = install(&opts).map_err(|err| anyhow::anyhow!(err))?;
             println!("Updated agy hooks: {}", report.hooks_path.display());
             println!(
                 "Installed omp extension: {}",
                 report.omp_extension_path.display()
             );
+            if let Some(kitty_conf) = &report.kitty_conf_path {
+                println!("Installed Kitty config: {}", kitty_conf.display());
+            }
+            if let Some(hypr_lua) = &report.hypr_keybinds_path {
+                println!("Updated Hyprland keybinds: {}", hypr_lua.display());
+            }
             println!("\n{}", report.kitty_snippets);
             println!("\n{}", report.compositor_snippets);
             Ok(())
@@ -251,6 +271,14 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         DiscoveryPaths::default_paths(),
     ));
     let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
+    if !headless {
+        runtime.set_tui_window(Some(TuiWindowTarget::from_env()));
+        runtime.set_shortcut_sync(Arc::new(|shortcut| {
+            apply_tui_focus_shortcut(shortcut, None)
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }));
+    }
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let models = build_realtime_models(&config);
     let profile: Arc<dyn PromptProfile> = Arc::new(UltraBriefBilingualProfile);

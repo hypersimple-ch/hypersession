@@ -14,7 +14,18 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
     };
     let json = serde_json::to_string(&req).unwrap();
     assert_eq!(json, r#"{"type":"switch_provider","provider":"openai"}"#);
-    assert_eq!(serde_json::from_str::<CtlRequest>(&json).unwrap(), req);
+    assert_eq!(
+        serde_json::from_str::<CtlRequest>(&json).unwrap(),
+        req
+    );
+
+    let focus_req = CtlRequest::FocusTui;
+    let focus_json = serde_json::to_string(&focus_req).unwrap();
+    assert_eq!(focus_json, r#"{"type":"focus_tui"}"#);
+    assert_eq!(
+        serde_json::from_str::<CtlRequest>(&focus_json).unwrap(),
+        focus_req
+    );
 
     let event_req = CtlRequest::AgentEvent {
         event: AgentEvent::NeedsInput {
@@ -127,6 +138,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.summarizer_model, "gemini-3.5-flash-lite");
     assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
     assert_eq!(cfg.default_agent_model, None);
+    assert_eq!(cfg.tui_focus_shortcut, "super+section");
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
     assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
@@ -523,4 +535,44 @@ fn log_path_for_db_places_hypersession_log_alongside_db() {
         log_path_for_db(Path::new("hypersession.db")),
         Path::new("hypersession.log")
     );
+}
+
+#[test]
+fn parse_shortcut_normalizes_and_validates() {
+    use hypersession_core::parse_shortcut;
+
+    let s = parse_shortcut("super+§").unwrap();
+    assert_eq!(s.canonical(), "super+section");
+    assert_eq!(s.kitty_chord(), "super+section");
+    assert_eq!(s.hyprland_mods_and_key(), ("SUPER".into(), "section".into()));
+    assert_eq!(s.sway_chord(), "$mod+section");
+
+    let s2 = parse_shortcut("SUPER + Shift + H").unwrap();
+    assert_eq!(s2.canonical(), "super+shift+h");
+    assert_eq!(s2.hyprland_mods_and_key(), ("SUPER SHIFT".into(), "H".into()));
+    assert_eq!(s2.sway_chord(), "$mod+Shift+h");
+
+    let s3 = parse_shortcut("home").unwrap();
+    assert_eq!(s3.canonical(), "home");
+    assert_eq!(s3.hyprland_mods_and_key(), ("".into(), "Home".into()));
+
+    let s4 = parse_shortcut("shift+Control+meta+super+tab").unwrap();
+    assert_eq!(s4.canonical(), "super+ctrl+shift+tab");
+    assert_eq!(s4.hyprland_mods_and_key(), ("SUPER CTRL SHIFT".into(), "Tab".into()));
+
+    for bad in [
+        "",
+        "   ",
+        "super+",
+        "+h",
+        "super",
+        "super+foo bar",
+        "super+h;rm -rf /",
+        "super+\"h\"",
+        "super+'h'",
+        "super+h\n",
+        "bogus+h",
+    ] {
+        assert!(parse_shortcut(bad).is_err(), "expected error for {bad:?}");
+    }
 }

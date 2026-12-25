@@ -66,6 +66,45 @@ pub struct AgentLivenessReport {
     pub dead_agent_ids: Vec<String>,
 }
 
+/// Target metadata identifying the Kitty window hosting the Hypersession TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TuiWindowTarget {
+    pub kitty_socket: Option<String>,
+    pub kitty_window_id: Option<u64>,
+    pub kitty_pid: Option<u32>,
+}
+
+fn parse_kitty_pid_from_socket(socket: &str) -> Option<u32> {
+    let (_, tail) = socket.rsplit_once("kitty-")?;
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+impl TuiWindowTarget {
+    pub fn from_env() -> Self {
+        let kitty_socket = std::env::var("KITTY_LISTEN_ON")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let kitty_window_id = std::env::var("KITTY_WINDOW_ID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let kitty_pid = std::env::var("KITTY_PID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .or_else(|| kitty_socket.as_deref().and_then(parse_kitty_pid_from_socket));
+        Self {
+            kitty_socket,
+            kitty_window_id,
+            kitty_pid,
+        }
+    }
+}
+
 /// Async seam separating the Agent control plane from Kitty and CLI-specific mechanics.
 #[async_trait::async_trait]
 pub trait AgentBackend: Send + Sync {
@@ -193,6 +232,16 @@ pub trait AgentBackend: Send + Sync {
     /// Optional check for whether the Agent's UI surface currently has user focus
     /// (used for ADR-0003 silent keyboard-completion routing).
     async fn is_agent_focused(&self, agent: &Agent) -> Option<bool>;
+
+    /// Focuses the Kitty tab/window hosting the Hypersession TUI (and raises the OS window
+    /// on supported compositors like Hyprland).
+    async fn focus_tui(
+        &self,
+        _target: &TuiWindowTarget,
+        _process_pid: u32,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
 }
 
 fn agent_target(agent: &Agent) -> AgentTarget<'_> {
@@ -261,6 +310,7 @@ pub struct KittyAgentBackend {
     agy_settings_path: Option<PathBuf>,
     skill_paths: SkillSearchPaths,
     question_settle_delay: Duration,
+    raise_hyprland_window: bool,
 }
 
 impl KittyAgentBackend {
@@ -271,7 +321,15 @@ impl KittyAgentBackend {
             agy_settings_path: default_agy_settings_path(),
             skill_paths: SkillSearchPaths::default_paths(),
             question_settle_delay: DEFAULT_QUESTION_SETTLE_DELAY,
+            raise_hyprland_window: true,
         }
+    }
+
+    /// Controls whether `focus_tui` also runs `hyprctl dispatch focuswindow pid:<kitty_pid>`
+    /// when `HYPRLAND_INSTANCE_SIGNATURE` is set. Disable in unit tests.
+    pub fn with_hyprland_raise(mut self, enabled: bool) -> Self {
+        self.raise_hyprland_window = enabled;
+        self
     }
 
     /// Overrides the settle delay between question keypresses and screen verification.
@@ -627,5 +685,61 @@ impl AgentBackend for KittyAgentBackend {
             .into_iter()
             .find(|w| w.window_id == wid)
             .map(|w| w.is_focused)
+    }
+
+    async fn focus_tui(
+        &self,
+        target: &TuiWindowTarget,
+        process_pid: u32,
+    ) -> Result<(), TransportError> {
+        let (socket, window_id) = match (&target.kitty_socket, target.kitty_window_id) {
+            (Some(sock), Some(wid)) => (sock.clone(), wid),
+            _ => {
+                let sockets = self.transport.discover_sockets().await?;
+                let mut found: Option<(String, u64)> = None;
+                for sock in &sockets {
+                    let Ok(windows) = self.transport.list_windows(sock).await else {
+                        continue;
+                    };
+                    if let Some(wid) = target.kitty_window_id
+                        && let Some(win) = windows.iter().find(|w| w.window_id == wid)
+                    {
+                        found = Some((win.socket.clone(), win.window_id));
+                        break;
+                    }
+                    if let Some(win) = windows.iter().find(|w| w.contains_pid(process_pid)) {
+                        found = Some((win.socket.clone(), win.window_id));
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    TransportError::SocketUnavailable(
+                        "hypersession TUI Kitty window not found".to_string(),
+                    )
+                })?
+            }
+        };
+
+        self.transport.focus_window(&socket, window_id).await?;
+
+        let kitty_pid = target
+            .kitty_pid
+            .or_else(|| parse_kitty_pid_from_socket(&socket));
+        if self.raise_hyprland_window
+            && let Some(kpid) = kitty_pid
+            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+                .is_some_and(|v| !v.is_empty())
+        {
+            let mut cmd = tokio::process::Command::new("hyprctl");
+            cmd.args(["dispatch", "focuswindow", &format!("pid:{kpid}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+        }
+
+        Ok(())
     }
 }

@@ -18,8 +18,8 @@ pub use adapters::{
     dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
-    KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, AgentBackend, AgentContext,
-    AgentLivenessReport, resolve_transcript_path,
+    KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, TuiWindowTarget, AgentBackend,
+    AgentContext, AgentLivenessReport, resolve_transcript_path,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,
@@ -39,10 +39,13 @@ pub use hook::{
     query_kitty_window_focused_sync,
 };
 pub use installer::{
-    InstallError, InstallOptions, InstallReport, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE,
-    build_hypersession_hooks_group, compositor_keybinding_snippets, default_agy_settings_path,
-    ensure_agy_workspace_trusted, install, install_omp_extension, kitty_keybinding_snippets,
-    merge_agy_hooks,
+    InstallError, InstallOptions, InstallReport, KITTY_CONF_FILENAME, OMP_EXTENSION_FILENAME,
+    OMP_EXTENSION_SOURCE, ShortcutSyncReport, apply_tui_focus_shortcut,
+    build_hypersession_hooks_group, compositor_keybinding_snippets,
+    compositor_keybinding_snippets_with_shortcut, default_agy_settings_path,
+    ensure_agy_workspace_trusted, install, install_kitty_config, install_omp_extension,
+    kitty_keybinding_snippets, kitty_keybinding_snippets_with_shortcut, merge_agy_hooks,
+    sync_hyprland_lua_keybind,
 };
 pub use kitty::{
     KittyOmpTransport, discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,

@@ -619,3 +619,82 @@ async fn backend_dispatch_and_slash_commands_respect_agy_settings_without_affect
         ]
     );
 }
+
+#[tokio::test]
+async fn focus_tui_uses_direct_target_or_discovers_by_pid_and_errors_when_missing() {
+    use hypersession_terminal::TuiWindowTarget;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.sockets.lock().unwrap() = vec!["unix:/tmp/kitty-999".to_string()];
+    *transport.windows.lock().unwrap() = vec![KittyWindowInfo {
+        socket: "unix:/tmp/kitty-999".to_string(),
+        os_window_id: 1,
+        tab_id: 18,
+        window_id: 38,
+        pid: 4242,
+        cwd: None,
+        title: Some("hypersession".to_string()),
+        cmdline: vec!["hypersession".to_string()],
+        foreground_processes: vec![KittyForegroundProcess {
+            pid: 5555,
+            cmdline: vec!["hypersession".to_string()],
+            cwd: None,
+        }],
+        is_focused: false,
+        os_window_focused: true,
+        tab_focused: false,
+        window_focused: false,
+    }];
+
+    let backend = KittyAgentBackend::new(
+        transport.clone(),
+        DiscoveryPaths {
+            hypersession_agents_dir: tmp.path().join("agents"),
+            session_bridge_dir: tmp.path().join("bridge"),
+            proc_root: tmp.path().join("proc"),
+            agy_summaries_db_path: None,
+        },
+    )
+    .with_hyprland_raise(false);
+
+    // 1. Direct target with socket + window_id.
+    backend
+        .focus_tui(
+            &TuiWindowTarget {
+                kitty_socket: Some("unix:/tmp/kitty-999".to_string()),
+                kitty_window_id: Some(38),
+                kitty_pid: Some(999),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::FocusWindow {
+            socket: "unix:/tmp/kitty-999".to_string(),
+            window_id: 38,
+        }]
+    );
+
+    // 2. Fallback discovery by foreground PID.
+    backend
+        .focus_tui(&TuiWindowTarget::default(), 5555)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::FocusWindow {
+            socket: "unix:/tmp/kitty-999".to_string(),
+            window_id: 38,
+        }]
+    );
+
+    // 3. Error when no matching window exists.
+    let err = backend
+        .focus_tui(&TuiWindowTarget::default(), 99999)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::SocketUnavailable(_)));
+}

@@ -60,6 +60,7 @@ hypersession ctl toggle-voice
 hypersession ctl switch-provider
 hypersession ctl switch-provider --provider openai
 hypersession ctl switch-provider --provider gemini
+hypersession ctl focus-tui
 
 # Fast synchronous hook endpoint (invoked by agy; returns immediately even when daemon is offline)
 hypersession hook agy
@@ -87,17 +88,21 @@ hypersession install
 ```conf
 allow_remote_control yes
 listen_on unix:/tmp/kitty
+map super+section launch --type=background hypersession ctl focus-tui
 map ctrl+shift+m launch --type=background hypersession ctl toggle-mute
 map ctrl+shift+p launch --type=background hypersession ctl ptt-toggle
 map ctrl+shift+v launch --type=background hypersession ctl toggle-voice
 map ctrl+shift+o launch --type=background hypersession ctl switch-provider
 ```
 
+`hypersession install` automatically writes `~/.config/kitty/hypersession.conf` and adds `include hypersession.conf` to `~/.config/kitty/kitty.conf` (and updates the managed keybind block in `~/.config/hypr/UserConfigs/user_keybinds.lua` when present). You can customize `tui_focus_shortcut` live from TUI Settings (`s` → `Shortcuts` → `tui_focus_shortcut`).
+
 ## Wayland / X11 Compositor Keybindings
 
 ### Hyprland (`hyprland.conf`)
 
 ```conf
+bind = SUPER, section, exec, hypersession ctl focus-tui
 bind = SUPER, M, exec, hypersession ctl toggle-mute
 bind = SUPER, Space, exec, hypersession ctl ptt-down
 bindr = SUPER, Space, exec, hypersession ctl ptt-up
@@ -108,6 +113,7 @@ bind = SUPER SHIFT, P, exec, hypersession ctl switch-provider
 ### Sway / i3
 
 ```conf
+bindsym $mod+section exec hypersession ctl focus-tui
 bindsym $mod+m exec hypersession ctl toggle-mute
 bindsym $mod+space exec hypersession ctl ptt-down
 bindsym --release $mod+space exec hypersession ctl ptt-up
@@ -143,6 +149,7 @@ bindsym $mod+Shift+p exec hypersession ctl switch-provider
 | `SUMMARIZER_API_KEY` | falls back to `OPENAI_API_KEY` | Turn Summarizer bearer key (deterministic fallback when unset) |
 | `SUMMARIZER_MODEL` | `gpt-4.1-mini` | Turn Summarizer model (legacy alias `OPENAI_SUMMARIZER_MODEL` supported) |
 | `PROJECT_ROOTS` | `~/Codes` | Comma-separated roots scanned for git repositories |
+| `TUI_FOCUS_SHORTCUT` | `super+section` | Shortcut chord for `hypersession ctl focus-tui` (`SUPER + §`), customizable live in TUI Settings |
 
 ## Verification
 

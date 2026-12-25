@@ -19,7 +19,7 @@ use hypersession_core::{
 };
 use hypersession_terminal::{
     DiscoveredAgent, DiscoveryPaths, GitError, KittyOmpTransport, KittyAgentBackend,
-    TerminalTransport, TransportError, AgentBackend, resolve_git_metadata,
+    TerminalTransport, TransportError, TuiWindowTarget, AgentBackend, resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -102,6 +102,8 @@ struct RuntimeState {
     streaming_messages: Vec<StreamingMessage>,
 }
 
+pub type ShortcutSyncHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 pub struct DaemonRuntime {
     socket_path: PathBuf,
     project_roots: Vec<PathBuf>,
@@ -110,6 +112,8 @@ pub struct DaemonRuntime {
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
+    tui_window: Mutex<Option<TuiWindowTarget>>,
+    shortcut_sync: Mutex<Option<ShortcutSyncHook>>,
     revision_tx: watch::Sender<u64>,
     summarizer_forwarder: Option<JoinHandle<()>>,
 }
@@ -169,6 +173,8 @@ impl DaemonRuntime {
                 context_usage: None,
                 streaming_messages: Vec::new(),
             }),
+            tui_window: Mutex::new(None),
+            shortcut_sync: Mutex::new(None),
             revision_tx,
             summarizer_forwarder,
         }
@@ -197,6 +203,48 @@ impl DaemonRuntime {
 
     pub fn backend(&self) -> &Arc<dyn AgentBackend> {
         &self.backend
+    }
+
+    /// Registers the Kitty window hosting the TUI (or `None` in `--headless` mode).
+    pub fn set_tui_window(&self, target: Option<TuiWindowTarget>) {
+        *self.tui_window.lock().expect("tui_window mutex poisoned") = target;
+    }
+
+    /// Registers a callback invoked when `tui_focus_shortcut` changes in Settings.
+    pub fn set_shortcut_sync(&self, hook: ShortcutSyncHook) {
+        *self
+            .shortcut_sync
+            .lock()
+            .expect("shortcut_sync mutex poisoned") = Some(hook);
+    }
+
+    /// Runs the registered shortcut-sync callback, if any (no-op when unset).
+    pub fn sync_tui_focus_shortcut(&self, shortcut: &str) -> Result<(), String> {
+        let hook = self
+            .shortcut_sync
+            .lock()
+            .expect("shortcut_sync mutex poisoned")
+            .clone();
+        match hook {
+            Some(cb) => cb(shortcut),
+            None => Ok(()),
+        }
+    }
+
+    /// Refocuses the Kitty tab/window hosting the Hypersession TUI.
+    pub async fn focus_tui(&self) -> Result<(), DaemonError> {
+        let target = self
+            .tui_window
+            .lock()
+            .expect("tui_window mutex poisoned")
+            .clone()
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(
+                    "hypersession is running in headless mode (no TUI window)".to_string(),
+                )
+            })?;
+        self.backend.focus_tui(&target, std::process::id()).await?;
+        Ok(())
     }
 
     pub fn summarizer(&self) -> &TurnSummarizer {
@@ -465,6 +513,12 @@ impl DaemonRuntime {
                     st.provider = next;
                     changed = true;
                     Some(format!("provider={}", next.as_str()))
+                }
+                CtlRequest::FocusTui => {
+                    return CtlResponse::Err {
+                        error: "focus_tui must be dispatched asynchronously via focus_tui"
+                            .to_string(),
+                    };
                 }
                 CtlRequest::AgentEvent { .. } => {
                     return CtlResponse::Err {
@@ -901,6 +955,15 @@ async fn handle_connection(
             continue;
         }
         let response = match serde_json::from_str::<CtlRequest>(trimmed) {
+            Ok(CtlRequest::FocusTui) => match runtime.focus_tui().await {
+                Ok(()) => CtlResponse::Ok {
+                    message: Some("tui_focused".to_string()),
+                    status: Some(runtime.status()),
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("focus_tui error: {err}"),
+                },
+            },
             Ok(CtlRequest::AgentEvent { event }) => match runtime.process_agent_event(event).await
             {
                 Ok(_) => CtlResponse::Ok {
