@@ -652,10 +652,17 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
         .await;
     assert_eq!(r1["ok"], true, "{r1}");
     assert_eq!(r1["baseBranch"], "main");
-    assert_eq!(r1["agent"]["name"], "Milou");
+    let name1 = r1["agent"]["name"].as_str().unwrap().to_string();
+    assert!(
+        hypersession_daemon::DEFAULT_AGENT_NAMES.contains(&name1.as_str()),
+        "unexpected auto name {name1}"
+    );
     assert_eq!(r1["agent"]["cli"], "agy");
     assert_eq!(r1["agent"]["model"], "gemini-4-neon-high");
-    assert_eq!(r1["agent"]["branch_name"], "agent/milou");
+    assert_eq!(
+        r1["agent"]["branch_name"],
+        format!("agent/{}", name1.to_lowercase())
+    );
 
     // Mutate SQLite defaults live; next tool call picks up omp + claude-opus-5-5 immediately.
     cfg.default_agent_cli = AgentCli::Omp;
@@ -671,10 +678,18 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
         .await;
     assert_eq!(r2["ok"], true, "{r2}");
     assert_eq!(r2["baseBranch"], "main");
-    assert_eq!(r2["agent"]["name"], "Paf");
+    let name2 = r2["agent"]["name"].as_str().unwrap().to_string();
+    assert!(
+        hypersession_daemon::DEFAULT_AGENT_NAMES.contains(&name2.as_str()),
+        "unexpected auto name {name2}"
+    );
+    assert_ne!(name2.to_lowercase(), name1.to_lowercase());
     assert_eq!(r2["agent"]["cli"], "omp");
     assert_eq!(r2["agent"]["model"], "anthropic/claude-opus-5-5");
-    assert_eq!(r2["agent"]["branch_name"], "agent/paf");
+    assert_eq!(
+        r2["agent"]["branch_name"],
+        format!("agent/{}", name2.to_lowercase())
+    );
 }
 
 #[tokio::test]

@@ -39,6 +39,16 @@ pub const DEFAULT_AGENT_NAMES: &[&str] = &[
     "Pika",
     "Toothless",
     "WallE",
+    "Scooby",
+    "Dumbo",
+    "Bambi",
+    "Tigrou",
+    "Riri",
+    "Fifi",
+    "Loulou",
+    "Scrat",
+    "Sid",
+    "Pingu",
 ];
 
 /// Known baseline models for `agy` and `omp` merged with live `omp` IPC discovery.
@@ -107,23 +117,86 @@ impl Default for CreateAgentParams {
     }
 }
 
-fn pick_auto_agent_name(existing_agents: &[Agent]) -> String {
-    let used: HashSet<String> = existing_agents
-        .iter()
-        .map(|w| w.name.trim().to_lowercase())
-        .collect();
-    for candidate in DEFAULT_AGENT_NAMES {
-        if !used.contains(&candidate.to_lowercase()) {
-            return (*candidate).to_string();
+fn pick_random_index(len: usize) -> usize {
+    debug_assert!(len > 0);
+    (Uuid::new_v4().as_u128() % len as u128) as usize
+}
+
+fn pick_auto_agent_name(all_agents: &[Agent]) -> String {
+    use std::collections::HashMap;
+
+    let mut active_used: HashSet<String> = HashSet::new();
+    let mut archived_last_used: HashMap<String, &str> = HashMap::new();
+
+    for w in all_agents {
+        let key = w.name.trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if w.status == AgentStatus::Archived {
+            let ts = w.updated_at.as_str();
+            archived_last_used
+                .entry(key)
+                .and_modify(|existing| {
+                    if ts > *existing {
+                        *existing = ts;
+                    }
+                })
+                .or_insert(ts);
+        } else {
+            active_used.insert(key);
         }
     }
+
+    let available: Vec<&str> = DEFAULT_AGENT_NAMES
+        .iter()
+        .copied()
+        .filter(|candidate| !active_used.contains(&candidate.to_lowercase()))
+        .collect();
+
+    if !available.is_empty() {
+        let never_archived: Vec<&str> = available
+            .iter()
+            .copied()
+            .filter(|candidate| !archived_last_used.contains_key(&candidate.to_lowercase()))
+            .collect();
+        if !never_archived.is_empty() {
+            return never_archived[pick_random_index(never_archived.len())].to_string();
+        }
+
+        // All names have been used before: pick randomly from the least recently archived half
+        // so recently closed or archived Agents are not immediately renamed the same.
+        let mut by_age: Vec<(&str, &str)> = available
+            .into_iter()
+            .map(|candidate| {
+                let ts = archived_last_used
+                    .get(&candidate.to_lowercase())
+                    .copied()
+                    .unwrap_or("");
+                (candidate, ts)
+            })
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let pool_len = (by_age.len() / 2).max(1);
+        return by_age[pick_random_index(pool_len)].0.to_string();
+    }
+
     let mut suffix: usize = 2;
     loop {
-        for base in DEFAULT_AGENT_NAMES {
-            let candidate = format!("{base}-{suffix}");
-            if !used.contains(&candidate.to_lowercase()) {
-                return candidate;
+        let suffixed: Vec<String> = DEFAULT_AGENT_NAMES
+            .iter()
+            .map(|base| format!("{base}-{suffix}"))
+            .filter(|candidate| !active_used.contains(&candidate.to_lowercase()))
+            .collect();
+        if !suffixed.is_empty() {
+            let never_archived: Vec<&String> = suffixed
+                .iter()
+                .filter(|candidate| !archived_last_used.contains_key(&candidate.to_lowercase()))
+                .collect();
+            if !never_archived.is_empty() {
+                return never_archived[pick_random_index(never_archived.len())].clone();
             }
+            return suffixed[pick_random_index(suffixed.len())].clone();
         }
         suffix += 1;
     }
@@ -229,9 +302,10 @@ impl DaemonRuntime {
         let project = resolve_project(&params.project, &projects)?;
         let repo_path = canonical_or_raw(&project.path);
 
-        let existing_agents = self.store.list_agents(false)?;
-        let occupied_paths: HashSet<PathBuf> = existing_agents
+        let all_agents = self.store.list_agents(true)?;
+        let occupied_paths: HashSet<PathBuf> = all_agents
             .iter()
+            .filter(|w| w.status != AgentStatus::Archived)
             .map(|w| canonical_or_raw(w.worktree_path.as_deref().unwrap_or(&w.repo_path)))
             .collect();
 
@@ -256,7 +330,7 @@ impl DaemonRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| pick_auto_agent_name(&existing_agents));
+            .unwrap_or_else(|| pick_auto_agent_name(&all_agents));
 
         let (worktree_path, branch_name, base_ref, created_new_worktree) = if use_pool {
             let branch = match params

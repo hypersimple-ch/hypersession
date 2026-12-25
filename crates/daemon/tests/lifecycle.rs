@@ -457,19 +457,37 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
 
 #[tokio::test]
 async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_collision_suffix() {
+    use hypersession_daemon::DEFAULT_AGENT_NAMES;
+    use hypersession_terminal::slugify_branch_name;
+
+    // Verify all newly added names are included.
+    for added in [
+        "Scooby", "Dumbo", "Bambi", "Tigrou", "Riri", "Fifi", "Loulou", "Scrat", "Sid", "Pingu",
+    ] {
+        assert!(
+            DEFAULT_AGENT_NAMES.contains(&added),
+            "missing expected name {added}"
+        );
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     let projects_root = tmp.path().join("projects");
     let repo = projects_root.join("alpha");
     init_real_repo(&repo);
     let canonical_repo = std::fs::canonicalize(&repo).unwrap();
 
-    // Pre-create agent/milou so the first auto-named agent (Milou) hits a git branch collision.
-    git(&canonical_repo, &["branch", "agent/milou"]);
+    // Pre-create agent/<slug> for every default name so the first auto-named agent hits a git branch collision.
+    for name in DEFAULT_AGENT_NAMES {
+        git(
+            &canonical_repo,
+            &["branch", &format!("agent/{}", slugify_branch_name(name))],
+        );
+    }
 
     let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
     let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend.clone());
 
-    // First auto-named agent gets Milou; branch gets a short disambiguating suffix because agent/milou exists.
+    // First auto-named agent gets a name from DEFAULT_AGENT_NAMES and a disambiguated branch suffix.
     let c1 = runtime
         .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
@@ -478,15 +496,21 @@ async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_coll
         })
         .await
         .unwrap();
-    assert_eq!(c1.agent.name, "Milou");
+    assert!(
+        DEFAULT_AGENT_NAMES.contains(&c1.agent.name.as_str()),
+        "unexpected name {}",
+        c1.agent.name
+    );
     assert_eq!(c1.base_branch, "main");
+    let slug1 = slugify_branch_name(&c1.agent.name);
+    let prefix1 = format!("agent/{slug1}-");
     let b1 = c1.agent.branch_name.as_deref().unwrap();
     assert!(
-        b1.starts_with("agent/milou-") && b1.len() > "agent/milou-".len(),
-        "expected collision suffix on {b1}"
+        b1.starts_with(&prefix1) && b1.len() > prefix1.len(),
+        "expected collision suffix on {b1} for {slug1}"
     );
 
-    // Second auto-named agent gets next unused fictional name (Paf) with clean agent/paf branch.
+    // Second auto-named agent gets a different unused name from DEFAULT_AGENT_NAMES.
     let c2 = runtime
         .create_agent_detailed(CreateAgentParams {
             project: "alpha".into(),
@@ -495,11 +519,18 @@ async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_coll
         })
         .await
         .unwrap();
-    assert_eq!(c2.agent.name, "Paf");
-    assert_eq!(c2.agent.branch_name.as_deref(), Some("agent/paf"));
+    assert!(
+        DEFAULT_AGENT_NAMES.contains(&c2.agent.name.as_str()),
+        "unexpected name {}",
+        c2.agent.name
+    );
+    assert_ne!(
+        c2.agent.name.to_lowercase(),
+        c1.agent.name.to_lowercase()
+    );
     assert_eq!(c2.base_branch, "main");
 
-    // Case-insensitive collision check: an active agent named "JACK" skips Jack and picks Groot.
+    // Case-insensitive collision check: an active agent named "JACK" is never picked again.
     let mut manual = c2.agent.clone();
     manual.id = "manual-jack".into();
     manual.name = "JACK".into();
@@ -516,8 +547,20 @@ async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_coll
         })
         .await
         .unwrap();
-    assert_eq!(c3.agent.name, "Groot");
-    assert_eq!(c3.agent.branch_name.as_deref(), Some("agent/groot"));
+    assert!(
+        DEFAULT_AGENT_NAMES.contains(&c3.agent.name.as_str()),
+        "unexpected name {}",
+        c3.agent.name
+    );
+    assert_ne!(c3.agent.name.to_lowercase(), "jack");
+    assert_ne!(
+        c3.agent.name.to_lowercase(),
+        c1.agent.name.to_lowercase()
+    );
+    assert_ne!(
+        c3.agent.name.to_lowercase(),
+        c2.agent.name.to_lowercase()
+    );
 
     // Explicit name overrides auto-naming and uses agent/<slug>.
     let c4 = runtime
@@ -534,9 +577,9 @@ async fn create_agent_auto_names_fictional_characters_uses_agent_branch_and_coll
 
     // Backend spawn requests receive the resolved agent names.
     let spawned = backend.spawned.lock().unwrap();
-    assert_eq!(spawned[0].name.as_deref(), Some("Milou"));
-    assert_eq!(spawned[1].name.as_deref(), Some("Paf"));
-    assert_eq!(spawned[2].name.as_deref(), Some("Groot"));
+    assert_eq!(spawned[0].name.as_deref(), Some(c1.agent.name.as_str()));
+    assert_eq!(spawned[1].name.as_deref(), Some(c2.agent.name.as_str()));
+    assert_eq!(spawned[2].name.as_deref(), Some(c3.agent.name.as_str()));
     assert_eq!(spawned[3].name.as_deref(), Some("Custom Bot"));
 }
 
@@ -648,8 +691,98 @@ async fn create_agent_auto_name_falls_back_to_numeric_suffix_when_list_exhausted
         })
         .await
         .unwrap();
-    assert_eq!(w.name, "Milou-2");
-    assert_eq!(w.branch_name.as_deref(), Some("agent/milou-2"));
+    assert!(
+        w.name.ends_with("-2"),
+        "expected numeric suffix -2, got {}",
+        w.name
+    );
+    let expected_branch = format!(
+        "agent/{}",
+        hypersession_terminal::slugify_branch_name(&w.name)
+    );
+    assert_eq!(w.branch_name.as_deref(), Some(expected_branch.as_str()));
+}
+
+#[tokio::test]
+async fn create_agent_auto_name_avoids_recently_archived_names() {
+    use hypersession_daemon::DEFAULT_AGENT_NAMES;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_root = tmp.path().join("projects");
+    let repo = projects_root.join("delta");
+    init_real_repo(&repo);
+
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
+    let (runtime, store) = make_runtime(tmp.path(), vec![projects_root], backend);
+
+    // Archive every name except the last one; the new agent must pick the never-archived name.
+    let last_name = *DEFAULT_AGENT_NAMES.last().unwrap();
+    for (idx, name) in DEFAULT_AGENT_NAMES
+        .iter()
+        .take(DEFAULT_AGENT_NAMES.len() - 1)
+        .enumerate()
+    {
+        let ts = format!("2026-12-24T00:{:02}:00Z", idx);
+        store
+            .upsert_agent(&hypersession_core::Agent {
+                id: format!("arch-{idx}"),
+                cli: AgentCli::Omp,
+                name: (*name).to_string(),
+                adopted: false,
+                pid: 9000 + idx as u32,
+                proc_start_time: None,
+                kitty_socket: Some("unix:/tmp/kitty-test".into()),
+                kitty_window_id: Some(900 + idx as u64),
+                session_id: None,
+                transcript_path: None,
+                repo_path: repo.clone(),
+                worktree_path: None,
+                branch_name: None,
+                model: None,
+                status: AgentStatus::Archived,
+                last_summary: None,
+                needs_from_user: None,
+                pending_question: None,
+                last_turn_source: None,
+                last_cursor: None,
+                created_at: ts.clone(),
+                updated_at: ts,
+            })
+            .unwrap();
+    }
+
+    let w1 = runtime
+        .create_agent(CreateAgentParams {
+            project: "delta".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(w1.name, last_name);
+
+    // Now archive that last agent too with the newest timestamp.
+    let mut w1_arch = w1.clone();
+    w1_arch.status = AgentStatus::Archived;
+    w1_arch.updated_at = "2026-12-25T12:00:00Z".into();
+    store.upsert_agent(&w1_arch).unwrap();
+
+    // Next agent must pick from the oldest archived half, never the most recently archived one.
+    let w2 = runtime
+        .create_agent(CreateAgentParams {
+            project: "delta".into(),
+            focus: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let half = DEFAULT_AGENT_NAMES.len() / 2;
+    assert!(
+        DEFAULT_AGENT_NAMES[..half].contains(&w2.name.as_str()),
+        "expected name from oldest half {:?}, got {}",
+        &DEFAULT_AGENT_NAMES[..half],
+        w2.name
+    );
 }
 
 #[tokio::test]
