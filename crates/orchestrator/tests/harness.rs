@@ -2969,7 +2969,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
         assert!(
-            user_prompt.contains("allow_clarification: false"),
+            user_prompt.contains("allow_clarification: true"),
             "{user_prompt}"
         );
         assert!(user_prompt.contains("Dialogue:\n"), "{user_prompt}");
@@ -3090,7 +3090,7 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
             "{user_prompt}"
         );
         assert!(
-            user_prompt.contains("allow_clarification: false"),
+            user_prompt.contains("allow_clarification: true"),
             "{user_prompt}"
         );
         assert!(user_prompt.contains("Dialogue:\n"), "{user_prompt}");
@@ -6805,6 +6805,637 @@ async fn harness_supervisor_resets_clarification_rounds_on_focus_switch_cancel_s
             "request {idx} must start at clarification_round: 0 / 2 after reset: {prompt}"
         );
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_call_skill_gates_prompted_and_bypasses_empty_prompt() {
+    use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        // 1. grill-me round 1 -> needs_clarification
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Which module should grill-me focus on?",
+                Some("Focus on auth middleware."),
+            ),
+            Duration::ZERO,
+        ),
+        // 2. grill-me round 2 (follow-up answer) -> Ready
+        (
+            "200 OK",
+            refiner_ok_body("Grill the auth middleware token refresh edge cases."),
+            Duration::ZERO,
+        ),
+        // 3. skip_clarification: true -> allow_clarification: false
+        (
+            "200 OK",
+            refiner_ok_body("Grill the retry logic right now."),
+            Duration::ZERO,
+        ),
+        // 4. round cap check: round 1 -> needs_clarification
+        (
+            "200 OK",
+            gate_needs_clarification_body("First question?", None),
+            Duration::ZERO,
+        ),
+        // 5. round cap check: round 2 -> needs_clarification
+        (
+            "200 OK",
+            gate_needs_clarification_body("Second question?", None),
+            Duration::ZERO,
+        ),
+        // 6. round cap check: round 3 -> allow_clarification: false -> Ready
+        (
+            "200 OK",
+            refiner_ok_body("Proceed with default scope."),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(gate_url, Some("sk-skill-gate"));
+    backend.skills.lock().unwrap().push(SkillEntry {
+        name: "grill-me".into(),
+        slash_command: "/grill-me".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+    });
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 0. Empty prompt call_skill bypasses the Gate completely.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-empty".into()),
+        transcript: "Run grill-me.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-empty".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "   " }),
+    });
+    wait_for("c-skill-empty done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-empty")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 0);
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap()[0].message,
+        "/grill-me"
+    );
+
+    // 1. Non-empty prompt enters the Gate, holds execution, preserves buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-1".into()),
+        transcript: "Run grill-me on the backend.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-1".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "on the backend" }),
+    });
+    wait_for("c-skill-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-1")
+    })
+    .await;
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap().len(),
+        1,
+        "call_skill must be held on needs_clarification"
+    );
+    let out1 = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-skill-1")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(out1["ok"], true);
+    assert_eq!(out1["status"], "needs_clarification");
+    assert_eq!(out1["question"], "Which module should grill-me focus on?");
+    assert_eq!(out1["defaultSuggestion"], "Focus on auth middleware.");
+    assert_eq!(out1["round"], 1);
+    assert_eq!(out1["maxRounds"], 2);
+    assert_eq!(out1["agent"]["id"], "w-nav");
+
+    // 2. Follow-up answer preserves first turn and merges into dispatched skill prompt.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-2".into()),
+        transcript: "Auth middleware token refresh edge cases.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-2".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "auth middleware token refresh edge cases" }),
+    });
+    wait_for("c-skill-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-2")
+    })
+    .await;
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap()[1].message,
+        "/grill-me Grill the auth middleware token refresh edge cases."
+    );
+
+    // 3. skip_clarification: true sends allow_clarification: false.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-3".into()),
+        transcript: "Run grill-me on retry logic, skip questions.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-skip".into(),
+        name: "call_skill".into(),
+        arguments: json!({
+            "skill": "grill-me",
+            "prompt": "retry logic",
+            "skip_clarification": true
+        }),
+    });
+    wait_for("c-skill-skip done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-skip")
+    })
+    .await;
+
+    // 4-6. Round cap: two needs_clarification rounds force allow_clarification: false on round 3.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-cap-1".into()),
+        transcript: "Run grill-me on something.".into(),
+    });
+    for (call_id, prompt) in [
+        ("c-cap-1", "something"),
+        ("c-cap-2", "still unclear"),
+        ("c-cap-3", "just go ahead"),
+    ] {
+        model.emit(ModelEvent::ToolCallRequested {
+            call_id: call_id.into(),
+            name: "call_skill".into(),
+            arguments: json!({ "skill": "grill-me", "prompt": prompt }),
+        });
+        wait_for(call_id, || {
+            state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == call_id)
+        })
+        .await;
+    }
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting for gate server");
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 6);
+
+    let p0 = gate_user_prompt_from_req(&reqs[0]);
+    assert!(p0.contains("allow_clarification: true"));
+    assert!(p0.contains("clarification_round: 0 / 2"));
+
+    let p1 = gate_user_prompt_from_req(&reqs[1]);
+    assert!(p1.contains("allow_clarification: true"));
+    assert!(p1.contains("clarification_round: 1 / 2"));
+    assert!(p1.contains("Run grill-me on the backend."));
+    assert!(p1.contains("Auth middleware token refresh edge cases."));
+
+    let p2 = gate_user_prompt_from_req(&reqs[2]);
+    assert!(p2.contains("allow_clarification: false"));
+
+    assert!(gate_user_prompt_from_req(&reqs[3]).contains("clarification_round: 0 / 2"));
+    assert!(gate_user_prompt_from_req(&reqs[4]).contains("clarification_round: 1 / 2"));
+    let p5 = gate_user_prompt_from_req(&reqs[5]);
+    assert!(p5.contains("clarification_round: 2 / 2"));
+    assert!(p5.contains("allow_clarification: false"));
+
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap()[3].message,
+        "/grill-me Proceed with default scope."
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_inline_create_agent_spawns_idle_on_needs_clarification_and_carries_round_to_dispatch()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        // 1. Inline create_agent -> needs_clarification (round 1)
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Which bug in alpha should I fix?",
+                Some("Fix the reconnect timeout bug."),
+            ),
+            Duration::ZERO,
+        ),
+        // 2. Follow-up dispatch_to_agent -> needs_clarification (round 2)
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Should I add a regression test as well?",
+                Some("Yes, add a unit test."),
+            ),
+            Duration::ZERO,
+        ),
+        // 3. Round 3 dispatch_to_agent -> capped at allow_clarification: false -> Ready
+        (
+            "200 OK",
+            refiner_ok_body("Fix the reconnect timeout bug in alpha and add a unit test."),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), gate_url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-inline-create".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(
+        hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn(),
+    );
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. User asks to create an agent with an ambiguous inline prompt.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-create-1".into()),
+        transcript: "Spawn an agent on alpha to fix the bug.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-create-1".into(),
+        name: "create_agent".into(),
+        arguments: json!({ "project": "alpha", "prompt": "fix the bug" }),
+    });
+    wait_for("c-create-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-create-1")
+    })
+    .await;
+
+    // Agent spawned immediately as Idle with prompt stripped and Focus shifted.
+    let spawned = backend.spawned.lock().unwrap().clone();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(
+        spawned[0].prompt, None,
+        "inline prompt must be stripped when Gate returns needs_clarification"
+    );
+    let create_out = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-create-1")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(create_out["ok"], true);
+    assert_eq!(create_out["status"], "needs_clarification");
+    assert_eq!(create_out["question"], "Which bug in alpha should I fix?");
+    assert_eq!(
+        create_out["defaultSuggestion"],
+        "Fix the reconnect timeout bug."
+    );
+    assert_eq!(create_out["round"], 1);
+    assert_eq!(create_out["maxRounds"], 2);
+    let created_id = create_out["agent"]["id"].as_str().unwrap().to_string();
+    assert_eq!(create_out["agent"]["status"], "idle");
+    assert!(
+        create_out["baseBranch"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty()),
+        "create_agent needs_clarification payload must include baseBranch: {create_out}"
+    );
+    assert_eq!(
+        store.get_focus().unwrap().as_deref(),
+        Some(created_id.as_str()),
+        "Focus must shift immediately to the newly created Idle Agent"
+    );
+
+    // 2. Follow-up dispatch_to_agent carries forward round 1 -> sends 1 / 2 and preserved buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-create-2".into()),
+        transcript: "The reconnect timeout bug.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-after-create-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Fix the reconnect timeout bug" }),
+    });
+    wait_for("c-dp-after-create-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-after-create-1")
+    })
+    .await;
+    assert!(
+        backend.dispatches.lock().unwrap().is_empty(),
+        "round 2 dispatch must still be held on needs_clarification"
+    );
+    let dp1_out = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-dp-after-create-1")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(dp1_out["status"], "needs_clarification");
+    assert_eq!(dp1_out["round"], 2);
+    assert_eq!(dp1_out["maxRounds"], 2);
+
+    // 3. Round 3 dispatch_to_agent hits the 2-round cap and dispatches merged prompt.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-create-3".into()),
+        transcript: "Yes, add a unit test.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-after-create-2".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Fix the reconnect timeout bug and add a unit test" }),
+    });
+    wait_for("c-dp-after-create-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-after-create-2")
+    })
+    .await;
+
+    let dispatches = backend.dispatches.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].agent_id, created_id);
+    assert_eq!(
+        dispatches[0].message,
+        "Fix the reconnect timeout bug in alpha and add a unit test."
+    );
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting for gate server");
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 3);
+
+    let p0 = gate_user_prompt_from_req(&reqs[0]);
+    assert!(p0.contains("allow_clarification: true"));
+    assert!(p0.contains("clarification_round: 0 / 2"));
+
+    let p1 = gate_user_prompt_from_req(&reqs[1]);
+    assert!(p1.contains("allow_clarification: true"));
+    assert!(p1.contains("clarification_round: 1 / 2"));
+    assert!(
+        p1.contains("Spawn an agent on alpha to fix the bug."),
+        "preserved transcript from inline create_agent must be forwarded: {p1}"
+    );
+    assert!(p1.contains("The reconnect timeout bug."));
+
+    let p2 = gate_user_prompt_from_req(&reqs[2]);
+    assert!(p2.contains("clarification_round: 2 / 2"));
+    assert!(p2.contains("allow_clarification: false"));
+    assert!(p2.contains("Spawn an agent on alpha to fix the bug."));
+    assert!(p2.contains("The reconnect timeout bug."));
+    assert!(p2.contains("Yes, add a unit test."));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_inline_create_agent_from_active_focus_preserves_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            gate_needs_clarification_body("Which bug should alpha fix?", None),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Fix the reconnect timeout bug in alpha."),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), gate_url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-inline-focus".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let prev = sample_agent("w-prev", "Prev", AgentStatus::Idle);
+    store.upsert_agent(&prev).unwrap();
+    store.set_focus(Some("w-prev")).unwrap();
+
+    let backend = Arc::new(
+        hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn(),
+    );
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-1".into()),
+        transcript: "Spawn a new agent on alpha to fix the bug.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-create-focus".into(),
+        name: "create_agent".into(),
+        arguments: json!({ "project": "alpha", "prompt": "fix the bug" }),
+    });
+    wait_for("c-create-focus done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-create-focus")
+    })
+    .await;
+
+    let create_out = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-create-focus")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(create_out["status"], "needs_clarification");
+    let created_id = create_out["agent"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        store.get_focus().unwrap().as_deref(),
+        Some(created_id.as_str())
+    );
+
+    // Follow-up dispatch must still carry round 1 and the original spoken turn.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-2".into()),
+        transcript: "The reconnect timeout bug.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-focus".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Fix the reconnect timeout bug" }),
+    });
+    wait_for("c-dp-focus done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-focus")
+    })
+    .await;
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting for gate server");
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 2);
+    let p1 = gate_user_prompt_from_req(&reqs[1]);
+    assert!(
+        p1.contains("clarification_round: 1 / 2"),
+        "round 1 must survive focus shift from w-prev to newly created agent: {p1}"
+    );
+    assert!(
+        p1.contains("Spawn a new agent on alpha to fix the bug."),
+        "transcript buffer must survive focus shift from w-prev to newly created agent: {p1}"
+    );
 
     handle.shutdown().await;
 }

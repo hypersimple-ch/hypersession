@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersession_core::{
@@ -36,6 +37,7 @@ pub(crate) struct ToolCompletion {
     pub(crate) cancelled: bool,
     pub(crate) transcript_watermark: Option<TranscriptWatermark>,
     pub(crate) clear_transcript_on_error: bool,
+    pub(crate) inline_create_clarification: bool,
 }
 
 pub(crate) enum CompletedToolOutcome {
@@ -101,6 +103,7 @@ pub(crate) struct ToolRunner {
     in_flight_tools: HashMap<String, InFlightTool>,
     last_dispatch: Option<RecentDispatch>,
     clarification_rounds: HashMap<String, u8>,
+    pending_inline_create_clarifications: Arc<AtomicUsize>,
 }
 
 impl ToolRunner {
@@ -118,6 +121,12 @@ impl ToolRunner {
 
     pub(crate) fn clear_clarification_rounds(&mut self) {
         self.clarification_rounds.clear();
+    }
+
+    pub(crate) fn has_pending_inline_create_clarification(&self) -> bool {
+        self.pending_inline_create_clarifications
+            .load(Ordering::Acquire)
+            > 0
     }
 
     pub(crate) fn cancel_all(&mut self) {
@@ -224,6 +233,8 @@ impl ToolRunner {
         let call_id_task = call_id.clone();
         let name_task = name.clone();
         let mut cancel_rx_check = cancel_tx.subscribe();
+        let pending_inline_create_clarifications =
+            self.pending_inline_create_clarifications.clone();
 
         let task = tokio::spawn(async move {
             let args_for_log = arguments.clone();
@@ -255,7 +266,12 @@ impl ToolRunner {
                     allow_clarification,
                     clarification_round,
                 } => {
-                    let target_agent = if matches!(mode, PromptRefinementMode::Dispatch) {
+                    let is_inline_create =
+                        matches!(mode, PromptRefinementMode::InlineAgentCreate);
+                    let target_agent = if matches!(
+                        mode,
+                        PromptRefinementMode::Dispatch | PromptRefinementMode::Skill { .. }
+                    ) {
                         runtime.find_target_agent(arguments.get("agent").and_then(Value::as_str))
                     } else {
                         None
@@ -294,7 +310,48 @@ impl ToolRunner {
                             );
                             return;
                         }
-                        GateStepOutcome::NeedsClarification(output) => {
+                        GateStepOutcome::NeedsClarification(clarification_output) => {
+                            if is_inline_create {
+                                pending_inline_create_clarifications
+                                    .fetch_add(1, Ordering::AcqRel);
+                                if let Some(obj) = arguments.as_object_mut() {
+                                    obj.remove(target_field);
+                                }
+                                let mut output =
+                                    registry.execute(&name_task, arguments, ctx).await;
+                                if output.get("ok").and_then(Value::as_bool) == Some(true)
+                                    && let (Some(out_obj), Some(clar_obj)) = (
+                                        output.as_object_mut(),
+                                        clarification_output.as_object(),
+                                    )
+                                {
+                                    for key in [
+                                        "status",
+                                        "question",
+                                        "defaultSuggestion",
+                                        "round",
+                                        "maxRounds",
+                                    ] {
+                                        if let Some(val) = clar_obj.get(key) {
+                                            out_obj.insert(key.to_string(), val.clone());
+                                        }
+                                    }
+                                }
+                                let _ = done_tx.send(true);
+                                let cancelled = *cancel_rx_check.borrow();
+                                let _ = tool_done_tx.send(ToolCompletion {
+                                    call_id: call_id_task,
+                                    name: name_task,
+                                    arguments: args_for_log,
+                                    dispatched_message: None,
+                                    output,
+                                    cancelled,
+                                    transcript_watermark: None,
+                                    clear_transcript_on_error: false,
+                                    inline_create_clarification: true,
+                                });
+                                return;
+                            }
                             let _ = done_tx.send(true);
                             let cancelled = *cancel_rx_check.borrow();
                             let _ = tool_done_tx.send(ToolCompletion {
@@ -302,10 +359,11 @@ impl ToolRunner {
                                 name: name_task,
                                 arguments: args_for_log,
                                 dispatched_message: None,
-                                output,
+                                output: clarification_output,
                                 cancelled,
                                 transcript_watermark: None,
                                 clear_transcript_on_error: false,
+                                inline_create_clarification: false,
                             });
                             return;
                         }
@@ -386,6 +444,7 @@ impl ToolRunner {
                                     cancelled,
                                     transcript_watermark: None,
                                     clear_transcript_on_error: false,
+                                    inline_create_clarification: false,
                                 });
                                 return;
                             }
@@ -414,6 +473,7 @@ impl ToolRunner {
                 cancelled,
                 transcript_watermark,
                 clear_transcript_on_error,
+                inline_create_clarification: false,
             });
         });
 
@@ -435,6 +495,10 @@ impl ToolRunner {
         registry: &ToolRegistry,
         transcript_buffer: &mut TranscriptBuffer,
     ) -> CompletedToolOutcome {
+        if done.inline_create_clarification {
+            self.pending_inline_create_clarifications
+                .fetch_sub(1, Ordering::AcqRel);
+        }
         let was_cancelled = self
             .in_flight_tools
             .remove(&done.call_id)
@@ -458,19 +522,21 @@ impl ToolRunner {
             .get("status")
             .and_then(Value::as_str)
             == Some("needs_clarification");
-        if is_dedup_tool {
-            if is_needs_clarification {
+        if is_needs_clarification {
+            if is_dedup_tool {
                 self.last_dispatch = None;
-                if let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str) {
-                    let round = done
-                        .output
-                        .get("round")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1) as u8;
-                    self.clarification_rounds
-                        .insert(agent_id.to_string(), round);
-                }
-            } else if ok
+            }
+            if let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str) {
+                let round = done
+                    .output
+                    .get("round")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u8;
+                self.clarification_rounds
+                    .insert(agent_id.to_string(), round);
+            }
+        } else if is_dedup_tool {
+            if ok
                 && !has_structured_question_args(&done.arguments)
                 && let Some(raw_msg) = done.arguments.get("message").and_then(Value::as_str)
                 && let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str)
@@ -509,8 +575,7 @@ impl ToolRunner {
             }
         ) {
             self.clarification_rounds.clear();
-        } else if !is_needs_clarification
-            && ok
+        } else if ok
             && let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str)
         {
             self.clarification_rounds.remove(agent_id);
@@ -604,22 +669,23 @@ fn compute_allow_clarification(
     clarification_round: u8,
     runtime: &DaemonRuntime,
 ) -> bool {
-    if !matches!(mode, PromptRefinementMode::Dispatch) {
-        return false;
-    }
     if is_skip_clarification_requested(arguments) {
         return false;
     }
     if dispatch_mode_str(arguments) == "interrupt" {
         return false;
     }
-    if is_dispatch_answering_question(arguments, runtime) {
+    if matches!(mode, PromptRefinementMode::Dispatch)
+        && is_dispatch_answering_question(arguments, runtime)
+    {
         return false;
     }
     if clarification_round >= DEFAULT_MAX_CLARIFICATION_ROUNDS {
         return false;
     }
-    if is_short_mid_turn_steer_followup(arguments, target_agent, dialogue, clarification_round) {
+    if matches!(mode, PromptRefinementMode::Dispatch)
+        && is_short_mid_turn_steer_followup(arguments, target_agent, dialogue, clarification_round)
+    {
         return false;
     }
     true
@@ -687,7 +753,7 @@ fn plan_tool_transcript(
                 }
             } else {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
-                let allow_clarification = matches!(mode, PromptRefinementMode::Dispatch);
+                let allow_clarification = true;
                 ToolTranscriptPlan::Refine {
                     mode,
                     target_field,
@@ -792,6 +858,7 @@ fn send_cancelled_completion(
         cancelled: true,
         transcript_watermark: None,
         clear_transcript_on_error: false,
+        inline_create_clarification: false,
     });
 }
 
@@ -975,6 +1042,7 @@ mod tests {
                 cancelled: false,
                 transcript_watermark: Some(wm),
                 clear_transcript_on_error: true,
+                inline_create_clarification: false,
             },
             &registry,
             &mut buf,
