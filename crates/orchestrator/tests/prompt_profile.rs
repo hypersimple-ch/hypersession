@@ -108,6 +108,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("never ask for a model first"));
     assert!(instructions.contains("reset_worker_branch"));
     assert!(instructions.contains("baseBranch"));
+    assert!(instructions.contains("call_skill"));
 }
 
 #[test]

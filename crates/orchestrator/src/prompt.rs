@@ -72,7 +72,8 @@ Match the user's spoken language (French or English)."
    - `[TURN_BOUNDARY:AUTO_FOCUS]`: Focus already switched; state update + blocker in 1 short sentence.\n\
    - `[TURN_BOUNDARY:BRIEFING]`: Focus unchanged; 1 short phrase per waiting Worker (name + need), then ask in 3–5 words which to focus, then call `switch_focus`.\n\
 7. Creating a Worker: call `create_worker` immediately using configured SQLite defaults (never ask for a model first). Pass optional `baseBranch`, `model`, `provider`, or `name` only when requested. After spawning, confirm concisely with the Worker's name, model, and base branch.\n\
-8. Resetting a Worker's base branch: if the user asks to start an existing Worker from a different local branch, call `reset_worker_branch` with `baseBranch` (only set `force: true` if explicitly requested after a dirty-worktree refusal)."
+8. Resetting a Worker's base branch: if the user asks to start an existing Worker from a different local branch, call `reset_worker_branch` with `baseBranch` (only set `force: true` if explicitly requested after a dirty-worktree refusal).\n\
+9. Calling a skill or slash command: when the user asks to use a skill or slash command, call `call_skill` with the spoken skill name and optional `prompt` instead of guessing raw slash syntax via `dispatch_to_worker`. If `call_skill` returns `ambiguous` or `not_found` with `suggestions`: when one candidate clearly matches a voice-transcription error of what the user said, immediately retry `call_skill` with that exact name; when genuinely ambiguous among multiple candidates, ask in 1 short sentence which one to run; when `suggestions` is empty, concisely tell the user the skill was not found."
             .to_string(),
     );
 

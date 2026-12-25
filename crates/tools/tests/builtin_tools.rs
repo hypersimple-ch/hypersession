@@ -9,8 +9,9 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, SpawnWorkerRequest,
-    SpawnedWorkerHandle, TransportError, WorkerBackend, WorkerContext, WorkerLivenessReport,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, SkillEntry, SkillKind,
+    SkillSource, SpawnWorkerRequest, SpawnedWorkerHandle, TransportError, WorkerBackend,
+    WorkerContext, WorkerLivenessReport,
 };
 use hypersession_tools::{
     ToolContext, builtin_tool_registry, GROUP_ATTENTION, GROUP_WORKERS_CONTROL,
@@ -21,9 +22,11 @@ use serde_json::json;
 #[derive(Default)]
 struct FakeWorkerBackend {
     models: Mutex<Vec<String>>,
+    skills: Mutex<Vec<SkillEntry>>,
     screen_text: Mutex<String>,
     next_spawn_pid: Mutex<u32>,
     dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
+    slash_dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
     cancels: Mutex<Vec<String>>,
     controls: Mutex<Vec<(String, CliControlAction)>>,
     answers: Mutex<Vec<(String, String, String)>>,
@@ -83,6 +86,23 @@ impl WorkerBackend for FakeWorkerBackend {
             .lock()
             .unwrap()
             .push((worker.id.clone(), message.to_string(), mode));
+        Ok(())
+    }
+
+    async fn list_skills(&self, _worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+        Ok(self.skills.lock().unwrap().clone())
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        worker: &Worker,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        self.slash_dispatches
+            .lock()
+            .unwrap()
+            .push((worker.id.clone(), command_text.to_string(), mode));
         Ok(())
     }
 
@@ -195,9 +215,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 14 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 15 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 14);
+    assert_eq!(active_specs.len(), 15);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -215,6 +235,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         ("read_worker_context", GROUP_WORKERS_READ),
         ("get_worker_diff", GROUP_WORKERS_READ),
         ("dispatch_to_worker", GROUP_WORKERS_CONTROL),
+        ("call_skill", GROUP_WORKERS_CONTROL),
         ("answer_worker_question", GROUP_WORKERS_CONTROL),
         ("switch_focus", GROUP_WORKERS_CONTROL),
         ("control_worker_cli", GROUP_WORKERS_CONTROL),
@@ -645,4 +666,116 @@ async fn reset_worker_branch_tool_handles_clean_dirty_and_force_and_dispatches_c
         )
         .await;
     assert_eq!(forced["ok"], true, "{forced}");
+}
+
+#[tokio::test]
+async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let cfg = AppConfig::defaults(db.clone(), sock);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeWorkerBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = builtin_tool_registry(runtime);
+
+    store
+        .upsert_worker(&Worker {
+            id: "w-agy".into(),
+            cli: WorkerCli::Agy,
+            name: "AgyWorker".into(),
+            adopted: true,
+            pid: 8001,
+            proc_start_time: Some(1),
+            kitty_socket: Some("unix:/tmp/k".into()),
+            kitty_window_id: Some(1),
+            session_id: None,
+            transcript_path: None,
+            repo_path: repo.clone(),
+            worktree_path: None,
+            branch_name: None,
+            model: None,
+            status: WorkerStatus::Idle,
+            last_summary: None,
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .unwrap();
+    store.set_focus(Some("w-agy")).unwrap();
+
+    *backend.skills.lock().unwrap() = vec![
+        SkillEntry {
+            name: "grill-me".into(),
+            slash_command: "/grill-me".into(),
+            kind: SkillKind::Skill,
+            source: SkillSource::Global,
+            path: repo.join("SKILL.md"),
+        },
+        SkillEntry {
+            name: "grilling".into(),
+            slash_command: "/grilling".into(),
+            kind: SkillKind::Skill,
+            source: SkillSource::Global,
+            path: repo.join("grilling/SKILL.md"),
+        },
+        SkillEntry {
+            name: "mergeit".into(),
+            slash_command: "/mergeit".into(),
+            kind: SkillKind::Command,
+            source: SkillSource::Global,
+            path: repo.join("mergeit.md"),
+        },
+    ];
+
+    // Exact match with prompt dispatches.
+    let ok = registry
+        .execute(
+            "call_skill",
+            json!({ "skill": "Grill Me", "prompt": "our new tool", "mode": "queue" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["status"], "dispatched");
+    assert_eq!(ok["slashCommand"], "/grill-me");
+    assert_eq!(ok["dispatchedText"], "/grill-me our new tool");
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+
+    // Ambiguous returns ok: false with suggestions (no description field) and does NOT dispatch.
+    let amb = registry
+        .execute(
+            "call_skill",
+            json!({ "skill": "grill" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(amb["ok"], false, "{amb}");
+    assert_eq!(amb["status"], "ambiguous");
+    let suggestions = amb["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 2);
+    assert!(suggestions[0].get("description").is_none());
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+
+    // Unknown returns ok: false with empty suggestions.
+    let missing = registry
+        .execute(
+            "call_skill",
+            json!({ "skill": "totally-missing-xyz" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(missing["status"], "not_found");
+    assert!(missing["suggestions"].as_array().unwrap().is_empty());
 }

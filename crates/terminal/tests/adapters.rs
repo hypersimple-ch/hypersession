@@ -6,7 +6,7 @@ use hypersession_core::DispatchMode;
 use hypersession_terminal::{
     CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
     TransportError, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp, list_omp_models,
+    dispatch_omp, dispatch_slash_command, list_omp_models,
 };
 
 #[derive(Default)]
@@ -326,5 +326,44 @@ async fn control_actions_cover_agy_and_omp_including_plan_screen_check() {
             .map(|(_, _, s, _)| s.as_str())
             .collect::<Vec<_>>(),
         vec!["/clear"]
+    );
+}
+
+#[tokio::test]
+async fn dispatch_slash_command_uses_kitty_without_ipc_and_interrupts_only_when_requested() {
+    let t = RecordingTransport::default();
+
+    dispatch_slash_command(&t, target(400), "/grill-me idea", DispatchMode::Steer)
+        .await
+        .unwrap();
+    dispatch_slash_command(
+        &t,
+        target(400),
+        "/skill:grill-me line1\nline2",
+        DispatchMode::Interrupt,
+    )
+    .await
+    .unwrap();
+
+    assert!(t.ipc_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *t.sent_texts.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, "/grill-me idea".into(), false),
+            (
+                "unix:/tmp/kitty-1".into(),
+                7,
+                "/skill:grill-me line1\nline2".into(),
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        *t.sent_keys.lock().unwrap(),
+        vec![
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Escape".into()]),
+            ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
+        ]
     );
 }

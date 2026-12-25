@@ -13,6 +13,7 @@ use crate::discovery::{DiscoveredWorker, DiscoveryPaths, discover_workers};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
 use crate::questions::{AnswerQuestionResult, answer_agy_question, answer_omp_question};
+use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
 use crate::transcripts::{
     TranscriptEntry, default_agy_transcript_path, default_omp_sessions_dir, read_transcript_tail,
     resolve_omp_transcript_path,
@@ -80,6 +81,19 @@ pub trait WorkerBackend: Send + Sync {
         message: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError>;
+
+    async fn list_skills(&self, _worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        worker: &Worker,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        self.dispatch(worker, command_text, mode).await
+    }
 
     async fn answer_question(
         &self,
@@ -181,6 +195,7 @@ pub struct KittyWorkerBackend {
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
     agy_settings_path: Option<PathBuf>,
+    skill_paths: SkillSearchPaths,
 }
 
 impl KittyWorkerBackend {
@@ -189,6 +204,7 @@ impl KittyWorkerBackend {
             transport,
             discovery_paths,
             agy_settings_path: default_agy_settings_path(),
+            skill_paths: SkillSearchPaths::default_paths(),
         }
     }
 
@@ -196,6 +212,12 @@ impl KittyWorkerBackend {
     /// Pass `None` to disable automatic `trustedWorkspaces` updates.
     pub fn with_agy_settings_path(mut self, path: Option<PathBuf>) -> Self {
         self.agy_settings_path = path;
+        self
+    }
+
+    /// Overrides the search paths used when discovering CLI skills and custom commands.
+    pub fn with_skill_paths(mut self, paths: SkillSearchPaths) -> Self {
+        self.skill_paths = paths;
         self
     }
 
@@ -357,6 +379,26 @@ impl WorkerBackend for KittyWorkerBackend {
             WorkerCli::Omp => dispatch_omp(self.transport.as_ref(), target, message, mode).await,
             WorkerCli::Agy => dispatch_agy(self.transport.as_ref(), target, message, mode).await,
         }
+    }
+
+    async fn list_skills(&self, worker: &Worker) -> Result<Vec<SkillEntry>, TransportError> {
+        let cwd = worker.worktree_path.as_deref().unwrap_or(&worker.repo_path);
+        Ok(discover_skills(worker.cli, cwd, &self.skill_paths))
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        worker: &Worker,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        crate::adapters::dispatch_slash_command(
+            self.transport.as_ref(),
+            worker_target(worker),
+            command_text,
+            mode,
+        )
+        .await
     }
 
     async fn answer_question(
