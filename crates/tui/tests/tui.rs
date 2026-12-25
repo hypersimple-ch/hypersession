@@ -1467,3 +1467,176 @@ fn settings_tui_focus_shortcut_cycles_presets_normalizes_and_rejects_invalid() {
         other => panic!("expected Save, got {other:?}"),
     }
 }
+
+#[test]
+fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
+    use ratatui::style::{Color, Modifier};
+
+    let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
+    snap.status.agent_count = 1;
+    snap.status.attention_count = 1;
+    snap.agents.push(Agent {
+        id: "w-int".into(),
+        cli: AgentCli::Omp,
+        name: "Gizmo".into(),
+        adopted: false,
+        pid: 2020,
+        proc_start_time: Some(100),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: Some("sess-int".into()),
+        session_name: None,
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/repo"),
+        worktree_path: None,
+        branch_name: Some("fix/crash".into()),
+        model: None,
+        status: AgentStatus::Interrupted,
+        previous_status: Some(AgentStatus::Running),
+        last_summary: Some("Mid refactor".into()),
+        needs_from_user: Some("Restore or archive".into()),
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-12-24T00:00:00Z".into(),
+        updated_at: "2026-12-24T00:00:00Z".into(),
+    });
+    snap.attention.push(AttentionItem {
+        id: "a-int".into(),
+        agent_id: "w-int".into(),
+        agent_name: "Gizmo".into(),
+        reason: AttentionReason::Interrupted,
+        summary: "Stopped unexpectedly".into(),
+        needs_from_user: Some("Restore or archive".into()),
+        created_at: "2026-12-24T00:00:01Z".into(),
+        updated_at: "2026-12-24T00:00:01Z".into(),
+    });
+
+    // Wide terminal shows both INTERRUPTED badge (bold magenta) and prior status.
+    let mut wide = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    wide.draw(|frame| render_snapshot(frame, &snap)).unwrap();
+    let wide_text = buffer_text(&wide);
+    assert!(
+        wide_text.contains("INTERRUPTED"),
+        "missing INTERRUPTED badge:\n{wide_text}"
+    );
+    assert!(
+        wide_text.contains("was running"),
+        "missing prior status 'was running':\n{wide_text}"
+    );
+    assert!(
+        wide_text.contains("[interrupted]"),
+        "missing interrupted attention item:\n{wide_text}"
+    );
+
+    let buf = wide.backend().buffer();
+    let mut badge_styled = false;
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        if let Some(byte_idx) = row.find("INTERRUPTED") {
+            let x = row[..byte_idx].chars().count() as u16;
+            badge_styled = (0.."INTERRUPTED".len() as u16).all(|dx| {
+                let cell = &buf[(x + dx, y)];
+                cell.fg == Color::Magenta && cell.modifier.contains(Modifier::BOLD)
+            });
+            break;
+        }
+    }
+    assert!(
+        badge_styled,
+        "INTERRUPTED badge should be bold Color::Magenta"
+    );
+
+    // Narrow terminal keeps INTERRUPTED badge and omits prior status when tight.
+    let mut narrow = Terminal::new(TestBackend::new(50, 24)).unwrap();
+    narrow.draw(|frame| render_snapshot(frame, &snap)).unwrap();
+    let narrow_text = buffer_text(&narrow);
+    assert!(
+        narrow_text.contains("INTERRUPTED"),
+        "narrow terminal should still show INTERRUPTED:\n{narrow_text}"
+    );
+    assert!(
+        !narrow_text.contains("was running"),
+        "narrow terminal should omit prior status when space does not permit:\n{narrow_text}"
+    );
+}
+
+#[tokio::test]
+async fn tui_recovery_keybindings_and_footer_hints() {
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        KeyAction::RestoreSelectedAgent
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+        KeyAction::RestoreAllInterrupted
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)),
+        KeyAction::RestoreAllInterrupted
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        KeyAction::ArchiveSelectedAgent
+    );
+
+    let snap = empty_snapshot(VoiceProvider::Elevenlabs);
+    let frontend = FakeFrontend::new(snap.clone());
+    let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot(frame, &snap))
+        .unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("r:restore"), "footer missing r:restore:\n{text}");
+    assert!(
+        text.contains("R:restore all"),
+        "footer missing R:restore all:\n{text}"
+    );
+    assert!(text.contains("x:archive"), "footer missing x:archive:\n{text}");
+
+    // Verify recovery commands execute cleanly through RuntimeFrontend.
+    frontend
+        .execute(FrontendCommand::RestoreAgent {
+            agent_id: "w-1".into(),
+            resume_turn: None,
+            prompt: None,
+            focus: true,
+        })
+        .await
+        .unwrap();
+    frontend
+        .execute(FrontendCommand::RestoreAllAgents {
+            resume_turn: None,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    frontend
+        .execute(FrontendCommand::ArchiveAgent {
+            agent_id: "w-1".into(),
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        frontend.recorded_commands(),
+        vec![
+            FrontendCommand::RestoreAgent {
+                agent_id: "w-1".into(),
+                resume_turn: None,
+                prompt: None,
+                focus: true,
+            },
+            FrontendCommand::RestoreAllAgents {
+                resume_turn: None,
+                prompt: None,
+            },
+            FrontendCommand::ArchiveAgent {
+                agent_id: "w-1".into(),
+                force: false,
+            },
+        ]
+    );
+}

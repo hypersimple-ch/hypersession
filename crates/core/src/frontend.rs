@@ -5,7 +5,7 @@ use tokio::sync::watch;
 
 use crate::{
     AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    OrchestratorRole, Agent, AgentCli,
+    OrchestratorRole, RestoreFailureInfo, Agent, AgentCli,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +78,26 @@ pub enum FrontendCommand {
     SaveSettings {
         config: AppConfig,
     },
+    RestoreAgent {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_turn: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default = "default_true")]
+        focus: bool,
+    },
+    RestoreAllAgents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_turn: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    ArchiveAgent {
+        agent_id: String,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -90,6 +110,13 @@ pub enum FrontendOutcome {
     Ack,
     Ctl { response: CtlResponse },
     AgentSpawned { agent: Agent },
+    AgentRestored { agent: Agent },
+    AgentsRestored {
+        restored: Vec<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed: Vec<RestoreFailureInfo>,
+    },
+    AgentArchived { agent: Agent },
     AttentionAcknowledged { acknowledged: bool },
     SettingsLoaded { config: AppConfig },
 }
