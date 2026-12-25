@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ struct FakeModelState {
     update_calls: Vec<SessionConfig>,
     update_tools_calls: Vec<Vec<ToolSpec>>,
     fail_update_tools_unsupported: bool,
+    fail_update_session_unsupported: bool,
     sent_audio: Vec<Vec<u8>>,
     sent_silent: Vec<String>,
     sent_user_text: Vec<String>,
@@ -185,12 +186,13 @@ impl RealtimeSession for FakeRealtimeSession {
     }
 
     async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
-        if !self.update_support.supports_in_place() {
-            return Err(VoiceError::Protocol(
-                "in-place update not supported".to_string(),
+        let mut st = self.state.lock().unwrap();
+        if !self.update_support.supports_in_place() || st.fail_update_session_unsupported {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                self.provider.as_str(),
             ));
         }
-        self.state.lock().unwrap().update_calls.push(config.clone());
+        st.update_calls.push(config.clone());
         Ok(())
     }
 
@@ -678,7 +680,7 @@ async fn harness_handles_barge_in_flush_streaming_transcripts_and_silent_sync() 
 }
 
 #[tokio::test]
-async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
+async fn harness_never_auto_announces_on_turn_boundary_and_refreshes_instructions_silently() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let (model, state) =
@@ -711,8 +713,9 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(state.lock().unwrap().sent_user_text.is_empty());
+    assert!(state.lock().unwrap().update_calls.is_empty());
 
-    // 1 waiting -> ConfirmNext + prompt, Focus unchanged, queue retained.
+    // 1 waiting -> TurnBoundary must NOT send synthetic user prompt; Focus unchanged, queue retained.
     let w1 = sample_agent("w1", "Auth", AgentStatus::NeedsInput);
     store.upsert_agent(&w1).unwrap();
     store
@@ -723,23 +726,29 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
         provider: VoiceProvider::Openai,
         response_id: Some("r1".to_string()),
     });
-    wait_for("confirm-next prompt sent", || {
-        state.lock().unwrap().sent_user_text.len() == 1
+    wait_for("silent session instruction refresh", || {
+        state.lock().unwrap().update_calls.len() == 1
     })
     .await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
     assert!(store.get_focus().unwrap().is_none());
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(state.lock().unwrap().sent_user_text[0].contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
+    assert!(
+        state.lock().unwrap().update_calls[0]
+            .instructions
+            .contains("Auth")
+    );
 
-    // Repeating TurnBoundary with the same unconfirmed item must NOT re-announce it.
+    // Repeating TurnBoundary with unchanged state must skip redundant update_session calls.
     model.emit(ModelEvent::TurnBoundary {
         provider: VoiceProvider::Openai,
         response_id: Some("r1b".to_string()),
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert_eq!(state.lock().unwrap().sent_user_text.len(), 1);
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
+    assert_eq!(state.lock().unwrap().update_calls.len(), 1);
 
-    // >1 waiting -> Briefing, Focus unchanged.
+    // >1 waiting -> still zero synthetic user turn prompts; instructions refresh silently.
     let mut w2 = sample_agent("w2", "Billing", AgentStatus::NeedsInput);
     w2.pid = 1002;
     let mut w3 = sample_agent("w3", "Search", AgentStatus::NeedsInput);
@@ -757,12 +766,15 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
         provider: VoiceProvider::Openai,
         response_id: Some("r2".to_string()),
     });
-    wait_for("briefing prompt sent", || {
-        state.lock().unwrap().sent_user_text.len() == 2
+    wait_for("second silent session instruction refresh", || {
+        state.lock().unwrap().update_calls.len() == 2
     })
     .await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
     assert!(store.get_focus().unwrap().is_none());
-    assert!(state.lock().unwrap().sent_user_text[1].contains("[TURN_BOUNDARY:BRIEFING]"));
+    let updated = state.lock().unwrap().update_calls[1].instructions.clone();
+    assert!(updated.contains("Billing"));
+    assert!(updated.contains("Search"));
 
     // Sanity check direct drain returns None once queue cleared.
     store.remove_attention_for_agent("w1").unwrap();
@@ -775,7 +787,7 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_agents() {
 }
 
 #[tokio::test]
-async fn harness_waits_for_turn_boundary_before_announcing_agent_state_change() {
+async fn harness_never_announces_or_wakes_on_agent_lifecycle_events() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let (model, state) =
@@ -790,18 +802,13 @@ async fn harness_waits_for_turn_boundary_before_announcing_agent_state_change() 
             initial_provider: VoiceProvider::Openai,
             idle_sleep_ms: 60_000,
             idle_check_interval: Duration::from_millis(50),
-            auto_connect: true,
+            auto_connect: false,
             enable_audio_io: false,
         },
     );
     let handle = harness.spawn_with_audio(None, false);
 
-    wait_for("connect", || {
-        !state.lock().unwrap().connect_calls.is_empty()
-    })
-    .await;
-
-    // Register an agent and start an active voice exchange.
+    // While in Standby (disconnected), Agent lifecycle events MUST NOT wake the session.
     runtime
         .process_agent_event(AgentEvent::Registered {
             cli: AgentCli::Omp,
@@ -816,11 +823,6 @@ async fn harness_waits_for_turn_boundary_before_announcing_agent_state_change() 
         })
         .await
         .unwrap();
-
-    model.emit(ModelEvent::SpeechStarted);
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Agent completes while user is speaking -> must NOT interrupt immediately.
     runtime
         .process_agent_event(AgentEvent::TurnCompleted {
             cli: AgentCli::Omp,
@@ -832,26 +834,52 @@ async fn harness_waits_for_turn_boundary_before_announcing_agent_state_change() 
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
-        state.lock().unwrap().sent_user_text.is_empty(),
-        "must not interrupt active exchange before TurnBoundary"
+        state.lock().unwrap().connect_calls.is_empty(),
+        "Agent lifecycle events must never wake Orchestrator from standby"
     );
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
     assert_eq!(store.list_attention().unwrap().len(), 1);
 
-    // Once TurnBoundary fires, announce the state change naming the agent without shifting Focus.
-    model.emit(ModelEvent::SpeechStopped);
-    model.emit(ModelEvent::TurnBoundary {
-        provider: VoiceProvider::Openai,
-        response_id: Some("r-after".to_string()),
-    });
-    wait_for("deferred confirm-next prompt sent", || {
-        state.lock().unwrap().sent_user_text.len() == 1
+    // Wake manually via PTT -> connected session must receive ZERO synthetic prompts
+    // and live instructions already contain Alpha.
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("manual wake connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
     })
     .await;
-    let prompt = state.lock().unwrap().sent_user_text[0].clone();
-    assert!(prompt.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
-    assert!(prompt.contains("Alpha"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
+    assert!(
+        state.lock().unwrap().connect_calls[0]
+            .0
+            .instructions
+            .contains("Alpha")
+    );
+
+    // While connected and idle, NeedsInput / Failed / Completed must NOT send proactive speech.
+    runtime
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 3001,
+            kitty_focused: Some(false),
+            error: Some("build broke".into()),
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    wait_for("silent refresh after failed turn", || {
+        state
+            .lock()
+            .unwrap()
+            .update_calls
+            .iter()
+            .any(|c| c.instructions.contains("failed"))
+    })
+    .await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
     assert!(store.get_focus().unwrap().is_none());
 
     handle.shutdown().await;
@@ -979,7 +1007,7 @@ async fn harness_streams_connected_mic_continuously_and_defaults_to_15s_idle_sle
 }
 
 #[tokio::test]
-async fn harness_forwards_silent_context_sync_directly_to_session() {
+async fn harness_refreshes_instructions_silently_on_silent_context_sync_when_idle() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let (model, state) =
@@ -1009,11 +1037,9 @@ async fn harness_forwards_silent_context_sync_directly_to_session() {
     w.last_turn_source = Some(hypersession_core::TurnSource::Keyboard);
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let _ = counter;
 
-    // Inject silent sync directly through the daemon event channel by calling
-    // process_agent_event for a keyboard turn when focused.
+    // Focused keyboard turn triggers SilentContextSync -> harness refreshes instructions in place
+    // without injecting synthetic user turn prompts or send_silent_context.
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -1034,10 +1060,17 @@ async fn harness_forwards_silent_context_sync_directly_to_session() {
         .await
         .unwrap();
 
-    wait_for("silent context sync forwarded", || {
-        !state.lock().unwrap().sent_silent.is_empty()
+    wait_for("silent instruction refresh after focused keyboard turn", || {
+        state
+            .lock()
+            .unwrap()
+            .update_calls
+            .iter()
+            .any(|c| c.instructions.contains("Docs"))
     })
     .await;
+    assert!(state.lock().unwrap().sent_silent.is_empty());
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
 
     handle.shutdown().await;
 }
@@ -1284,7 +1317,7 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
 
-    // Connected focused keyboard turn -> forwarded once AND exactly 1 SQLite row.
+    // Connected focused keyboard turn -> refreshed silently in place AND exactly 1 SQLite row.
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -1305,12 +1338,13 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
         .await
         .unwrap();
 
-    wait_for("silent sync forwarded", || {
-        state.lock().unwrap().sent_silent.len() == 1
+    wait_for("silent instruction refresh", || {
+        !state.lock().unwrap().update_calls.is_empty()
     })
     .await;
     // Allow harness loop to process any follow-up event handling.
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(state.lock().unwrap().sent_silent.is_empty());
 
     let sync_rows: Vec<_> = store
         .list_orchestrator_messages(20)
@@ -1358,11 +1392,9 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
             == 2
     })
     .await;
-    // Allow the harness select! loop to receive the SilentContextSync while still in Standby
-    // and queue it into pending_silent_syncs before waking.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Wake via PTT -> resumed session must NOT re-inject pending_silent_syncs.
+    // Wake via PTT -> resumed session must NOT inject any synthetic silent context messages.
     let _ = runtime.handle_request(CtlRequest::PttDown);
     wait_for("resumed reconnect", || {
         state.lock().unwrap().connect_calls.len() == 2
@@ -1373,12 +1405,111 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     {
         let st = state.lock().unwrap();
         assert!(st.connect_calls[1].1, "second connect must be resumed=true");
-        assert_eq!(
-            st.sent_silent.len(),
-            1,
-            "standby pending_silent_syncs must be cleared on resumed wake instead of re-injected"
+        assert!(
+            st.sent_silent.is_empty(),
+            "standby wake must never inject synthetic silent context messages"
         );
+        assert!(st.sent_user_text.is_empty());
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_waits_for_local_playback_drain_before_silent_instruction_refresh_and_reconnects_cleanly() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(30),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let playback_ring = harness.playback_ring().clone();
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Buffer 200ms of local playback audio so the session is NOT yet completely idle.
+    playback_ring.push(&vec![0.1_f32; 48_000 / 5]);
+    assert!(playback_ring.buffered_ms() >= 200);
+
+    let w1 = sample_agent("w1", "PlaybackAgent", AgentStatus::Completed);
+    store.upsert_agent(&w1).unwrap();
+    store
+        .upsert_attention(&sample_attention("a1", "w1", "PlaybackAgent", "Finished"))
+        .unwrap();
+    runtime.switch_focus("w1").await.unwrap();
+
+    // Must NOT refresh instructions while queued local playback remains.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        state.lock().unwrap().update_calls.is_empty(),
+        "must wait until local playback ring drains before refreshing session instructions"
+    );
+
+    // Drain local playback -> idle tick should flush the silent instruction refresh in place.
+    playback_ring.flush();
+    wait_for("silent instruction refresh after playback drain", || {
+        state.lock().unwrap().update_calls.len() == 1
+    })
+    .await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
+    assert!(
+        state.lock().unwrap().update_calls[0]
+            .instructions
+            .contains("PlaybackAgent")
+    );
+
+    // When update_session returns UnsupportedSessionUpdate, harness reconnects silently
+    // without injecting spoken prompts.
+    state.lock().unwrap().fail_update_session_unsupported = true;
+    let mut w2 = sample_agent("w2", "ReconnectAgent", AgentStatus::NeedsInput);
+    w2.pid = 2002;
+    store.upsert_agent(&w2).unwrap();
+    runtime
+        .process_agent_event(AgentEvent::NeedsInput {
+            cli: AgentCli::Omp,
+            pid: 2002,
+            question: hypersession_core::PendingQuestion {
+                request_id: "req-1".into(),
+                question: "Proceed?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
+                raw_html: None,
+                created_at: "2026-12-25T00:00:00Z".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    wait_for("silent reconnect fallback on UnsupportedSessionUpdate", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    assert!(state.lock().unwrap().sent_user_text.is_empty());
+    assert!(
+        state.lock().unwrap().connect_calls[1]
+            .0
+            .instructions
+            .contains("ReconnectAgent")
+    );
 
     handle.shutdown().await;
 }

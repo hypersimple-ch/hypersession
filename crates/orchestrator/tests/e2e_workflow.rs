@@ -621,8 +621,9 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
     })
     .await;
 
-    // Silent context sync: focused keyboard-initiated completion MUST inject conversation.item.create
-    // WITHOUT triggering response.create.
+    // Pull-based silent context sync: focused keyboard-initiated completion refreshes
+    // session.update instructions silently WITHOUT injecting synthetic user prompts
+    // or triggering response.create.
     let before_count = backend.capture.lock().unwrap().ws_messages.len();
     runtime
         .process_agent_event(AgentEvent::TurnCompleted {
@@ -635,12 +636,12 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
         .await
         .unwrap();
-    let msgs_after_sync = wait_for_ws_predicate(&backend.capture, "silent context sync", |msgs| {
+    let msgs_after_sync = wait_for_ws_predicate(&backend.capture, "silent session.update", |msgs| {
         msgs[before_count..].iter().any(|m| {
-            m["type"] == "conversation.item.create"
-                && m["item"]["content"][0]["text"]
+            m["type"] == "session.update"
+                && m["session"]["instructions"]
                     .as_str()
-                    .is_some_and(|t| t.contains("[CONTEXT_SYNC]"))
+                    .is_some_and(|t| t.contains("agent-two"))
         })
     })
     .await;
@@ -648,15 +649,17 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         !msgs_after_sync[before_count..]
             .iter()
             .any(|m| m["type"] == "response.create"),
-        "silent context sync must NOT trigger response.create"
+        "silent instruction refresh must NOT trigger response.create"
     );
     assert!(
         backend.capture.lock().unwrap().summarizer_requests >= 1,
         "expected summarizer HTTP server to be called"
     );
 
-    // Turn Boundary auto-drain with 1 waiting Agent -> [TURN_BOUNDARY:CONFIRM_NEXT] keeping Focus unchanged.
+    // Pull-based Attention Queue: TurnCompleted and response.done must NOT send
+    // synthetic [TURN_BOUNDARY:*] prompts or trigger proactive response.create.
     agent_backend.presented_agent_ids.lock().unwrap().clear();
+    let before_lifecycle = backend.capture.lock().unwrap().ws_messages.len();
     let mut w1_ref = store.get_agent(&w1_id).unwrap().unwrap();
     w1_ref.last_turn_source = Some(TurnSource::Voice);
     store.upsert_agent(&w1_ref).unwrap();
@@ -671,16 +674,15 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
         .await
         .unwrap();
-    let msgs = wait_for_ws_predicate(&backend.capture, "CONFIRM_NEXT turn boundary", |msgs| {
-        msgs.iter().any(|m| {
-            m["type"] == "conversation.item.create"
-                && m["item"]["content"][0]["text"]
+    wait_for_ws_predicate(&backend.capture, "session.update with agent-one", |msgs| {
+        msgs[before_lifecycle..].iter().any(|m| {
+            m["type"] == "session.update"
+                && m["session"]["instructions"]
                     .as_str()
-                    .is_some_and(|t| t.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"))
+                    .is_some_and(|t| t.contains("Pending Attention Queue:") && t.contains("agent-one"))
         })
     })
     .await;
-    assert!(msgs.iter().any(|m| m["type"] == "response.create"));
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-two"));
     assert!(
         agent_backend
@@ -689,8 +691,23 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
             .unwrap()
             .is_empty()
     );
+    assert!(
+        !backend.capture.lock().unwrap().ws_messages[before_lifecycle..]
+            .iter()
+            .any(|m| m["type"] == "response.create"),
+        "Agent lifecycle completion must NOT trigger proactive response.create"
+    );
+    assert!(
+        !backend.capture.lock().unwrap().ws_messages[before_lifecycle..]
+            .iter()
+            .any(|m| m["type"] == "conversation.item.create"
+                && m["item"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("[TURN_BOUNDARY:"))),
+        "Agent lifecycle completion must NOT inject synthetic [TURN_BOUNDARY:*] prompt"
+    );
 
-    // Multiple waiting Agents on response.done Turn Boundary -> [TURN_BOUNDARY:BRIEFING] keeping focus unchanged.
+    // Multiple waiting Agents on response.done must NOT trigger proactive Briefing speech either.
     store
         .upsert_attention(&hypersession_core::AttentionItem {
             id: "att-a".into(),
@@ -715,21 +732,28 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
             updated_at: "2026-12-24T00:01:01Z".into(),
         })
         .unwrap();
+    let before_tb = backend.capture.lock().unwrap().ws_messages.len();
     let focus_before_briefing = store.get_focus().unwrap();
     backend.send_ws_event(json!({
         "type": "response.done",
         "response": { "id": "resp-tb", "output": [{ "type": "message" }] }
     }));
-    wait_for_ws_predicate(&backend.capture, "BRIEFING turn boundary", |msgs| {
-        msgs.iter().any(|m| {
-            m["type"] == "conversation.item.create"
-                && m["item"]["content"][0]["text"]
+    wait_for_ws_predicate(&backend.capture, "silent session.update on response.done", |msgs| {
+        msgs[before_tb..].iter().any(|m| {
+            m["type"] == "session.update"
+                && m["session"]["instructions"]
                     .as_str()
-                    .is_some_and(|t| t.contains("[TURN_BOUNDARY:BRIEFING]"))
+                    .is_some_and(|t| t.contains("Need approval") && t.contains("Ready for review"))
         })
     })
     .await;
     assert_eq!(store.get_focus().unwrap(), focus_before_briefing);
+    assert!(
+        !backend.capture.lock().unwrap().ws_messages[before_tb..]
+            .iter()
+            .any(|m| m["type"] == "response.create"),
+        "response.done must NOT trigger proactive briefing response.create"
+    );
 
     // 13th tool: archive_agent
     call_tool(

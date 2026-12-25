@@ -144,6 +144,11 @@ impl PlaybackRingBuffer {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Returns the buffered playback duration in milliseconds at `INTERNAL_SAMPLE_RATE` (48kHz).
+    pub fn buffered_ms(&self) -> u64 {
+        (self.len() as u64 * 1000) / INTERNAL_SAMPLE_RATE as u64
+    }
 }
 
 /// Pure-Rust AEC3 processor running on 10ms 48kHz mono `f32` frames (480 samples).
