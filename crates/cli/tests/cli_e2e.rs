@@ -189,6 +189,7 @@ fn ctl_list_stopped_and_restore_flags_roundtrip() {
             model: None,
             status: hypersession_core::AgentStatus::Interrupted,
             previous_status: Some(hypersession_core::AgentStatus::Running),
+            attention_since: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::{
@@ -5,6 +6,77 @@ use crate::{
     PendingQuestionSummary, RunningAgentSummary, Store, StoreError, TurnBoundaryDecision,
     project_name,
 };
+
+/// Canonical display and urgency rank for an `AgentStatus` in unified Agent views
+/// (`NeedsInput` < `Failed` < `Interrupted` < `Completed` < `Running` < `Idle` < `Archived`).
+pub fn agent_priority_rank(status: AgentStatus) -> u8 {
+    match status {
+        AgentStatus::NeedsInput => 0,
+        AgentStatus::Failed => 1,
+        AgentStatus::Interrupted => 2,
+        AgentStatus::Completed => 3,
+        AgentStatus::Running => 4,
+        AgentStatus::Idle => 5,
+        AgentStatus::Archived => 6,
+    }
+}
+
+/// Canonical attention-priority comparator for `Agent`s:
+/// `NeedsInput` > `Failed` > `Interrupted` > `Completed` > `Running` > `Idle` > `Archived`,
+/// breaking ties by `attention_since ASC` (falling back to `updated_at` for waiting Agents),
+/// then `created_at ASC`, then `id ASC`.
+pub fn cmp_agents_by_attention_priority(a: &Agent, b: &Agent) -> Ordering {
+    let rank_cmp = agent_priority_rank(a.status).cmp(&agent_priority_rank(b.status));
+    if rank_cmp != Ordering::Equal {
+        return rank_cmp;
+    }
+    let waiting_a = attention_reason_for_status(a.status).is_some();
+    let waiting_b = attention_reason_for_status(b.status).is_some();
+    if waiting_a && waiting_b {
+        let since_a = a
+            .attention_since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(a.updated_at.as_str());
+        let since_b = b
+            .attention_since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(b.updated_at.as_str());
+        let since_cmp = since_a.cmp(since_b);
+        if since_cmp != Ordering::Equal {
+            return since_cmp;
+        }
+    }
+    a.created_at
+        .cmp(&b.created_at)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Maps an `AgentStatus` to its Attention Queue reason, or `None` for `Running`/`Archived`.
+pub fn attention_reason_for_status(status: AgentStatus) -> Option<AttentionReason> {
+    match status {
+        AgentStatus::Running | AgentStatus::Archived => None,
+        AgentStatus::NeedsInput => Some(AttentionReason::NeedsInput),
+        AgentStatus::Failed => Some(AttentionReason::Failed),
+        AgentStatus::Interrupted => Some(AttentionReason::Interrupted),
+        AgentStatus::Completed => Some(AttentionReason::Completed),
+        AgentStatus::Idle => Some(AttentionReason::Idle),
+    }
+}
+
+/// Synthesizes concise fallback Attention Queue summary text when `last_summary` is empty or blank.
+pub fn default_attention_summary(agent_name: &str, reason: AttentionReason) -> String {
+    match reason {
+        AttentionReason::NeedsInput => format!("{agent_name} needs input to proceed."),
+        AttentionReason::Failed => format!("{agent_name} failed its turn."),
+        AttentionReason::Interrupted => format!("{agent_name} stopped unexpectedly."),
+        AttentionReason::Completed => format!("{agent_name} completed its turn."),
+        AttentionReason::Idle => format!("{agent_name} is idle and ready for instructions."),
+    }
+}
 
 fn build_candidate(item: &AttentionItem, agent: Option<&Agent>) -> AttentionCandidate {
     let pending_question = if item.reason == AttentionReason::NeedsInput {

@@ -178,6 +178,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, socket: Option<&str>, wid: Op
         model: None,
         status: AgentStatus::Idle,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

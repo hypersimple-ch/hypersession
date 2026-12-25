@@ -576,6 +576,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         model: None,
         status: AgentStatus::Running,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -713,30 +714,18 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
     );
 
     // Multiple waiting Agents on response.done must NOT trigger proactive speech either.
-    store
-        .upsert_attention(&hypersession_core::AttentionItem {
-            id: "att-a".into(),
-            agent_id: w1_id.clone(),
-            agent_name: "agent-one".into(),
-            reason: hypersession_core::AttentionReason::NeedsInput,
-            summary: "Need approval".into(),
-            needs_from_user: Some("yes/no".into()),
-            created_at: "2026-12-24T00:01:00Z".into(),
-            updated_at: "2026-12-24T00:01:00Z".into(),
-        })
-        .unwrap();
-    store
-        .upsert_attention(&hypersession_core::AttentionItem {
-            id: "att-b".into(),
-            agent_id: "w-two".into(),
-            agent_name: "agent-two".into(),
-            reason: hypersession_core::AttentionReason::Completed,
-            summary: "Ready for review".into(),
-            needs_from_user: Some("check diff".into()),
-            created_at: "2026-12-24T00:01:01Z".into(),
-            updated_at: "2026-12-24T00:01:01Z".into(),
-        })
-        .unwrap();
+    let mut w1_waiting = store.get_agent(&w1_id).unwrap().unwrap();
+    w1_waiting.status = AgentStatus::NeedsInput;
+    w1_waiting.last_summary = Some("Need approval".into());
+    w1_waiting.needs_from_user = Some("yes/no".into());
+    w1_waiting.updated_at = "2026-12-24T00:01:00Z".into();
+    store.upsert_agent(&w1_waiting).unwrap();
+    let mut w2_done = store.get_agent("w-two").unwrap().unwrap();
+    w2_done.status = AgentStatus::Completed;
+    w2_done.last_summary = Some("Ready for review".into());
+    w2_done.needs_from_user = Some("check diff".into());
+    w2_done.updated_at = "2026-12-24T00:01:01Z".into();
+    store.upsert_agent(&w2_done).unwrap();
     let before_tb = backend.capture.lock().unwrap().ws_messages.len();
     let focus_before_update = store.get_focus().unwrap();
     backend.send_ws_event(json!({

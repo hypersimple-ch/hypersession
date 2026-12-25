@@ -30,6 +30,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>
         model: None,
         status,
         previous_status: None,
+        attention_since: None,
         last_summary: summary.map(str::to_string),
         needs_from_user: None,
         pending_question: None,
@@ -204,12 +205,10 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
 #[test]
 fn build_session_config_reads_live_store_state_and_history() {
     let store = Store::open_in_memory().expect("in-memory store");
-    let w = sample_agent("w1", "Nav", AgentStatus::Running, Some("Fixing sidebar"));
+    let mut w = sample_agent("w1", "Nav", AgentStatus::NeedsInput, Some("Need approval"));
+    w.needs_from_user = Some("Approve?".to_string());
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
-    store
-        .upsert_attention(&sample_attention("w1", "Nav"))
-        .unwrap();
     store
         .append_orchestrator_message(&OrchestratorMessage {
             id: "m1".to_string(),

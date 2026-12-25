@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, Store, TurnBoundaryDecision, AgentCli, AgentStatus,
+    AppConfig, AttentionReason, Store, TurnBoundaryDecision, AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{DescriptorSource, DiscoveredAgent};
@@ -79,19 +79,20 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
     assert_eq!(w2.name, "AgentTwo");
     assert_eq!(w2.status, AgentStatus::NeedsInput);
 
-    // Queue attention for w1 and shift Focus to w1.
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-1".into(),
-            agent_id: w1.id.clone(),
-            agent_name: w1.name.clone(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Need approval".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:00Z".into(),
-            updated_at: "2026-12-24T00:00:00Z".into(),
-        })
-        .unwrap();
+    // Transition w1 to NeedsInput and shift Focus to w1.
+    let mut w1_waiting = w1.clone();
+    w1_waiting.status = AgentStatus::NeedsInput;
+    w1_waiting.last_summary = Some("Need approval".into());
+    store.upsert_agent(&w1_waiting).unwrap();
+    if let Some(d) = backend
+        .discovered
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.pid == 2001)
+    {
+        d.status = AgentStatus::NeedsInput;
+    }
 
     runtime.switch_focus(&w1.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
@@ -155,20 +156,11 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     let rev_before = *rev_rx.borrow();
 
     // Non-Kitty agent: kitty_socket = None, kitty_window_id = None.
-    let agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    let mut agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    agent.status = AgentStatus::Completed;
+    agent.last_summary = Some("Finished cleanly".into());
+    agent.updated_at = "2026-12-24T00:00:00Z".into();
     store.upsert_agent(&agent).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-nk-1".into(),
-            agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
-            reason: AttentionReason::Completed,
-            summary: "Finished cleanly".into(),
-            needs_from_user: None,
-            created_at: "2026-12-24T00:00:00Z".into(),
-            updated_at: "2026-12-24T00:00:00Z".into(),
-        })
-        .unwrap();
 
     // switch_focus persists Focus, KEEPS Attention Queue item, notifies subscribers, calls present_agent.
     runtime.switch_focus(&agent.id).await.unwrap();
@@ -181,22 +173,14 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     rev_rx.changed().await.unwrap();
     assert!(*rev_rx.borrow() > rev_before);
 
-    // Clear Focus, re-enqueue attention, and verify Turn Boundary ConfirmNext keeps Focus unchanged
-    // until switch_focus is explicitly called after confirmation.
+    // Clear Focus, transition agent to NeedsInput, and verify Turn Boundary focuses it.
     store.set_focus(None).unwrap();
     backend.presented_agent_ids.lock().unwrap().clear();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-nk-2".into(),
-            agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Needs answer".into(),
-            needs_from_user: Some("Pick option A or B".into()),
-            created_at: "2026-12-24T00:00:01Z".into(),
-            updated_at: "2026-12-24T00:00:01Z".into(),
-        })
-        .unwrap();
+    agent.status = AgentStatus::NeedsInput;
+    agent.last_summary = Some("Needs answer".into());
+    agent.needs_from_user = Some("Pick option A or B".into());
+    agent.updated_at = "2026-12-24T00:00:01Z".into();
+    store.upsert_agent(&agent).unwrap();
 
     let (decision, prompt) = runtime.drain_attention_queue().await.unwrap();
     assert!(matches!(decision, TurnBoundaryDecision::FocusNext { .. }));
@@ -475,20 +459,6 @@ async fn single_agent_runtime_operations_auto_focus_explicit_target() {
     b.status = AgentStatus::Completed;
     store.upsert_agent(&a).unwrap();
     store.upsert_agent(&b).unwrap();
-    for (id, agent) in [("att-a", &a), ("att-b", &b)] {
-        store
-            .upsert_attention(&AttentionItem {
-                id: id.into(),
-                agent_id: agent.id.clone(),
-                agent_name: agent.name.clone(),
-                reason: AttentionReason::Completed,
-                summary: "done".into(),
-                needs_from_user: None,
-                created_at: "2026-12-25T10:00:00Z".into(),
-                updated_at: "2026-12-25T10:00:00Z".into(),
-            })
-            .unwrap();
-    }
     store.set_focus(Some(&a.id)).unwrap();
 
     // read_agent_context targeting non-focused Agent updates Focus + presents it, keeps it queued.

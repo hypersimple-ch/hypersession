@@ -103,9 +103,6 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .unwrap();
     assert!(matches!(ev2, Some(RuntimeEvent::AttentionEnqueued { .. })));
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    store
-        .remove_attention_for_agent(&store.list_agents(false).unwrap()[0].id)
-        .unwrap();
 
     // 3. Voice-dispatched completion even in FOCUSED window -> enqueue Attention Queue
     runtime
@@ -129,9 +126,6 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .unwrap();
     assert!(matches!(ev3, Some(RuntimeEvent::AttentionEnqueued { .. })));
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    store
-        .remove_attention_for_agent(&store.list_agents(false).unwrap()[0].id)
-        .unwrap();
 
     // 4. Failed keyboard completion in focused window -> enqueue Attention Queue
     runtime
@@ -776,4 +770,31 @@ async fn drain_attention_queue_embeds_all_questions_in_confirm_next_prompt() {
     assert!(prompt.contains("Q2/2 [multi-select]: [H2] Second?"), "{prompt}");
     assert!(prompt.contains("2. Yankee"), "{prompt}");
     assert!(!store.list_attention().unwrap().is_empty());
+}
+
+#[test]
+fn runtime_status_and_snapshot_derive_counts_atomically_from_agents() {
+    let (runtime, _backend, store) = make_runtime();
+
+    let mut waiting = support::sample_agent("w-wait", AgentCli::Omp, 4001);
+    waiting.status = AgentStatus::NeedsInput;
+    waiting.last_summary = Some("Need input".into());
+    let mut running = support::sample_agent("w-run", AgentCli::Agy, 4002);
+    running.status = AgentStatus::Running;
+    let mut archived = support::sample_agent("w-arch", AgentCli::Omp, 4003);
+    archived.status = AgentStatus::Archived;
+
+    store.upsert_agent(&waiting).unwrap();
+    store.upsert_agent(&running).unwrap();
+    store.upsert_agent(&archived).unwrap();
+    store.set_focus(Some("w-wait")).unwrap();
+
+    let status = runtime.status();
+    let snap = runtime.snapshot();
+    assert_eq!(status.focused_agent_id.as_deref(), Some("w-wait"));
+    assert_eq!(status.agent_count, 2);
+    assert_eq!(status.attention_count, 1);
+    assert_eq!(snap.status.agent_count, snap.agents.len());
+    assert_eq!(snap.status.attention_count, snap.attention.len());
+    assert_eq!(snap.attention[0].agent_id, "w-wait");
 }

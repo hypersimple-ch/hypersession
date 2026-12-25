@@ -106,6 +106,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             model: None,
             status: AgentStatus::Running,
             previous_status: None,
+            attention_since: None,
             last_summary: Some("Working".into()),
             needs_from_user: None,
             pending_question: None,

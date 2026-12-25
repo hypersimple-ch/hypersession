@@ -423,6 +423,8 @@ pub struct Agent {
     pub status: AgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_status: Option<AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_since: Option<String>,
     pub last_summary: Option<String>,
     pub needs_from_user: Option<String>,
     pub pending_question: Option<PendingQuestion>,

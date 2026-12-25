@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, CtlRequest, OrchestratorMessage, OrchestratorRole,
+    AppConfig, CtlRequest, OrchestratorMessage, OrchestratorRole,
     Store, ToolSpec, TurnBoundaryDecision, VoiceProvider, VoiceState, Agent, AgentCli,
     AgentEvent, AgentStatus,
 };
@@ -300,24 +300,12 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus) -> Agent {
         model: None,
         status,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
         last_turn_source: None,
         last_cursor: None,
-        created_at: "2026-01-01T00:00:00Z".to_string(),
-        updated_at: "2026-01-01T00:00:00Z".to_string(),
-    }
-}
-
-fn sample_attention(id: &str, agent_id: &str, agent_name: &str, summary: &str) -> AttentionItem {
-    AttentionItem {
-        id: id.to_string(),
-        agent_id: agent_id.to_string(),
-        agent_name: agent_name.to_string(),
-        reason: AttentionReason::NeedsInput,
-        summary: summary.to_string(),
-        needs_from_user: Some("Confirm?".to_string()),
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
     }
@@ -717,11 +705,9 @@ async fn harness_never_auto_announces_on_turn_boundary_and_refreshes_instruction
     assert!(state.lock().unwrap().update_calls.is_empty());
 
     // 1 waiting -> TurnBoundary must NOT send synthetic user prompt; Focus unchanged, queue retained.
-    let w1 = sample_agent("w1", "Auth", AgentStatus::NeedsInput);
+    let mut w1 = sample_agent("w1", "Auth", AgentStatus::NeedsInput);
+    w1.last_summary = Some("Need token format".to_string());
     store.upsert_agent(&w1).unwrap();
-    store
-        .upsert_attention(&sample_attention("a1", "w1", "Auth", "Need token format"))
-        .unwrap();
 
     model.emit(ModelEvent::TurnBoundary {
         provider: VoiceProvider::Openai,
@@ -752,16 +738,12 @@ async fn harness_never_auto_announces_on_turn_boundary_and_refreshes_instruction
     // >1 waiting -> still zero synthetic user turn prompts; instructions refresh silently.
     let mut w2 = sample_agent("w2", "Billing", AgentStatus::NeedsInput);
     w2.pid = 1002;
+    w2.last_summary = Some("Tax question".to_string());
     let mut w3 = sample_agent("w3", "Search", AgentStatus::NeedsInput);
     w3.pid = 1003;
+    w3.last_summary = Some("Index question".to_string());
     store.upsert_agent(&w2).unwrap();
     store.upsert_agent(&w3).unwrap();
-    store
-        .upsert_attention(&sample_attention("a2", "w2", "Billing", "Tax question"))
-        .unwrap();
-    store
-        .upsert_attention(&sample_attention("a3", "w3", "Search", "Index question"))
-        .unwrap();
 
     model.emit(ModelEvent::TurnBoundary {
         provider: VoiceProvider::Openai,
@@ -777,10 +759,11 @@ async fn harness_never_auto_announces_on_turn_boundary_and_refreshes_instruction
     assert!(updated.contains("Billing"));
     assert!(updated.contains("Search"));
 
-    // Sanity check direct drain returns None once queue cleared.
-    store.remove_attention_for_agent("w1").unwrap();
-    store.remove_attention_for_agent("w2").unwrap();
-    store.remove_attention_for_agent("w3").unwrap();
+    // Sanity check direct drain returns None once agents return to Running.
+    for mut a in [w1, w2, w3] {
+        a.status = AgentStatus::Running;
+        store.upsert_agent(&a).unwrap();
+    }
     let (decision, _) = runtime.drain_attention_queue().await.unwrap();
     assert!(matches!(decision, TurnBoundaryDecision::None { .. }));
 
@@ -1465,11 +1448,9 @@ async fn harness_waits_for_local_playback_drain_before_silent_instruction_refres
     playback_ring.push(&vec![0.1_f32; 48_000 / 5]);
     assert!(playback_ring.buffered_ms() >= 200);
 
-    let w1 = sample_agent("w1", "PlaybackAgent", AgentStatus::Completed);
+    let mut w1 = sample_agent("w1", "PlaybackAgent", AgentStatus::Completed);
+    w1.last_summary = Some("Finished".to_string());
     store.upsert_agent(&w1).unwrap();
-    store
-        .upsert_attention(&sample_attention("a1", "w1", "PlaybackAgent", "Finished"))
-        .unwrap();
     runtime.switch_focus("w1").await.unwrap();
 
     // Must NOT refresh instructions while queued local playback remains.
@@ -4725,33 +4706,12 @@ async fn harness_follows_agent_mentions_visually_across_chunks_without_shifting_
     a2.pid = 2002;
     let mut a3 = sample_agent("a3", "Gamma", AgentStatus::Archived);
     a3.pid = 2003;
+    a1.last_summary = Some("Alpha done".to_string());
+    a2.last_summary = Some("Beta needs input".to_string());
+    a2.needs_from_user = Some("yes or no".to_string());
     store.upsert_agent(&a1).unwrap();
     store.upsert_agent(&a2).unwrap();
     store.upsert_agent(&a3).unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-1".to_string(),
-            agent_id: "a1".to_string(),
-            agent_name: "Alpha".to_string(),
-            reason: AttentionReason::Completed,
-            summary: "Alpha done".to_string(),
-            needs_from_user: None,
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            updated_at: "2026-01-01T00:00:00Z".to_string(),
-        })
-        .unwrap();
-    store
-        .upsert_attention(&AttentionItem {
-            id: "att-2".to_string(),
-            agent_id: "a2".to_string(),
-            agent_name: "Beta".to_string(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Beta needs input".to_string(),
-            needs_from_user: Some("yes or no".to_string()),
-            created_at: "2026-01-01T00:00:01Z".to_string(),
-            updated_at: "2026-01-01T00:00:01Z".to_string(),
-        })
-        .unwrap();
     assert_eq!(store.get_focus().unwrap(), None);
 
     // Direct visual-only presentation leaves Focus and Attention Queue untouched.
