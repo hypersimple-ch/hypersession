@@ -109,6 +109,7 @@ struct InFlightTool {
 struct ToolCompletion {
     call_id: String,
     name: String,
+    arguments: Value,
     output: Value,
     cancelled: bool,
 }
@@ -342,13 +343,20 @@ impl OrchestratorHarness {
             self.runtime.set_voice_state(VoiceState::Error);
             return;
         }
-        self.flush_standby_queues().await;
+        self.flush_standby_queues(resumed).await;
     }
 
-    async fn flush_standby_queues(&mut self) {
+    async fn flush_standby_queues(&mut self, resumed: bool) {
         self.standby.seed_wake_audio_from_pre_roll();
         let wake_audio = self.standby.wake_audio.drain_all();
-        let silent_syncs: Vec<String> = self.standby.pending_silent_syncs.drain(..).collect();
+        // When resuming, build_session_config already loaded persisted SQLite history
+        // and live Worker state, so pending silent syncs would duplicate context.
+        let silent_syncs: Vec<String> = if resumed {
+            self.standby.pending_silent_syncs.clear();
+            Vec::new()
+        } else {
+            self.standby.pending_silent_syncs.drain(..).collect()
+        };
         let text_msgs: Vec<String> = self.standby.pending_text_messages.drain(..).collect();
         let tb_prompt = self.standby.pending_turn_boundary_prompt.take();
 
@@ -642,7 +650,6 @@ impl OrchestratorHarness {
                 ev = event_rx.recv() => {
                     match ev {
                         Ok(RuntimeEvent::SilentContextSync { text, .. }) => {
-                            self.persist_message(OrchestratorRole::System, &text, None, None);
                             if let Some(session) = self.session.as_mut() {
                                 if let Err(err) = session.send_silent_context(&text).await {
                                     debug!(%err, "failed to inject silent context sync");
@@ -757,21 +764,7 @@ impl OrchestratorHarness {
             return;
         }
 
-        let ok = done
-            .output
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let log_text = if ok {
-            format!("{} ok", done.name)
-        } else {
-            let err = done
-                .output
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            format!("{} error: {err}", done.name)
-        };
+        let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
         // Single-source OrchestratorRole::Tool SQLite persistence.
         self.persist_message(
             OrchestratorRole::Tool,
@@ -903,11 +896,13 @@ impl OrchestratorHarness {
                 let name_task = name.clone();
                 let cancel_rx_check = cancel_tx.subscribe();
                 let task = tokio::spawn(async move {
+                    let args_for_log = arguments.clone();
                     let output = registry.execute(&name_task, arguments, ctx).await;
                     let cancelled = *cancel_rx_check.borrow();
                     let _ = tx.send(ToolCompletion {
                         call_id: call_id_task,
                         name: name_task,
+                        arguments: args_for_log,
                         output,
                         cancelled,
                     });
@@ -951,6 +946,87 @@ impl OrchestratorHarness {
             }
         }
     }
+}
+
+fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
+    let ok = output.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let mut ctx_parts: Vec<&str> = Vec::new();
+
+    if let Some(worker) = output
+        .pointer("/worker/name")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("worker").and_then(Value::as_str))
+        .or_else(|| output.get("workerId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ctx_parts.push(worker);
+    }
+
+    match name {
+        "call_skill" => {
+            if let Some(skill) = output
+                .get("skill")
+                .and_then(Value::as_str)
+                .or_else(|| output.get("query").and_then(Value::as_str))
+                .or_else(|| args.get("skill").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(skill);
+            }
+        }
+        "control_worker_cli" => {
+            if let Some(action) = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(action);
+            }
+        }
+        "reset_worker_branch" => {
+            if let Some(base_branch) = args
+                .get("baseBranch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(base_branch);
+            }
+        }
+        _ => {}
+    }
+
+    let header = if ctx_parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}({})", ctx_parts.join(", "))
+    };
+
+    let text = if ok {
+        format!("{header}: ok")
+    } else if let Some(err) = output
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{header}: error: {err}")
+    } else if name == "call_skill"
+        && let Some(status) = output
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        format!("{header}: {status}")
+    } else {
+        format!("{header}: error: unknown error")
+    };
+
+    (ok, text)
 }
 
 async fn next_session_event(

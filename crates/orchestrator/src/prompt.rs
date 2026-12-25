@@ -189,9 +189,31 @@ pub fn format_conversation_history(
     messages: &[OrchestratorMessage],
     char_budget: usize,
 ) -> Option<String> {
+    format_conversation_history_with_workers(messages, char_budget, &[])
+}
+
+/// Formats SQLite `OrchestratorMessage` history entries (oldest to newest),
+/// filtering out stale per-Worker `[CONTEXT_SYNC]` lines when the `Active Workers`
+/// snapshot already renders that Worker's latest non-empty summary.
+pub fn format_conversation_history_with_workers(
+    messages: &[OrchestratorMessage],
+    char_budget: usize,
+    workers: &[Worker],
+) -> Option<String> {
     if messages.is_empty() || char_budget == 0 {
         return None;
     }
+
+    let workers_with_summary: std::collections::HashSet<&str> = workers
+        .iter()
+        .filter(|w| {
+            w.status != WorkerStatus::Archived
+                && w.last_summary
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|w| w.name.as_str())
+        .collect();
 
     let slice_start = messages.len().saturating_sub(MAX_HISTORY_ENTRIES);
     let mut formatted_reversed = Vec::new();
@@ -200,6 +222,11 @@ pub fn format_conversation_history(
     for msg in messages[slice_start..].iter().rev() {
         let text = sanitize_history_text(&msg.text, MAX_HISTORY_ENTRY_CHARS);
         if text.is_empty() {
+            continue;
+        }
+        if msg.role == OrchestratorRole::System
+            && is_superseded_silent_context_sync(&text, &workers_with_summary)
+        {
             continue;
         }
         let label = match msg.role {
@@ -223,6 +250,22 @@ pub fn format_conversation_history(
 
     formatted_reversed.reverse();
     Some(formatted_reversed.join("\n"))
+}
+
+fn is_superseded_silent_context_sync(
+    text: &str,
+    workers_with_summary: &std::collections::HashSet<&str>,
+) -> bool {
+    if workers_with_summary.is_empty() {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix("[CONTEXT_SYNC] ") else {
+        return false;
+    };
+    let Some((worker_name, _)) = rest.split_once(" completed in focused window:") else {
+        return false;
+    };
+    workers_with_summary.contains(worker_name.trim())
 }
 
 fn sanitize_history_text(raw: &str, max_chars: usize) -> String {
@@ -250,7 +293,8 @@ pub fn build_session_config(
     let messages = store
         .list_orchestrator_messages(MAX_HISTORY_ENTRIES)
         .unwrap_or_default();
-    let history_text = format_conversation_history(&messages, DEFAULT_HISTORY_CHAR_BUDGET);
+    let history_text =
+        format_conversation_history_with_workers(&messages, DEFAULT_HISTORY_CHAR_BUDGET, &workers);
 
     let ctx = PromptContext {
         workers,

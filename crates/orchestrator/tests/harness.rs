@@ -1149,6 +1149,289 @@ async fn harness_falls_back_to_reconnect_when_update_tools_unsupported() {
 }
 
 #[tokio::test]
+async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 120,
+            idle_check_interval: Duration::from_millis(40),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    let mut w = sample_worker("w1", "Docs", WorkerStatus::Running);
+    w.last_turn_source = Some(hypersession_core::TurnSource::Keyboard);
+    store.upsert_worker(&w).unwrap();
+    store.set_focus(Some("w1")).unwrap();
+
+    // Connected focused keyboard turn -> forwarded once AND exactly 1 SQLite row.
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            source: Some(hypersession_core::TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+    runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            session_id: None,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+        })
+        .await
+        .unwrap();
+
+    wait_for("silent sync forwarded", || {
+        state.lock().unwrap().sent_silent.len() == 1
+    })
+    .await;
+    // Allow harness loop to process any follow-up event handling.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let sync_rows: Vec<_> = store
+        .list_orchestrator_messages(20)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
+        .collect();
+    assert_eq!(
+        sync_rows.len(),
+        1,
+        "DaemonRuntime must be the sole SQLite writer for SilentContextSync"
+    );
+
+    // Wait for idle sleep into Standby.
+    wait_for("idle sleep", || state.lock().unwrap().close_count >= 1).await;
+
+    // Emit another focused keyboard turn while in Standby.
+    runtime
+        .process_worker_event(WorkerEvent::TurnStarted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            source: Some(hypersession_core::TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+    runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 1001,
+            session_id: None,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+        })
+        .await
+        .unwrap();
+
+    wait_for("standby sync persisted", || {
+        store
+            .list_orchestrator_messages(20)
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
+            .count()
+            == 2
+    })
+    .await;
+    // Allow the harness select! loop to receive the SilentContextSync while still in Standby
+    // and queue it into pending_silent_syncs before waking.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Wake via PTT -> resumed session must NOT re-inject pending_silent_syncs.
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("resumed reconnect", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let st = state.lock().unwrap();
+    assert!(st.connect_calls[1].1, "second connect must be resumed=true");
+    assert_eq!(
+        st.sent_silent.len(),
+        1,
+        "standby pending_silent_syncs must be cleared on resumed wake instead of re-injected"
+    );
+    drop(st);
+
+    handle.shutdown().await;
+}
+
+struct StubTool {
+    name: &'static str,
+    response: Value,
+}
+
+#[async_trait]
+impl Tool for StubTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_string(),
+            group: "test".to_string(),
+            description: "stub tool for harness log tests".to_string(),
+            parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+        }
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
+        Ok(self.response.clone())
+    }
+}
+
+#[tokio::test]
+async fn harness_persists_enriched_tool_logs_including_call_skill() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(hypersession_tools::ToolRegistry::new());
+    registry.register(Arc::new(StubTool {
+        name: "dispatch_to_worker",
+        response: json!({ "worker": { "name": "Nav" }, "mode": "steer" }),
+    }));
+    registry.register(Arc::new(StubTool {
+        name: "switch_focus",
+        response: json!({ "worker": { "name": "Auth" } }),
+    }));
+    registry.register(Arc::new(StubTool {
+        name: "call_skill",
+        response: json!({ "status": "dispatched", "worker": { "name": "Nav" }, "skill": "grill-me", "ok": true }),
+    }));
+    registry.register(Arc::new(StubTool {
+        name: "control_worker_cli",
+        response: json!({ "worker": { "name": "Nav" } }),
+    }));
+    registry.register(Arc::new(StubTool {
+        name: "reset_worker_branch",
+        response: json!({ "worker": { "name": "Nav" } }),
+    }));
+    registry.register(Arc::new(StubTool {
+        name: "list_workers",
+        response: json!({ "workers": [] }),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    let requests = vec![
+        ("c1", "dispatch_to_worker", json!({ "worker": "Nav", "message": "fix nav" })),
+        ("c2", "switch_focus", json!({ "worker": "Auth" })),
+        ("c3", "call_skill", json!({ "worker": "Nav", "skill": "grill-me" })),
+        ("c4", "control_worker_cli", json!({ "worker": "Nav", "action": "compact" })),
+        ("c5", "reset_worker_branch", json!({ "worker": "Nav", "baseBranch": "main" })),
+        ("c6", "list_workers", json!({})),
+    ];
+    for (call_id, name, arguments) in requests {
+        model.emit(ModelEvent::ToolCallRequested {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            arguments,
+        });
+    }
+
+    wait_for("all 6 tool logs persisted", || {
+        store
+            .list_orchestrator_messages(20)
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == OrchestratorRole::Tool)
+            .count()
+            == 6
+    })
+    .await;
+
+    // Now test call_skill not_found outcome (ok: false, status: "not_found", no "error" field).
+    registry.register(Arc::new(StubTool {
+        name: "call_skill",
+        response: json!({ "status": "not_found", "workerId": "w1", "query": "missing-skill", "suggestions": [], "ok": false }),
+    }));
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c7".to_string(),
+        name: "call_skill".to_string(),
+        arguments: json!({ "worker": "Nav", "skill": "missing-skill" }),
+    });
+
+    // And an error outcome for dispatch_to_worker.
+    registry.register(Arc::new(StubTool {
+        name: "dispatch_to_worker",
+        response: json!({ "ok": false, "error": "worker not found" }),
+    }));
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c8".to_string(),
+        name: "dispatch_to_worker".to_string(),
+        arguments: json!({ "worker": "Ghost", "message": "hi" }),
+    });
+
+    wait_for("all 8 tool logs persisted", || {
+        store
+            .list_orchestrator_messages(20)
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == OrchestratorRole::Tool)
+            .count()
+            == 8
+    })
+    .await;
+
+    let tool_texts: Vec<String> = store
+        .list_orchestrator_messages(20)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == OrchestratorRole::Tool)
+        .map(|m| m.text)
+        .collect();
+
+    assert!(tool_texts.contains(&"dispatch_to_worker(Nav): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"switch_focus(Auth): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"call_skill(Nav, grill-me): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"control_worker_cli(Nav, compact): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"reset_worker_branch(Nav, main): ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"list_workers: ok".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"call_skill(Nav, missing-skill): not_found".to_string()), "got: {tool_texts:?}");
+    assert!(tool_texts.contains(&"dispatch_to_worker(Ghost): error: worker not found".to_string()), "got: {tool_texts:?}");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn harness_gemini_zero_tools_reconnects_then_updates_in_place() {
     let (runtime, _store) = test_runtime();
     let registry = Arc::new(hypersession_tools::ToolRegistry::new());
