@@ -105,6 +105,8 @@ impl Drop for OrchestratorHarnessHandle {
 struct InFlightTool {
     cancel_tx: watch::Sender<bool>,
     cancelled: bool,
+    changes_focus: bool,
+    done_rx: watch::Receiver<bool>,
     _task: JoinHandle<()>,
 }
 
@@ -115,12 +117,14 @@ struct ToolCompletion {
     output: Value,
     cancelled: bool,
     transcript_watermark: Option<TranscriptWatermark>,
+    clear_transcript_on_error: bool,
 }
 
 enum ToolTranscriptPlan {
     None,
     ClearOnly {
         watermark: TranscriptWatermark,
+        clear_on_error: bool,
     },
     Refine {
         mode: PromptRefinementMode,
@@ -129,6 +133,43 @@ enum ToolTranscriptPlan {
         dialogue: Vec<PromptDialogueTurn>,
         watermark: TranscriptWatermark,
     },
+    /// Defers `is_dispatch_answering_question` until in-flight Focus-changing
+    /// tools complete so Focus-dependent question detection uses fresh state.
+    DeferredDispatch {
+        runtime: Arc<DaemonRuntime>,
+        summarizer: TurnSummarizer,
+        dialogue: Vec<PromptDialogueTurn>,
+        watermark: TranscriptWatermark,
+    },
+}
+
+async fn wait_for_focus_tools(
+    mut waits: Vec<watch::Receiver<bool>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    for rx in &mut waits {
+        loop {
+            if *cancel_rx.borrow() {
+                return false;
+            }
+            if *rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return false;
+                    }
+                }
+                res = rx.changed() => {
+                    if res.is_err() || *rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    !*cancel_rx.borrow()
 }
 
 fn has_non_empty_str_arg(args: &Value, key: &str) -> bool {
@@ -186,17 +227,29 @@ fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) ->
 fn plan_tool_transcript(
     name: &str,
     arguments: &Value,
-    runtime: &DaemonRuntime,
+    runtime: &Arc<DaemonRuntime>,
     transcript_buffer: &TranscriptBuffer,
+    defer_focus_check: bool,
 ) -> ToolTranscriptPlan {
     if !transcript_buffer.has_user_speech() {
         return ToolTranscriptPlan::None;
     }
     match name {
         "dispatch_to_worker" => {
-            if is_dispatch_answering_question(arguments, runtime) {
+            if defer_focus_check {
+                let (dialogue, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::DeferredDispatch {
+                    runtime: runtime.clone(),
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue,
+                    watermark,
+                }
+            } else if is_dispatch_answering_question(arguments, runtime) {
                 let (_, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::ClearOnly { watermark }
+                ToolTranscriptPlan::ClearOnly {
+                    watermark,
+                    clear_on_error: false,
+                }
             } else {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::Refine {
@@ -236,12 +289,34 @@ fn plan_tool_transcript(
                 }
             } else {
                 let (_, watermark) = transcript_buffer.snapshot();
-                ToolTranscriptPlan::ClearOnly { watermark }
+                ToolTranscriptPlan::ClearOnly {
+                    watermark,
+                    clear_on_error: false,
+                }
             }
         }
         "answer_worker_question" => {
             let (_, watermark) = transcript_buffer.snapshot();
-            ToolTranscriptPlan::ClearOnly { watermark }
+            ToolTranscriptPlan::ClearOnly {
+                watermark,
+                clear_on_error: false,
+            }
+        }
+        "read_worker_context"
+        | "get_worker_diff"
+        | "list_workers"
+        | "list_projects"
+        | "list_models"
+        | "cancel_worker"
+        | "archive_worker"
+        | "reset_worker_branch"
+        | "control_worker_cli"
+        | "drain_attention_queue" => {
+            let (_, watermark) = transcript_buffer.snapshot();
+            ToolTranscriptPlan::ClearOnly {
+                watermark,
+                clear_on_error: true,
+            }
         }
         _ => ToolTranscriptPlan::None,
     }
@@ -382,6 +457,12 @@ impl TranscriptBuffer {
         } else {
             self.completed_turns.clear();
         }
+    }
+
+    fn clear(&mut self) {
+        self.completed_turns.clear();
+        self.pending_user_deltas.clear();
+        self.pending_delta_turn_id = None;
     }
 }
 
@@ -671,6 +752,7 @@ impl OrchestratorHarness {
         self.activity.reset();
         self.pending_tools_sync = false;
         self.standby.clear_audio();
+        self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
         self.emit_event(HarnessEvent::Slept {
@@ -839,6 +921,7 @@ impl OrchestratorHarness {
             self.last_runtime_provider = st.provider;
             let next = st.provider;
             self.provider = next;
+            self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
             if was_connected {
@@ -1013,6 +1096,7 @@ impl OrchestratorHarness {
                         }
                         Ok(None) => {
                             self.session = None;
+                            self.transcript_buffer.clear();
                             self.runtime.clear_all_streaming_messages();
                             self.sync_voice_state_to_runtime();
                         }
@@ -1086,7 +1170,9 @@ impl OrchestratorHarness {
         }
 
         let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
-        if ok && let Some(wm) = done.transcript_watermark {
+        if (ok || done.clear_transcript_on_error)
+            && let Some(wm) = done.transcript_watermark
+        {
             self.transcript_buffer.clear_up_to(wm);
         }
         // Single-source OrchestratorRole::Tool SQLite persistence.
@@ -1132,6 +1218,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.cancel_all_in_flight_tools();
+                self.transcript_buffer.clear();
                 self.runtime.clear_all_streaming_messages();
                 self.sync_voice_state_to_runtime();
             }
@@ -1223,21 +1310,56 @@ impl OrchestratorHarness {
                 {
                     obj.remove("prompt");
                 }
-                let transcript_plan =
-                    plan_tool_transcript(&name, &arguments, &self.runtime, &self.transcript_buffer);
+                let pending_focus_waits: Vec<watch::Receiver<bool>> =
+                    if matches!(name.as_str(), "dispatch_to_worker" | "call_skill") {
+                        self.in_flight_tools
+                            .values()
+                            .filter(|t| t.changes_focus && !t.cancelled)
+                            .map(|t| t.done_rx.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let changes_focus = matches!(name.as_str(), "switch_focus" | "create_worker");
+                let transcript_plan = plan_tool_transcript(
+                    &name,
+                    &arguments,
+                    &self.runtime,
+                    &self.transcript_buffer,
+                    !pending_focus_waits.is_empty(),
+                );
                 let (cancel_tx, cancel_rx) = watch::channel(false);
+                let (done_tx, done_rx) = watch::channel(false);
                 let ctx =
                     ToolContext::new(name.clone(), Some(cancel_rx), Some(progress_tx.clone()));
                 let registry = self.registry.clone();
                 let tx = tool_done_tx.clone();
                 let call_id_task = call_id.clone();
                 let name_task = name.clone();
-                let cancel_rx_check = cancel_tx.subscribe();
+                let mut cancel_rx_check = cancel_tx.subscribe();
                 let task = tokio::spawn(async move {
                     let args_for_log = arguments.clone();
-                    let transcript_watermark = match transcript_plan {
-                        ToolTranscriptPlan::None => None,
-                        ToolTranscriptPlan::ClearOnly { watermark } => Some(watermark),
+                    if !pending_focus_waits.is_empty()
+                        && !wait_for_focus_tools(pending_focus_waits, &mut cancel_rx_check).await
+                    {
+                        let _ = done_tx.send(true);
+                        let _ = tx.send(ToolCompletion {
+                            call_id: call_id_task,
+                            name: name_task,
+                            arguments: args_for_log,
+                            output: Value::Null,
+                            cancelled: true,
+                            transcript_watermark: None,
+                            clear_transcript_on_error: false,
+                        });
+                        return;
+                    }
+                    let (transcript_watermark, clear_transcript_on_error) = match transcript_plan {
+                        ToolTranscriptPlan::None => (None, false),
+                        ToolTranscriptPlan::ClearOnly {
+                            watermark,
+                            clear_on_error,
+                        } => (Some(watermark), clear_on_error),
                         ToolTranscriptPlan::Refine {
                             mode,
                             target_field,
@@ -1248,6 +1370,7 @@ impl OrchestratorHarness {
                             let input = PromptRefinementInput { mode, dialogue };
                             let refined = summarizer.refine_prompt(&input).await;
                             if *cancel_rx_check.borrow() {
+                                let _ = done_tx.send(true);
                                 let _ = tx.send(ToolCompletion {
                                     call_id: call_id_task,
                                     name: name_task,
@@ -1255,6 +1378,7 @@ impl OrchestratorHarness {
                                     output: Value::Null,
                                     cancelled: true,
                                     transcript_watermark: None,
+                                    clear_transcript_on_error: false,
                                 });
                                 return;
                             }
@@ -1263,10 +1387,44 @@ impl OrchestratorHarness {
                             {
                                 obj.insert(target_field.to_string(), Value::String(refined));
                             }
-                            Some(watermark)
+                            (Some(watermark), false)
+                        }
+                        ToolTranscriptPlan::DeferredDispatch {
+                            runtime,
+                            summarizer,
+                            dialogue,
+                            watermark,
+                        } => {
+                            if !is_dispatch_answering_question(&arguments, &runtime) {
+                                let input = PromptRefinementInput {
+                                    mode: PromptRefinementMode::Dispatch,
+                                    dialogue,
+                                };
+                                let refined = summarizer.refine_prompt(&input).await;
+                                if *cancel_rx_check.borrow() {
+                                    let _ = done_tx.send(true);
+                                    let _ = tx.send(ToolCompletion {
+                                        call_id: call_id_task,
+                                        name: name_task,
+                                        arguments: args_for_log,
+                                        output: Value::Null,
+                                        cancelled: true,
+                                        transcript_watermark: None,
+                                        clear_transcript_on_error: false,
+                                    });
+                                    return;
+                                }
+                                if !refined.trim().is_empty()
+                                    && let Some(obj) = arguments.as_object_mut()
+                                {
+                                    obj.insert("message".to_string(), Value::String(refined));
+                                }
+                            }
+                            (Some(watermark), false)
                         }
                     };
                     let output = registry.execute(&name_task, arguments, ctx).await;
+                    let _ = done_tx.send(true);
                     let cancelled = *cancel_rx_check.borrow();
                     let _ = tx.send(ToolCompletion {
                         call_id: call_id_task,
@@ -1275,6 +1433,7 @@ impl OrchestratorHarness {
                         output,
                         cancelled,
                         transcript_watermark,
+                        clear_transcript_on_error,
                     });
                 });
                 self.in_flight_tools.insert(
@@ -1282,6 +1441,8 @@ impl OrchestratorHarness {
                     InFlightTool {
                         cancel_tx,
                         cancelled: false,
+                        changes_focus,
+                        done_rx,
                         _task: task,
                     },
                 );
