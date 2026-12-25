@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, DEFAULT_TUI_FOCUS_SHORTCUT, MAX_LOG_FILE_BYTES,
+    AgentCli, AppConfig, CtlRequest, CtlResponse, DEFAULT_TUI_FOCUS_SHORTCUT, MAX_LOG_FILE_BYTES,
     RotatingLogFile, RuntimeFrontend, Store, VoiceProvider, default_db_path, default_socket_path,
     legacy_dotenv_paths, log_path_for_db,
 };
@@ -19,8 +19,8 @@ use hypersession_orchestrator::{
     UltraBriefBilingualProfile,
 };
 use hypersession_terminal::{
-    DiscoveryPaths, HookEnv, InstallOptions, KittyOmpTransport, KittyAgentBackend, TuiWindowTarget,
-    AgentBackend, apply_tui_focus_shortcut, handle_agy_hook, install,
+    AgentBackend, DiscoveryPaths, HookEnv, InstallOptions, KittyAgentBackend, KittyOmpTransport,
+    RunAgentEnv, TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook, install, run_agent,
 };
 use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
@@ -66,8 +66,33 @@ enum Commands {
         /// Hook source CLI (e.g. agy).
         source: String,
     },
+    /// Run a CLI agent synchronously without Tokio, tracking voluntary vs unexpected exits.
+    RunAgent {
+        /// Agent CLI being wrapped.
+        #[arg(long, value_enum)]
+        cli: RunAgentCliArg,
+
+        /// Command and arguments to execute.
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Install Hypersession hooks and extensions, and print hotkey snippets.
     Install,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum RunAgentCliArg {
+    Agy,
+    Omp,
+}
+
+impl From<RunAgentCliArg> for AgentCli {
+    fn from(value: RunAgentCliArg) -> Self {
+        match value {
+            RunAgentCliArg::Agy => AgentCli::Agy,
+            RunAgentCliArg::Omp => AgentCli::Omp,
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -119,6 +144,16 @@ fn main() -> Result<()> {
         }
         println!("{{}}");
         return Ok(());
+    }
+
+    // Fast synchronous wrapper path: never initialize Tokio, tracing, or AppConfig.
+    if let Some(Commands::RunAgent { cli: agent_cli, cmd }) = cli.command {
+        let mut env = RunAgentEnv::from_process(agent_cli.into());
+        if let Some(socket) = cli.socket {
+            env.daemon_socket = socket;
+        }
+        let code = run_agent(&cmd, &env).map_err(|err| anyhow::anyhow!(err))?;
+        std::process::exit(code);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -182,6 +217,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Commands::Hook { .. }) => unreachable!("handled synchronously in main"),
+        Some(Commands::RunAgent { .. }) => unreachable!("handled synchronously in main"),
         Some(Commands::Install) => {
             let db_path = cli.db.unwrap_or_else(|| {
                 default_db_path(
@@ -211,6 +247,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             println!("\n{}", report.kitty_snippets);
             println!("\n{}", report.compositor_snippets);
+            println!("\n{}", report.shell_wrapper_snippet);
             Ok(())
         }
         None => {

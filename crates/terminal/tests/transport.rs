@@ -575,3 +575,167 @@ setInterval(() => {}, 1000);
         "expected late failure to be logged, got {warnings:?}"
     );
 }
+
+#[test]
+fn omp_bridge_classifies_clean_and_fatal_exits_and_writes_offline_marker() {
+    use std::process::Command;
+    let has_tsc = Command::new("tsc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_tsc || !has_node {
+        eprintln!("skipping JS bridge shutdown test (tsc/node unavailable)");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_ts = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("hypersession-bridge.ts");
+
+    let tsc_out = Command::new("tsc")
+        .args([
+            "--noCheck",
+            "--target",
+            "es2022",
+            "--module",
+            "esnext",
+            "--outDir",
+            dir.path().to_str().unwrap(),
+            bridge_ts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tsc_out.status.success(),
+        "tsc failed: {}",
+        String::from_utf8_lossy(&tsc_out.stderr)
+    );
+    std::fs::write(dir.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
+
+    let scenario_script = dir.path().join("shutdown_harness.mjs");
+    std::fs::write(
+        &scenario_script,
+        r#"
+import { createServer } from "node:net";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const dir = process.argv[2];
+const mode = process.argv[3];
+const stateDir = join(dir, `state-${mode}`);
+const sockPath = mode === "offline"
+  ? join(dir, `missing-${mode}.sock`)
+  : join(dir, `daemon-${mode}.sock`);
+
+process.env.XDG_RUNTIME_DIR = stateDir;
+process.env.XDG_STATE_HOME = stateDir;
+process.env.HYPERSESSION_SOCKET = sockPath;
+
+const events = [];
+let server = null;
+if (mode !== "offline") {
+  server = createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf("\n");
+        if (line) events.push(JSON.parse(line));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+}
+
+const { default: register } = await import(join(dir, "hypersession-bridge.js"));
+const handlers = new Map();
+const pi = {
+  on(event, fn) {
+    const arr = handlers.get(event) ?? [];
+    arr.push(fn);
+    handlers.set(event, arr);
+  },
+};
+register(pi);
+
+if (mode === "clean-online" || mode === "offline") {
+  for (const fn of handlers.get("session_shutdown") ?? []) {
+    fn({}, {});
+  }
+} else if (mode === "sigterm") {
+  process.on("SIGTERM", () => {});
+  process.emit("SIGTERM", "SIGTERM");
+} else if (mode === "sighup") {
+  process.on("SIGHUP", () => {});
+  process.emit("SIGHUP", "SIGHUP");
+} else if (mode === "uncaught") {
+  process.on("uncaughtException", () => {});
+  process.emit("uncaughtException", new Error("boom"));
+}
+
+await new Promise((resolve) => setTimeout(resolve, 100));
+if (server) server.close();
+
+const markersDir = join(stateDir, "hypersession", "clean-exits");
+let markers = [];
+try {
+  markers = readdirSync(markersDir).map((f) => JSON.parse(readFileSync(join(markersDir, f), "utf8")));
+} catch {
+  // missing dir means zero markers
+}
+
+console.log(JSON.stringify({ events, markers }));
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    for (mode, expect_clean, expect_marker) in [
+        ("clean-online", Some(true), false),
+        ("offline", None, true),
+        ("sigterm", Some(false), false),
+        ("sighup", Some(false), false),
+        ("uncaught", Some(false), false),
+    ] {
+        let out = Command::new("node")
+            .arg(&scenario_script)
+            .arg(dir.path())
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mode {mode} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if let Some(expected) = expect_clean {
+            let shutdown_event = parsed["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event"]["type"] == "shutdown")
+                .unwrap_or_else(|| panic!("mode {mode} missing shutdown event: {parsed}"));
+            assert_eq!(
+                shutdown_event["event"]["clean"].as_bool(),
+                Some(expected),
+                "mode {mode} unexpected clean flag: {shutdown_event}"
+            );
+        }
+        let marker_count = parsed["markers"].as_array().unwrap().len();
+        if expect_marker {
+            assert_eq!(marker_count, 1, "mode {mode} expected 1 marker: {parsed}");
+            assert_eq!(parsed["markers"][0]["cli"], "omp");
+        } else {
+            assert_eq!(marker_count, 0, "mode {mode} expected 0 markers: {parsed}");
+        }
+    }
+}

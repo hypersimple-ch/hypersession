@@ -58,6 +58,14 @@ impl DiscoveryPaths {
             agy_summaries_db_path: crate::transcripts::default_agy_summaries_db_path(),
         }
     }
+
+    /// Returns the clean exit markers directory alongside `hypersession_agents_dir`.
+    pub fn clean_exits_dir(&self) -> PathBuf {
+        self.hypersession_agents_dir
+            .parent()
+            .map(|p| p.join("clean-exits"))
+            .unwrap_or_else(|| self.hypersession_agents_dir.join("clean-exits"))
+    }
 }
 
 #[derive(Debug, Deserialize)]

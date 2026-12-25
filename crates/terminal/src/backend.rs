@@ -17,6 +17,7 @@ use crate::questions::{
     AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput,
     answer_agent_questions_with_delay,
 };
+use crate::run_agent::consume_clean_exit_marker;
 use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
 use crate::transcripts::{
     TranscriptEntry, default_agy_transcript_path, default_omp_sessions_dir, read_transcript_tail,
@@ -254,28 +255,49 @@ fn agent_target(agent: &Agent) -> AgentTarget<'_> {
     }
 }
 
+fn default_hypersession_bin() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hypersession".to_string())
+}
+
 fn build_agent_command(
     cli: AgentCli,
     model: Option<&str>,
     prompt: Option<&str>,
+    hypersession_bin: &str,
 ) -> Vec<String> {
-    let mut cmd = vec![cli.as_str().to_string()];
+    let mut inner = vec![cli.as_str().to_string()];
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.push("--model".to_string());
-        cmd.push(m.to_string());
+        inner.push("--model".to_string());
+        inner.push(m.to_string());
     }
     if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
         match cli {
             AgentCli::Agy => {
-                cmd.push("--prompt-interactive".to_string());
-                cmd.push(p.to_string());
+                inner.push("--prompt-interactive".to_string());
+                inner.push(p.to_string());
             }
             AgentCli::Omp => {
-                cmd.push(p.to_string());
+                inner.push(p.to_string());
             }
         }
     }
-    cmd
+    match cli {
+        AgentCli::Agy => {
+            let mut wrapped = vec![
+                hypersession_bin.to_string(),
+                "run-agent".to_string(),
+                "--cli".to_string(),
+                "agy".to_string(),
+                "--".to_string(),
+            ];
+            wrapped.extend(inner);
+            wrapped
+        }
+        AgentCli::Omp => inner,
+    }
 }
 
 /// Resolves the JSONL transcript file path for an `agy` or `omp` Agent if it exists.
@@ -309,6 +331,8 @@ pub fn resolve_transcript_path(agent: &Agent) -> Option<PathBuf> {
 pub struct KittyAgentBackend {
     transport: Arc<dyn TerminalTransport>,
     discovery_paths: DiscoveryPaths,
+    clean_exits_dir: PathBuf,
+    hypersession_bin: String,
     agy_settings_path: Option<PathBuf>,
     skill_paths: SkillSearchPaths,
     question_settle_delay: Duration,
@@ -317,14 +341,29 @@ pub struct KittyAgentBackend {
 
 impl KittyAgentBackend {
     pub fn new(transport: Arc<dyn TerminalTransport>, discovery_paths: DiscoveryPaths) -> Self {
+        let clean_exits_dir = discovery_paths.clean_exits_dir();
         Self {
             transport,
             discovery_paths,
+            clean_exits_dir,
+            hypersession_bin: default_hypersession_bin(),
             agy_settings_path: default_agy_settings_path(),
             skill_paths: SkillSearchPaths::default_paths(),
             question_settle_delay: DEFAULT_QUESTION_SETTLE_DELAY,
             raise_hyprland_window: true,
         }
+    }
+
+    /// Overrides the `hypersession` binary path used to wrap `agy` launches with `run-agent`.
+    pub fn with_hypersession_bin(mut self, bin: impl Into<String>) -> Self {
+        self.hypersession_bin = bin.into();
+        self
+    }
+
+    /// Overrides the directory scanned for on-disk clean exit markers.
+    pub fn with_clean_exits_dir(mut self, dir: PathBuf) -> Self {
+        self.clean_exits_dir = dir;
+        self
     }
 
     /// Controls whether `focus_tui` also runs `hyprctl dispatch focuswindow pid:<kitty_pid>`
@@ -409,7 +448,18 @@ impl AgentBackend for KittyAgentBackend {
             .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
             .collect();
 
+        let is_window_open_reachable = |socket: &Option<String>, window_id: Option<u64>| match (
+            socket,
+            window_id,
+        ) {
+            (Some(sock), Some(wid)) if reachable_sockets.contains(sock) => kitty_windows
+                .iter()
+                .any(|w| w.socket == *sock && w.window_id == wid),
+            _ => false,
+        };
+
         let mut dead_agent_ids = Vec::new();
+        let mut cleanly_exited_agent_ids = Vec::new();
         for current in existing {
             if matches!(current.status, AgentStatus::Archived | AgentStatus::Interrupted) {
                 continue;
@@ -421,14 +471,29 @@ impl AgentBackend for KittyAgentBackend {
             );
             let window_closed = is_window_closed(&current.kitty_socket, current.kitty_window_id);
             if !pid_alive || window_closed {
-                dead_agent_ids.push(current.id.clone());
+                if consume_clean_exit_marker(
+                    &self.clean_exits_dir,
+                    current.cli,
+                    current.pid,
+                    current.proc_start_time,
+                ) {
+                    cleanly_exited_agent_ids.push(current.id.clone());
+                } else if current.cli == AgentCli::Agy
+                    && current.status != AgentStatus::Running
+                    && !window_closed
+                    && is_window_open_reachable(&current.kitty_socket, current.kitty_window_id)
+                {
+                    cleanly_exited_agent_ids.push(current.id.clone());
+                } else {
+                    dead_agent_ids.push(current.id.clone());
+                }
             }
         }
 
         Ok(AgentLivenessReport {
             discovered,
             dead_agent_ids,
-            cleanly_exited_agent_ids: Vec::new(),
+            cleanly_exited_agent_ids,
         })
     }
 
@@ -468,6 +533,7 @@ impl AgentBackend for KittyAgentBackend {
             request.cli,
             request.model.as_deref(),
             request.prompt.as_deref(),
+            &self.hypersession_bin,
         );
         let window_id = self
             .transport
