@@ -233,12 +233,24 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .map(|s| (s.name.clone(), s))
         .collect();
     let dispatch_spec = spec_by_name["dispatch_to_worker"];
+    assert!(dispatch_spec.description.contains("focused Worker"));
     assert!(
-        dispatch_spec.parameters["properties"]["message"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("do NOT over-summarize")
+        !dispatch_spec
+            .description
+            .to_lowercase()
+            .contains("read-only")
     );
+    assert!(
+        !dispatch_spec
+            .description
+            .to_lowercase()
+            .contains("head-start")
+    );
+    let dispatch_msg_desc = dispatch_spec.parameters["properties"]["message"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(dispatch_msg_desc.contains("do NOT over-summarize"));
+    assert!(!dispatch_msg_desc.to_lowercase().contains("read-only"));
     assert!(
         dispatch_spec.parameters["properties"]["mode"]["description"]
             .as_str()
@@ -249,10 +261,46 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert!(
         create_spec
             .description
-            .contains("once the project and request are clear enough")
+            .contains("never ask for a model or task first")
     );
     assert!(
-        create_spec.parameters["properties"]["prompt"]["description"]
+        create_spec
+            .description
+            .contains("omitting prompt for an idle Worker")
+    );
+    assert!(
+        !create_spec
+            .description
+            .to_lowercase()
+            .contains("read-only")
+    );
+    assert!(
+        !create_spec
+            .description
+            .to_lowercase()
+            .contains("head-start")
+    );
+    let create_prompt_desc = create_spec.parameters["properties"]["prompt"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(create_prompt_desc.contains("do NOT over-summarize"));
+    assert!(create_prompt_desc.contains("Omit by default"));
+    assert!(!create_prompt_desc.to_lowercase().contains("read-only"));
+    let call_skill_spec = spec_by_name["call_skill"];
+    assert!(call_skill_spec.description.contains("focused Worker"));
+    assert!(
+        call_skill_spec
+            .description
+            .contains("faithfully preserved prompt")
+    );
+    assert!(
+        !call_skill_spec
+            .description
+            .to_lowercase()
+            .contains("read-only")
+    );
+    assert!(
+        call_skill_spec.parameters["properties"]["prompt"]["description"]
             .as_str()
             .unwrap()
             .contains("do NOT over-summarize")

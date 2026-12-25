@@ -38,11 +38,11 @@ impl Tool for DispatchToWorkerTool {
         ToolSpec {
             name: "dispatch_to_worker".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Send a complete directive, early read-only lookup, immediate mid-turn follow-up, or reply to a Worker's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
+            description: "Send a directive to the focused Worker (by default when no worker is specified), an immediate mid-turn follow-up, or a reply to a Worker's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Full, faithful directive, read-only lookup, follow-up clarification, or reply to a pending question for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
+                    "message": { "type": "string", "description": "Full, faithful directive, follow-up clarification, or reply to a pending question for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
                     "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
                     "option": {
                         "type": "integer",
@@ -110,7 +110,7 @@ impl Tool for CallSkillTool {
         ToolSpec {
             name: "call_skill".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Resolve a CLI skill or custom slash command by name for a Worker (agy or omp) and dispatch it with an optional prompt. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
+            description: "Resolve a CLI skill or custom slash command by name for the focused Worker (by default when no worker is specified) and dispatch it with an optional faithfully preserved prompt. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -120,7 +120,7 @@ impl Tool for CallSkillTool {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Optional directive or context appended after the skill slash command."
+                        "description": "Optional full, faithful directive or context appended after the skill slash command. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity."
                     },
                     "worker": {
                         "type": "string",
