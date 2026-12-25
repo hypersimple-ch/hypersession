@@ -768,3 +768,169 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
             .any(|i| i.agent_id == a.id)
     );
 }
+
+#[tokio::test]
+async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes_live_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
+
+    let completed_since = "2026-12-25T10:00:00Z";
+    let failed_since = "2026-12-25T10:01:00Z";
+    let needs_input_since = "2026-12-25T10:02:00Z";
+
+    let mut completed = support::sample_agent("a-completed", AgentCli::Omp, 5001);
+    completed.status = AgentStatus::Completed;
+    completed.attention_since = Some(completed_since.into());
+    completed.updated_at = completed_since.into();
+    completed.proc_start_time = Some(5111);
+
+    let mut failed = support::sample_agent("a-failed", AgentCli::Omp, 5002);
+    failed.status = AgentStatus::Failed;
+    failed.attention_since = Some(failed_since.into());
+    failed.updated_at = failed_since.into();
+    failed.proc_start_time = Some(5222);
+
+    let mut needs_input = support::sample_agent("a-needs-input", AgentCli::Agy, 5003);
+    needs_input.status = AgentStatus::NeedsInput;
+    needs_input.attention_since = Some(needs_input_since.into());
+    needs_input.updated_at = needs_input_since.into();
+    needs_input.proc_start_time = Some(5333);
+
+    let mut idle = support::sample_agent("a-idle", AgentCli::Omp, 5004);
+    idle.status = AgentStatus::Idle;
+    idle.attention_since = Some("2026-12-25T10:03:00Z".into());
+    idle.updated_at = "2026-12-25T10:03:00Z".into();
+    idle.proc_start_time = Some(5444);
+
+    store.upsert_agent(&completed).unwrap();
+    store.upsert_agent(&failed).unwrap();
+    store.upsert_agent(&needs_input).unwrap();
+    store.upsert_agent(&idle).unwrap();
+
+    // Generic Idle discovery tick must preserve Completed, Failed, and NeedsInput
+    // along with their attention_since timestamps.
+    *backend.discovered.lock().unwrap() = vec![
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5001,
+            proc_start_time: Some(5111),
+            name: completed.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5002,
+            proc_start_time: Some(5222),
+            name: failed.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
+            pid: 5003,
+            proc_start_time: Some(5333),
+            name: needs_input.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::SessionBridge,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 5004,
+            proc_start_time: Some(5444),
+            name: idle.name.clone(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: None,
+            session_name: None,
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+    ];
+
+    let rep_idle = runtime.reconcile_agents().await.unwrap();
+    assert!(
+        rep_idle.updated.is_empty(),
+        "generic Idle discovery must not update waiting agents, got {:?}",
+        rep_idle.updated
+    );
+
+    let c_after = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_after.status, AgentStatus::Completed);
+    assert_eq!(c_after.attention_since.as_deref(), Some(completed_since));
+
+    let f_after = store.get_agent("a-failed").unwrap().unwrap();
+    assert_eq!(f_after.status, AgentStatus::Failed);
+    assert_eq!(f_after.attention_since.as_deref(), Some(failed_since));
+
+    let n_after = store.get_agent("a-needs-input").unwrap().unwrap();
+    assert_eq!(n_after.status, AgentStatus::NeedsInput);
+    assert_eq!(n_after.attention_since.as_deref(), Some(needs_input_since));
+
+    // Metadata update alongside generic Idle still applies metadata while preserving status & attention_since.
+    backend.discovered.lock().unwrap()[0].session_name = Some("Completed Task".into());
+    let rep_meta = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep_meta.updated, vec!["a-completed".to_string()]);
+    let c_meta = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_meta.session_name.as_deref(), Some("Completed Task"));
+    assert_eq!(c_meta.status, AgentStatus::Completed);
+    assert_eq!(c_meta.attention_since.as_deref(), Some(completed_since));
+
+    // Live promotions: Completed -> Running, Failed -> NeedsInput, Idle -> Running.
+    {
+        let mut list = backend.discovered.lock().unwrap();
+        list[0].status = AgentStatus::Running;
+        list[1].status = AgentStatus::NeedsInput;
+        list[3].status = AgentStatus::Running;
+    }
+    let rep_promote = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep_promote.updated.len(), 3);
+
+    let c_run = store.get_agent("a-completed").unwrap().unwrap();
+    assert_eq!(c_run.status, AgentStatus::Running);
+    assert_eq!(c_run.attention_since, None);
+
+    let f_ni = store.get_agent("a-failed").unwrap().unwrap();
+    assert_eq!(f_ni.status, AgentStatus::NeedsInput);
+    assert_ne!(f_ni.attention_since.as_deref(), Some(failed_since));
+
+    let i_run = store.get_agent("a-idle").unwrap().unwrap();
+    assert_eq!(i_run.status, AgentStatus::Running);
+    assert_eq!(i_run.attention_since, None);
+}
