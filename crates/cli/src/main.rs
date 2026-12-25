@@ -19,9 +19,9 @@ use hypersession_orchestrator::{
     UltraBriefBilingualProfile,
 };
 use hypersession_terminal::{
-    AgentBackend, DiscoveryPaths, HookEnv, InstallOptions, KittyAgentBackend, KittyOmpTransport,
-    RunAgentEnv, TuiFocusController, TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook,
-    install, run_agent,
+    AgentBackend, ChromeBrowserBackend, DiscoveryPaths, HookEnv, HyprlandCompositor,
+    InstallOptions, KittyAgentBackend, KittyOmpTransport, RunAgentEnv, TuiFocusController,
+    TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook, install, run_agent,
 };
 use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
@@ -349,6 +349,10 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         DiscoveryPaths::default_paths(),
     ));
     let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
+    runtime.set_browser_backend(Arc::new(ChromeBrowserBackend::new(
+        Arc::new(HyprlandCompositor::new()),
+        config.chrome_bin.clone(),
+    )));
     if !headless {
         runtime.set_tui_window(Some(TuiWindowTarget::from_env()));
         runtime.set_tui_focus_controller(Some(Arc::new(TuiFocusController::new(transport))));

@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod backend;
+pub mod browser;
 pub mod compositor;
 pub mod discovery;
 pub mod git;
@@ -30,9 +31,12 @@ pub use backend::{
     AgentBackend, AgentContext, AgentLivenessReport, DEFAULT_RESTORE_PROMPT, KittyAgentBackend,
     RestoreAgentRequest, SpawnAgentRequest, SpawnedAgentHandle, resolve_transcript_path,
 };
+pub use browser::{ChromeBrowserBackend, resolve_chrome_binary, shell_single_quote};
 pub use compositor::{
-    ActiveWindow, ActiveWorkspace, CompositorControl, CompositorError, HyprlandCompositor,
-    check_dispatch_response, parse_active_window_json, parse_active_workspace_json,
+    ActiveWindow, ActiveWorkspace, CompositorClient, CompositorControl, CompositorError,
+    HyprlandCompositor, check_dispatch_response, normalize_special_workspace,
+    parse_active_window_json, parse_active_workspace_json, parse_clients_json,
+    parse_monitors_special_workspace_visible,
 };
 pub use discovery::{DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents};
 pub use git::{

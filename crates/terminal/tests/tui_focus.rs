@@ -284,6 +284,32 @@ impl CompositorControl for FakeCompositorControl {
         });
         Ok(())
     }
+
+    async fn is_special_workspace_visible(&self, _name: &str) -> Result<bool, CompositorError> {
+        Ok(false)
+    }
+
+    async fn show_special_workspace(&self, _name: &str) -> Result<bool, CompositorError> {
+        Ok(false)
+    }
+
+    async fn hide_special_workspace(&self, _name: &str) -> Result<bool, CompositorError> {
+        Ok(false)
+    }
+
+    async fn list_clients(
+        &self,
+    ) -> Result<Vec<hypersession_terminal::CompositorClient>, CompositorError> {
+        Ok(Vec::new())
+    }
+
+    async fn exec_in_workspace(
+        &self,
+        _workspace: &str,
+        _command: &str,
+    ) -> Result<(), CompositorError> {
+        Ok(())
+    }
 }
 
 fn kitty_window(socket: &str, tab_id: u64, window_id: u64, focused: bool) -> KittyWindowInfo {
