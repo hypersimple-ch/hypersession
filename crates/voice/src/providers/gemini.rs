@@ -102,6 +102,12 @@ pub fn parse_gemini_usage_metadata(usage: &Value) -> GeminiUsageMetadata {
     parsed
 }
 
+fn is_non_minimal_thinking(thinking_level: Option<&str>) -> bool {
+    thinking_level
+        .map(str::trim)
+        .is_some_and(|level| !level.is_empty() && !level.eq_ignore_ascii_case("minimal"))
+}
+
 /// Serializes provider-neutral `ToolSpec` definitions into Gemini Live
 /// `[{ "functionDeclarations": [...] }]`, omitting empty `properties`/`required`.
 pub fn serialize_gemini_tools(tools: &[ToolSpec]) -> Vec<Value> {
@@ -205,8 +211,9 @@ pub fn build_gemini_setup_event(
 }
 
 /// Isolated `RealtimeModel` adapter for Gemini Live API.
-/// Reports `SessionUpdateSupport::ReconnectRequired` because Gemini binds
-/// system instructions and tool declarations at WebSocket setup handshake.
+/// Reports `SessionUpdateSupport::InPlace` because Gemini Live supports
+/// mid-session `contextUpdate` (sessions started with 0 tools and a non-minimal
+/// `thinkingLevel` report `ReconnectRequired` on the active session).
 pub struct GeminiLiveModel {
     cfg: std::sync::RwLock<ProviderEndpointConfig>,
 }
@@ -241,7 +248,7 @@ impl RealtimeModel for GeminiLiveModel {
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     }
 
     fn apply_settings_entries(
@@ -315,6 +322,8 @@ impl RealtimeModel for GeminiLiveModel {
             user_transcript_buf: String::new(),
             assistant_transcript_buf: String::new(),
             in_flight_tool_calls: 0,
+            started_with_tools: !config.tools.is_empty(),
+            non_minimal_thinking: is_non_minimal_thinking(cfg.thinking_level.as_deref()),
             cumulative_usage: GeminiUsageMetadata::default(),
             usage_turns: 0,
             usage_summary_logged: false,
@@ -329,6 +338,8 @@ pub struct GeminiLiveSession {
     user_transcript_buf: String,
     assistant_transcript_buf: String,
     in_flight_tool_calls: usize,
+    started_with_tools: bool,
+    non_minimal_thinking: bool,
     cumulative_usage: GeminiUsageMetadata,
     usage_turns: u64,
     usage_summary_logged: bool,
@@ -535,7 +546,11 @@ impl RealtimeSession for GeminiLiveSession {
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
-        SessionUpdateSupport::ReconnectRequired
+        if !self.started_with_tools && self.non_minimal_thinking {
+            SessionUpdateSupport::ReconnectRequired
+        } else {
+            SessionUpdateSupport::InPlace
+        }
     }
 
     async fn send_audio_pcm16(&mut self, pcm16_le: &[u8]) -> Result<(), VoiceError> {
@@ -603,10 +618,39 @@ impl RealtimeSession for GeminiLiveSession {
         .await
     }
 
-    async fn update_session(&mut self, _config: &SessionConfig) -> Result<(), VoiceError> {
-        Err(VoiceError::UnsupportedSessionUpdate(
-            VoiceProvider::Gemini.as_str(),
-        ))
+    async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
+        if !self.started_with_tools && self.non_minimal_thinking && !config.tools.is_empty() {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                VoiceProvider::Gemini.as_str(),
+            ));
+        }
+        let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
+        let tools = serialize_gemini_tools(&config.tools);
+        ws.send_json(&json!({
+            "contextUpdate": {
+                "systemInstruction": {
+                    "parts": [{ "text": config.instructions }]
+                },
+                "tools": { "tools": tools }
+            }
+        }))
+        .await
+    }
+
+    async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        if !self.started_with_tools && self.non_minimal_thinking && !tools.is_empty() {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                VoiceProvider::Gemini.as_str(),
+            ));
+        }
+        let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
+        let serialized = serialize_gemini_tools(tools);
+        ws.send_json(&json!({
+            "contextUpdate": {
+                "tools": { "tools": serialized }
+            }
+        }))
+        .await
     }
 
     async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError> {

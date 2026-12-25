@@ -1516,3 +1516,162 @@ async fn harness_compacts_orchestrator_history_asynchronously_on_sleep() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn harness_gemini_zero_tools_reconnects_then_updates_in_place() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(hypersession_tools::ToolRegistry::new());
+    let started = Arc::new(Notify::new());
+    let was_cancelled = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+
+    // Custom fake matching Gemini Live's session-level update_support rule:
+    // ReconnectRequired if started with 0 tools; InPlace once started with tools.
+    struct GeminiRuleModel {
+        state: Arc<Mutex<FakeModelState>>,
+        event_txs: Mutex<Vec<mpsc::UnboundedSender<ModelEvent>>>,
+    }
+    struct GeminiRuleSession {
+        started_with_tools: bool,
+        state: Arc<Mutex<FakeModelState>>,
+        rx: mpsc::UnboundedReceiver<ModelEvent>,
+    }
+    #[async_trait]
+    impl RealtimeModel for GeminiRuleModel {
+        fn provider(&self) -> VoiceProvider {
+            VoiceProvider::Gemini
+        }
+        fn has_api_key(&self) -> bool {
+            true
+        }
+        fn update_support(&self) -> SessionUpdateSupport {
+            SessionUpdateSupport::InPlace
+        }
+        async fn connect(
+            &self,
+            config: &SessionConfig,
+            resumed: bool,
+        ) -> Result<Box<dyn RealtimeSession>, VoiceError> {
+            self.state
+                .lock()
+                .unwrap()
+                .connect_calls
+                .push((config.clone(), resumed));
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.event_txs.lock().unwrap().push(tx);
+            Ok(Box::new(GeminiRuleSession {
+                started_with_tools: !config.tools.is_empty(),
+                state: self.state.clone(),
+                rx,
+            }))
+        }
+    }
+    #[async_trait]
+    impl RealtimeSession for GeminiRuleSession {
+        fn provider(&self) -> VoiceProvider {
+            VoiceProvider::Gemini
+        }
+        fn update_support(&self) -> SessionUpdateSupport {
+            if !self.started_with_tools {
+                SessionUpdateSupport::ReconnectRequired
+            } else {
+                SessionUpdateSupport::InPlace
+            }
+        }
+        async fn send_audio_pcm16(&mut self, _pcm16_le: &[u8]) -> Result<(), VoiceError> {
+            Ok(())
+        }
+        async fn send_silent_context(&mut self, _text: &str) -> Result<(), VoiceError> {
+            Ok(())
+        }
+        async fn send_user_text_and_respond(&mut self, _text: &str) -> Result<(), VoiceError> {
+            Ok(())
+        }
+        async fn send_tool_output(
+            &mut self,
+            _call_id: &str,
+            _tool_name: &str,
+            _output: &Value,
+        ) -> Result<(), VoiceError> {
+            Ok(())
+        }
+        async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
+            if !self.started_with_tools && !config.tools.is_empty() {
+                return Err(VoiceError::UnsupportedSessionUpdate("gemini"));
+            }
+            self.state.lock().unwrap().update_calls.push(config.clone());
+            Ok(())
+        }
+        async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+            if !self.started_with_tools && !tools.is_empty() {
+                return Err(VoiceError::UnsupportedSessionUpdate("gemini"));
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .update_tools_calls
+                .push(tools.to_vec());
+            Ok(())
+        }
+        async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError> {
+            Ok(self.rx.recv().await)
+        }
+        async fn close(&mut self) -> Result<(), VoiceError> {
+            self.state.lock().unwrap().close_count += 1;
+            Ok(())
+        }
+    }
+
+    let state = Arc::new(Mutex::new(FakeModelState::default()));
+    let model = Arc::new(GeminiRuleModel {
+        state: state.clone(),
+        event_txs: Mutex::new(Vec::new()),
+    });
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry.clone(),
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    // Initial connect with 0 tools.
+    wait_for("initial 0-tool connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+    assert!(state.lock().unwrap().connect_calls[0].0.tools.is_empty());
+
+    // Adding a tool to a 0-tool non-minimal session forces a reconnect.
+    registry.register(Arc::new(ProgressCancelTool {
+        name: "tool_a",
+        started: started.clone(),
+        was_cancelled: was_cancelled.clone(),
+        release: release.clone(),
+    }));
+    wait_for("reconnect when adding tool to 0-tool session", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().close_count, 1);
+    assert_eq!(state.lock().unwrap().connect_calls[1].0.tools.len(), 1);
+
+    // Now that the session started with tools, removing all tools updates in place.
+    registry.unregister("tool_a");
+    wait_for("in-place empty update_tools after session has tools", || {
+        state.lock().unwrap().update_tools_calls.len() == 1
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().connect_calls.len(), 2);
+    assert!(state.lock().unwrap().update_tools_calls[0].is_empty());
+
+    handle.shutdown().await;
+}
