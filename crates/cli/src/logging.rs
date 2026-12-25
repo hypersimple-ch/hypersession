@@ -62,11 +62,8 @@ impl RotatingLogFile {
 }
 
 fn rotate_file(path: &Path, backup_path: &Path) {
-    if let Err(err) = fs::rename(path, backup_path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        // Best-effort rotation; leave the current file intact if rename fails.
-    }
+    // Best-effort rotation; leave the current file intact if rename fails.
+    let _ = fs::rename(path, backup_path);
 }
 
 fn open_private_append(path: &Path) -> io::Result<File> {

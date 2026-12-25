@@ -128,12 +128,15 @@ fn main() -> Result<()> {
     rt.block_on(async_main(cli))
 }
 
+fn default_env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     if cli.headless || cli.command.is_some() {
-        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
         tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
+            .with_env_filter(default_env_filter())
             .with_writer(io::stderr)
             .init();
     }
@@ -188,10 +191,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 )
             });
             if !cli.headless {
-                let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
                 let log_path = log_path_for_db(&db_path);
-                logging::init_tui_file_logging(&log_path, env_filter);
+                logging::init_tui_file_logging(&log_path, default_env_filter());
             }
             run_daemon(db_path, socket_path, cli.headless).await
         }
