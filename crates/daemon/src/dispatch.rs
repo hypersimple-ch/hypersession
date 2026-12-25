@@ -230,6 +230,7 @@ impl DaemonRuntime {
             agent.needs_from_user = None;
         }
 
+        self.bump_turn_generation(&agent.id);
         agent.last_turn_source = Some(TurnSource::Voice);
         agent.status = AgentStatus::Running;
         agent.updated_at = Utc::now().to_rfc3339();
@@ -263,6 +264,7 @@ impl DaemonRuntime {
                     .dispatch_slash_command(&agent, &dispatched_text, mode)
                     .await?;
 
+                self.bump_turn_generation(&agent.id);
                 agent.last_turn_source = Some(TurnSource::Voice);
                 agent.status = AgentStatus::Running;
                 agent.updated_at = Utc::now().to_rfc3339();
