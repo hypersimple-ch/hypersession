@@ -1490,6 +1490,52 @@ async fn ctl_focus_tui_falls_back_to_kitty_only_when_hyprland_inactive() {
 }
 
 #[tokio::test]
+async fn ctl_focus_tui_non_hyprland_fallback_scans_other_kitty_sockets() {
+    use hypersession_terminal::{KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let other_sock = "unix:/tmp/kitty-5555";
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock, other_sock],
+        vec![
+            kitty_window(tui_sock, 1, 10, false),
+            kitty_window(other_sock, 2, 52, true),
+        ],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(false, vec![], None, None));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    // Jump from focused pane on socket B (52) to TUI on socket A (10).
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(transport.take_focus_calls(), vec![(tui_sock.to_string(), 10)]);
+    assert!(compositor.take_calls().is_empty());
+
+    // Toggle back returns to pane 52 on socket B.
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(transport.take_focus_calls(), vec![(other_sock.to_string(), 52)]);
+    assert!(compositor.take_calls().is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn ctl_focus_tui_invalidates_previous_target_on_focus_lost() {
     use hypersession_terminal::{KittyAgentBackend, TuiWindowTarget};
 
