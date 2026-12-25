@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::config::{
-    MAX_VOICE_SPEED, MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots, parse_shortcut,
+    MAX_GEMINI_VAD_SILENCE_DURATION_MS, MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+    MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots, parse_shortcut,
 };
 use hypersession_core::{AppConfig, AgentCli};
 use ratatui::Frame;
@@ -484,6 +485,37 @@ pub const GEMINI_THINKING_LEVEL_OPTIONS: &[OptionChoice] = &[
     },
 ];
 
+pub const GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS: &[OptionChoice] = &[
+    OptionChoice {
+        value: "500",
+        label: "500 (0.5s)",
+    },
+    OptionChoice {
+        value: "700",
+        label: "700 (0.7s)",
+    },
+    OptionChoice {
+        value: "1000",
+        label: "1000 (1.0s, default)",
+    },
+    OptionChoice {
+        value: "1200",
+        label: "1200 (1.2s)",
+    },
+    OptionChoice {
+        value: "1500",
+        label: "1500 (1.5s)",
+    },
+    OptionChoice {
+        value: "1800",
+        label: "1800 (1.8s)",
+    },
+    OptionChoice {
+        value: "2500",
+        label: "2500 (2.5s)",
+    },
+];
+
 pub const SUMMARIZER_API_URL_OPTIONS: &[OptionChoice] = &[
     OptionChoice {
         value: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
@@ -591,6 +623,7 @@ pub enum SettingsField {
     GeminiLiveVoice,
     GeminiLanguage,
     GeminiThinkingLevel,
+    GeminiVadSilenceDurationMs,
     GeminiCustomVocabulary,
     GeminiApiBaseUrl,
     SummarizerApiUrl,
@@ -620,6 +653,7 @@ impl SettingsField {
         Self::GeminiLiveVoice,
         Self::GeminiLanguage,
         Self::GeminiThinkingLevel,
+        Self::GeminiVadSilenceDurationMs,
         Self::GeminiCustomVocabulary,
         Self::GeminiApiBaseUrl,
         Self::SummarizerApiUrl,
@@ -648,6 +682,7 @@ impl SettingsField {
             | Self::GeminiLiveVoice
             | Self::GeminiLanguage
             | Self::GeminiThinkingLevel
+            | Self::GeminiVadSilenceDurationMs
             | Self::GeminiCustomVocabulary
             | Self::GeminiApiBaseUrl => SettingsSection::Voice,
             Self::SummarizerApiUrl | Self::SummarizerModel => SettingsSection::Summarizer,
@@ -677,6 +712,7 @@ impl SettingsField {
             Self::GeminiLiveVoice => "gemini_live_voice",
             Self::GeminiLanguage => "gemini_language",
             Self::GeminiThinkingLevel => "gemini_thinking_level",
+            Self::GeminiVadSilenceDurationMs => "gemini_vad_silence_duration_ms",
             Self::GeminiCustomVocabulary => "gemini_custom_vocabulary",
             Self::GeminiApiBaseUrl => "gemini_api_base_url",
             Self::SummarizerApiUrl => "summarizer_api_url",
@@ -712,6 +748,7 @@ impl SettingsField {
             Self::GeminiLiveVoice => Some(GEMINI_LIVE_VOICE_OPTIONS),
             Self::GeminiLanguage => Some(GEMINI_LANGUAGE_OPTIONS),
             Self::GeminiThinkingLevel => Some(GEMINI_THINKING_LEVEL_OPTIONS),
+            Self::GeminiVadSilenceDurationMs => Some(GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS),
             Self::SummarizerApiUrl => Some(SUMMARIZER_API_URL_OPTIONS),
             Self::SummarizerModel => Some(SUMMARIZER_MODEL_OPTIONS),
             Self::DefaultAgentCli
@@ -1010,6 +1047,9 @@ impl SettingsState {
             SettingsField::GeminiThinkingLevel => {
                 self.config.gemini_thinking_level.clone().unwrap_or_default()
             }
+            SettingsField::GeminiVadSilenceDurationMs => {
+                self.config.gemini_vad_silence_duration_ms.to_string()
+            }
             SettingsField::GeminiCustomVocabulary => self.config.gemini_custom_vocabulary.join(", "),
             SettingsField::GeminiApiBaseUrl => self.config.gemini_api_base_url.clone(),
             SettingsField::SummarizerApiUrl => self.config.summarizer_api_url.clone(),
@@ -1181,6 +1221,15 @@ impl SettingsState {
             SettingsField::GeminiThinkingLevel => {
                 self.config.gemini_thinking_level = opt;
             }
+            SettingsField::GeminiVadSilenceDurationMs => {
+                let parsed = trimmed
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid gemini_vad_silence_duration_ms: '{trimmed}'"))?;
+                self.config.gemini_vad_silence_duration_ms = parsed.clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                );
+            }
             SettingsField::GeminiCustomVocabulary => {
                 self.config.gemini_custom_vocabulary = parse_custom_vocabulary(trimmed);
             }
@@ -1241,6 +1290,8 @@ impl SettingsState {
             || self.config.gemini_live_voice != self.original.gemini_live_voice
             || self.config.gemini_language != self.original.gemini_language
             || self.config.gemini_thinking_level != self.original.gemini_thinking_level
+            || self.config.gemini_vad_silence_duration_ms
+                != self.original.gemini_vad_silence_duration_ms
             || self.config.gemini_custom_vocabulary != self.original.gemini_custom_vocabulary
             || self.config.gemini_api_base_url != self.original.gemini_api_base_url;
 

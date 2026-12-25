@@ -873,6 +873,7 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "gemini_live_voice",
         "gemini_language",
         "gemini_thinking_level",
+        "gemini_vad_silence_duration_ms",
         "gemini_custom_vocabulary",
         "gemini_api_base_url",
         "summarizer_api_url",
@@ -2235,6 +2236,38 @@ fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
     match handle_settings_key_event(&mut state, ctrl('s')) {
         SettingsKeyOutcome::Save(saved, notice) => {
             assert_eq!(saved.gemini_thinking_level.as_deref(), Some("high"));
+            assert!(notice.contains("reconnect"), "unexpected notice: {notice}");
+        }
+        other => panic!("expected Save, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_gemini_vad_silence_duration_option_picker_and_save() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        while s.selected_field() != target {
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+    let cfg = AppConfig::defaults(PathBuf::from("/tmp/vad.db"), PathBuf::from("/tmp/vad.sock"));
+    let mut state = SettingsState::new(cfg);
+    jump_to(&mut state, SettingsField::GeminiVadSilenceDurationMs);
+    assert_eq!(state.config.gemini_vad_silence_duration_ms, 1_000);
+
+    // Space opens picker at "1000" (index 2: 500, 700, 1000, 1200, 1500, 1800, 2500).
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert!(state.is_option_picker_open());
+    let picker = state.option_picker.as_ref().unwrap();
+    assert_eq!(picker.field, SettingsField::GeminiVadSilenceDurationMs);
+    assert_eq!(picker.selected, 2);
+
+    // Move up to "700" and save directly with Ctrl+S.
+    handle_settings_key_event(&mut state, key(KeyCode::Up));
+    match handle_settings_key_event(&mut state, ctrl('s')) {
+        SettingsKeyOutcome::Save(saved, notice) => {
+            assert_eq!(saved.gemini_vad_silence_duration_ms, 700);
             assert!(notice.contains("reconnect"), "unexpected notice: {notice}");
         }
         other => panic!("expected Save, got {other:?}"),

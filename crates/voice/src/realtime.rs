@@ -1,4 +1,7 @@
-use hypersession_core::config::{MAX_VOICE_SPEED, MIN_VOICE_SPEED};
+use hypersession_core::config::{
+    DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS, MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+    MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS, MIN_VOICE_SPEED,
+};
 use hypersession_core::{AppConfig, VoiceProvider};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,6 +48,8 @@ pub struct ProviderEndpointConfig {
     pub speed: f32,
     /// Optional thinking level for Gemini Live (`minimal`, `low`, `medium`, `high`).
     pub thinking_level: Option<String>,
+    /// Gemini Live automatic activity detection end-of-speech silence duration in milliseconds.
+    pub vad_silence_duration_ms: u32,
     /// Optional custom vocabulary hints for Gemini Live `inputAudioTranscription`.
     pub custom_vocabulary: Vec<String>,
     /// Gemini Live sliding window compression trigger token threshold (`0` disables compression).
@@ -69,6 +74,7 @@ impl ProviderEndpointConfig {
                 language: cfg.elevenlabs_language.clone(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
+                vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
                 custom_vocabulary: Vec::new(),
                 compression_trigger_tokens: 0,
                 compression_target_tokens: 0,
@@ -84,6 +90,7 @@ impl ProviderEndpointConfig {
                 language: None,
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
+                vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
                 custom_vocabulary: Vec::new(),
                 compression_trigger_tokens: 0,
                 compression_target_tokens: 0,
@@ -99,6 +106,10 @@ impl ProviderEndpointConfig {
                 language: cfg.gemini_language.clone(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: cfg.gemini_thinking_level.clone(),
+                vad_silence_duration_ms: cfg.gemini_vad_silence_duration_ms.clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                ),
                 custom_vocabulary: cfg.gemini_custom_vocabulary.clone(),
                 compression_trigger_tokens: cfg.gemini_compression_trigger_tokens,
                 compression_target_tokens: cfg.gemini_compression_target_tokens,
@@ -173,6 +184,22 @@ impl ProviderEndpointConfig {
                 }
                 if entries.contains_key("gemini_thinking_level") {
                     self.thinking_level = get("gemini_thinking_level");
+                }
+                if let Some(raw) = get("gemini_vad_silence_duration_ms") {
+                    match raw.parse::<u32>() {
+                        Ok(ms) => {
+                            self.vad_silence_duration_ms = ms.clamp(
+                                MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                                MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                            );
+                        }
+                        Err(err) => tracing::warn!(
+                            key = "gemini_vad_silence_duration_ms",
+                            value = %raw,
+                            %err,
+                            "ignoring invalid VAD silence duration setting"
+                        ),
+                    }
                 }
                 if let Some(raw_opt) = entries.get("gemini_custom_vocabulary") {
                     self.custom_vocabulary = raw_opt

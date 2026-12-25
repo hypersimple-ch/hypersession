@@ -334,6 +334,7 @@ fn make_cfg(
         language: Some("fr".into()),
         speed: 1.2,
         thinking_level: Some("low".into()),
+        vad_silence_duration_ms: 1_000,
         custom_vocabulary: Vec::new(),
         compression_trigger_tokens: 24_000,
         compression_target_tokens: 12_000,
@@ -747,7 +748,7 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         json!({
             "disabled": false,
             "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-            "silenceDurationMs": 1_800
+            "silenceDurationMs": 1_000
         })
     );
     assert!(
@@ -979,7 +980,7 @@ fn gemini_setup_configures_relaxed_automatic_activity_detection() {
         json!({
             "disabled": false,
             "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-            "silenceDurationMs": 1_800
+            "silenceDurationMs": 1_000
         })
     );
 }
@@ -1104,13 +1105,20 @@ fn gemini_setup_compression_clamps_target_and_omits_when_zero() {
     assert!(disabled["setup"]["generationConfig"].get("thinkingConfig").is_none());
     assert!(disabled["setup"].get("sessionResumption").is_none());
 
-    // Live settings update updates compression thresholds.
+    // Live settings update updates compression thresholds and VAD silence duration.
     let mut entries = std::collections::HashMap::new();
     entries.insert("gemini_compression_trigger_tokens".into(), Some("20000".into()));
     entries.insert("gemini_compression_target_tokens".into(), Some("10000".into()));
+    entries.insert("gemini_vad_silence_duration_ms".into(), Some("700".into()));
     cfg.apply_settings_entries(&entries);
     assert_eq!(cfg.compression_trigger_tokens, 20_000);
     assert_eq!(cfg.compression_target_tokens, 10_000);
+    assert_eq!(cfg.vad_silence_duration_ms, 700);
+    let updated_setup = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(
+        updated_setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
+        700
+    );
 }
 
 #[tokio::test]

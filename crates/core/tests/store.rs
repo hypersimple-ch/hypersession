@@ -211,6 +211,7 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
         gemini_live_voice: "Puck".into(),
         gemini_language: Some("fr-FR".into()),
         gemini_thinking_level: Some("medium".into()),
+        gemini_vad_silence_duration_ms: 700,
         gemini_custom_vocabulary: vec!["Kubernetes".into(), "PostgreSQL".into()],
         gemini_compression_trigger_tokens: 16_000,
         gemini_compression_target_tokens: 8_000,
@@ -368,6 +369,7 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_vad_silence_duration_ms, 1_000);
     assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 }

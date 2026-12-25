@@ -4,6 +4,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use hypersession_core::config::{
+    MAX_GEMINI_VAD_SILENCE_DURATION_MS, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+};
 use hypersession_core::{ToolSpec, VoiceProvider};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -18,7 +21,6 @@ const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 const GEMINI_TOOL_USAGE_SPIKE_MIN_DELTA: u64 = 4_000;
 const GEMINI_VAD_END_OF_SPEECH_SENSITIVITY: &str = "END_SENSITIVITY_LOW";
-const GEMINI_VAD_SILENCE_DURATION_MS: u32 = 1_800;
 
 /// Structured token usage breakdown parsed from Gemini Live `usageMetadata` frames.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -184,6 +186,10 @@ pub fn build_gemini_setup_event(
             "customVocabulary": cfg.custom_vocabulary
         })
     };
+    let silence_duration_ms = cfg.vad_silence_duration_ms.clamp(
+        MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+        MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+    );
     let mut setup = json!({
         "model": model,
         "generationConfig": gen_config,
@@ -197,7 +203,7 @@ pub fn build_gemini_setup_event(
             "automaticActivityDetection": {
                 "disabled": false,
                 "endOfSpeechSensitivity": GEMINI_VAD_END_OF_SPEECH_SENSITIVITY,
-                "silenceDurationMs": GEMINI_VAD_SILENCE_DURATION_MS
+                "silenceDurationMs": silence_duration_ms
             }
         }
     });

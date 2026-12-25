@@ -18,6 +18,9 @@ pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
 pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
 pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "low";
+pub const DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 1_000;
+pub const MIN_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 100;
+pub const MAX_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 10_000;
 pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 24_000;
 pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 12_000;
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -197,6 +200,7 @@ pub struct AppConfig {
     pub gemini_live_voice: String,
     pub gemini_language: Option<String>,
     pub gemini_thinking_level: Option<String>,
+    pub gemini_vad_silence_duration_ms: u32,
     pub gemini_custom_vocabulary: Vec<String>,
     pub gemini_compression_trigger_tokens: u64,
     pub gemini_compression_target_tokens: u64,
@@ -366,6 +370,19 @@ impl AppConfig {
             }
             None => Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
         };
+        let gemini_vad_silence_duration_ms = match get("GEMINI_VAD_SILENCE_DURATION_MS") {
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    key: "GEMINI_VAD_SILENCE_DURATION_MS",
+                    value: raw,
+                })?
+                .clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                ),
+            None => DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
+        };
         let gemini_compression_trigger_tokens = match get("GEMINI_COMPRESSION_TRIGGER_TOKENS") {
             Some(raw) => parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?,
             None => DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
@@ -403,6 +420,7 @@ impl AppConfig {
                 .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string()),
             gemini_language: get("GEMINI_LANGUAGE"),
             gemini_thinking_level,
+            gemini_vad_silence_duration_ms,
             gemini_custom_vocabulary,
             gemini_compression_trigger_tokens,
             gemini_compression_target_tokens,
@@ -446,6 +464,7 @@ impl AppConfig {
             gemini_live_voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
             gemini_language: None,
             gemini_thinking_level: Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
+            gemini_vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
             gemini_custom_vocabulary: Vec::new(),
             gemini_compression_trigger_tokens: DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
             gemini_compression_target_tokens: DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS,
@@ -514,6 +533,10 @@ impl AppConfig {
             ("gemini_live_voice", Some(self.gemini_live_voice.clone())),
             ("gemini_language", clean(&self.gemini_language)),
             ("gemini_thinking_level", clean(&self.gemini_thinking_level)),
+            (
+                "gemini_vad_silence_duration_ms",
+                Some(self.gemini_vad_silence_duration_ms.to_string()),
+            ),
             (
                 "gemini_custom_vocabulary",
                 Some(gemini_custom_vocab_joined),
@@ -617,6 +640,18 @@ impl AppConfig {
         }
         if entries.contains_key("gemini_thinking_level") {
             cfg.gemini_thinking_level = opt("gemini_thinking_level");
+        }
+        if let Some(raw) = opt("gemini_vad_silence_duration_ms") {
+            cfg.gemini_vad_silence_duration_ms = raw
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    key: "GEMINI_VAD_SILENCE_DURATION_MS",
+                    value: raw,
+                })?
+                .clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                );
         }
         if let Some(raw_opt) = entries.get("gemini_custom_vocabulary") {
             cfg.gemini_custom_vocabulary = raw_opt
