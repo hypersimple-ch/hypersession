@@ -18,6 +18,9 @@ pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
 pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
 pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "low";
+pub const DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 1_000;
+pub const MIN_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 100;
+pub const MAX_GEMINI_VAD_SILENCE_DURATION_MS: u32 = 10_000;
 pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 24_000;
 pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 12_000;
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -182,6 +185,8 @@ pub enum ConfigError {
 pub struct AppConfig {
     pub db_path: PathBuf,
     pub socket_path: PathBuf,
+    pub chrome_bin: Option<PathBuf>,
+    pub chrome_socket_path: PathBuf,
     pub voice_provider: VoiceProvider,
     pub voice_speed: f32,
     pub voice_idle_sleep_ms: u64,
@@ -198,6 +203,7 @@ pub struct AppConfig {
     pub gemini_live_voice: String,
     pub gemini_language: Option<String>,
     pub gemini_thinking_level: Option<String>,
+    pub gemini_vad_silence_duration_ms: u32,
     pub gemini_custom_vocabulary: Vec<String>,
     pub gemini_compression_trigger_tokens: u64,
     pub gemini_compression_target_tokens: u64,
@@ -281,6 +287,8 @@ impl AppConfig {
         let socket_path = get("HYPERSESSION_SOCKET")
             .map(|p| expand_tilde(&p))
             .unwrap_or_else(|| default_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str)));
+
+        let (chrome_bin, chrome_socket_path) = resolve_chrome_env(env);
 
         let elevenlabs_api_key = get("ELEVENLABS_API_KEY");
         let openai_api_key = get("OPENAI_API_KEY");
@@ -372,6 +380,19 @@ impl AppConfig {
             }
             None => Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
         };
+        let gemini_vad_silence_duration_ms = match get("GEMINI_VAD_SILENCE_DURATION_MS") {
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    key: "GEMINI_VAD_SILENCE_DURATION_MS",
+                    value: raw,
+                })?
+                .clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                ),
+            None => DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
+        };
         let gemini_compression_trigger_tokens = match get("GEMINI_COMPRESSION_TRIGGER_TOKENS") {
             Some(raw) => parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?,
             None => DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
@@ -384,6 +405,8 @@ impl AppConfig {
         Ok(Self {
             db_path,
             socket_path,
+            chrome_bin,
+            chrome_socket_path,
             voice_provider,
             voice_speed,
             voice_idle_sleep_ms,
@@ -407,6 +430,7 @@ impl AppConfig {
                 .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string()),
             gemini_language: get("GEMINI_LANGUAGE"),
             gemini_thinking_level,
+            gemini_vad_silence_duration_ms,
             gemini_custom_vocabulary,
             gemini_compression_trigger_tokens,
             gemini_compression_target_tokens,
@@ -424,9 +448,17 @@ impl AppConfig {
     }
 
     pub fn defaults(db_path: PathBuf, socket_path: PathBuf) -> Self {
+        let chrome_socket_path = match socket_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.join("hypersession-chrome.sock")
+            }
+            _ => default_chrome_socket_path(None),
+        };
         Self {
             db_path,
             socket_path,
+            chrome_bin: None,
+            chrome_socket_path,
             voice_provider: VoiceProvider::Elevenlabs,
             voice_speed: DEFAULT_VOICE_SPEED,
             voice_idle_sleep_ms: DEFAULT_VOICE_IDLE_SLEEP_MS,
@@ -443,6 +475,7 @@ impl AppConfig {
             gemini_live_voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
             gemini_language: None,
             gemini_thinking_level: Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
+            gemini_vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
             gemini_custom_vocabulary: Vec::new(),
             gemini_compression_trigger_tokens: DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
             gemini_compression_target_tokens: DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS,
@@ -512,6 +545,10 @@ impl AppConfig {
             ("gemini_live_voice", Some(self.gemini_live_voice.clone())),
             ("gemini_language", clean(&self.gemini_language)),
             ("gemini_thinking_level", clean(&self.gemini_thinking_level)),
+            (
+                "gemini_vad_silence_duration_ms",
+                Some(self.gemini_vad_silence_duration_ms.to_string()),
+            ),
             (
                 "gemini_custom_vocabulary",
                 Some(gemini_custom_vocab_joined),
@@ -620,6 +657,18 @@ impl AppConfig {
         if entries.contains_key("gemini_thinking_level") {
             cfg.gemini_thinking_level = opt("gemini_thinking_level");
         }
+        if let Some(raw) = opt("gemini_vad_silence_duration_ms") {
+            cfg.gemini_vad_silence_duration_ms = raw
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    key: "GEMINI_VAD_SILENCE_DURATION_MS",
+                    value: raw,
+                })?
+                .clamp(
+                    MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+                    MAX_GEMINI_VAD_SILENCE_DURATION_MS,
+                );
+        }
         if let Some(raw_opt) = entries.get("gemini_custom_vocabulary") {
             cfg.gemini_custom_vocabulary = raw_opt
                 .as_deref()
@@ -725,7 +774,10 @@ impl AppConfig {
         legacy_dotenv_paths: &[PathBuf],
         process_env: &HashMap<String, String>,
     ) -> Result<Self, crate::StoreError> {
-        if let Some(cfg) = store.load_settings(&db_path, &socket_path)? {
+        if let Some(mut cfg) = store.load_settings(&db_path, &socket_path)? {
+            let (chrome_bin, chrome_socket_path) = resolve_chrome_env(process_env);
+            cfg.chrome_bin = chrome_bin;
+            cfg.chrome_socket_path = chrome_socket_path;
             return Ok(cfg);
         }
 
@@ -826,6 +878,32 @@ pub fn default_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {
     }
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/hypersession-{uid}.sock"))
+}
+
+fn resolve_chrome_env(env: &HashMap<String, String>) -> (Option<PathBuf>, PathBuf) {
+    let get = |key: &str| -> Option<String> {
+        env.get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let chrome_bin = get("CHROME_BIN").map(|p| expand_tilde(&p));
+    let chrome_socket_path = get("HYPERSESSION_CHROME_SOCKET")
+        .map(|p| expand_tilde(&p))
+        .unwrap_or_else(|| {
+            default_chrome_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str))
+        });
+    (chrome_bin, chrome_socket_path)
+}
+
+/// Resolves the default Chrome bridge Unix socket path:
+/// `$XDG_RUNTIME_DIR/hypersession-chrome.sock`, falling back to
+/// `/tmp/hypersession-chrome-$UID.sock`.
+pub fn default_chrome_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("hypersession-chrome.sock");
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/hypersession-chrome-{uid}.sock"))
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod browser;
 pub mod config;
 pub mod frontend;
 pub mod logging;
@@ -14,9 +15,15 @@ pub use attention::{
     default_attention_summary, derive_attention_items, evaluate_turn_boundary,
     format_turn_boundary_prompt, format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
+pub use browser::{
+    BROWSER_LIST_MAX_TABS, BrowserBackend, BrowserCloseResult, BrowserError, BrowserFocusResult,
+    BrowserHideResult, BrowserListResult, BrowserOpenRequest, BrowserOpenResult, BrowserTab,
+    DEFAULT_SPECIAL_WORKSPACE, NoopBrowserBackend, normalize_web_tabs, validate_web_url,
+};
 pub use config::{
-    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_PROMPT_CLARIFICATION_MODE,
-    DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec, default_db_path, default_socket_path, expand_tilde,
+    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
+    DEFAULT_PROMPT_CLARIFICATION_MODE, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
+    default_chrome_socket_path, default_db_path, default_socket_path, expand_tilde,
     legacy_dotenv_paths, log_path_for_db, parse_shortcut,
 };
 pub use frontend::{

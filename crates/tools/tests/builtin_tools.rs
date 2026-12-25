@@ -8,11 +8,11 @@ use hypersession_core::{
     PromptRefinementMode, QuestionOption, Store,
 };
 use hypersession_daemon::DaemonRuntime;
-use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+use hypersession_terminal::{SkillEntry, SkillKind, SkillSource, SlashCommandBehavior};
 use hypersession_terminal::test_support::{ControlCall, FakeAgentBackend};
 use hypersession_tools::{
-    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
-    GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
+    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION,
+    GROUP_AGENTS_CONTROL, GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ, GROUP_BROWSER,
 };
 use serde_json::json;
 
@@ -70,9 +70,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 14 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 15 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 14);
+    assert_eq!(active_specs.len(), 15);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -187,6 +187,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         ("archive_agent", GROUP_AGENTS_LIFECYCLE),
         ("reset_agent_branch", GROUP_AGENTS_LIFECYCLE),
         ("drain_attention_queue", GROUP_ATTENTION),
+        ("browser", GROUP_BROWSER),
     ]
     .into_iter()
     .collect();
@@ -744,6 +745,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Skill,
             source: SkillSource::Global,
             path: repo.join("SKILL.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
         SkillEntry {
             name: "grilling".into(),
@@ -751,6 +754,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Skill,
             source: SkillSource::Global,
             path: repo.join("grilling/SKILL.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
         SkillEntry {
             name: "mergeit".into(),
@@ -758,6 +763,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Command,
             source: SkillSource::Global,
             path: repo.join("mergeit.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
     ];
 
@@ -881,6 +888,8 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: repo.join("review.md"),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     }];
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
@@ -1362,6 +1371,8 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: repo.join("SKILL.md"),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     }];
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
@@ -2006,6 +2017,33 @@ fn builtin_tool_policies_match_contract() {
                 skill_name: "merge".to_string()
             },
             target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "btw", "prompt": "where is X" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Skill {
+                skill_name: "btw".to_string()
+            },
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "copy", "prompt": "btw" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "thinking", "prompt": "off" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "swarm", "prompt": "board" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
         }
     );
     assert_eq!(

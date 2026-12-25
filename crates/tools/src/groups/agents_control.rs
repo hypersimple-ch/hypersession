@@ -228,17 +228,17 @@ impl Tool for CallSkillTool {
         ToolSpec {
             name: "call_skill".to_string(),
             group: GROUP_AGENTS_CONTROL.to_string(),
-            description: "Resolve a CLI skill or custom slash command by name for the focused Agent (by default when no agent is specified) and dispatch it with an optional faithfully preserved prompt. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
+            description: "Resolve a CLI skill, custom slash command, or built-in native slash command (e.g. /btw, /usage, /plan, /browser, /goal, /boost, /swarm, /diff, /context, /copy, /compact, /clear) by name or alias for the focused Agent (by default when no agent is specified) and dispatch it with an optional faithfully preserved prompt. Side/UI commands such as /btw and /usage run immediately with Enter without interrupting or altering the Agent's main turn. Returns close suggestions without dispatching if not found or ambiguous.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "skill": {
                         "type": "string",
-                        "description": "Skill or slash command name as spoken or understood (e.g. 'Grill Me', 'code-review', 'mergeit')."
+                        "description": "Skill, custom command, or native slash command name/alias as spoken or typed (e.g. 'Grill Me', 'btw', 'by the way', 'usage', 'browser', 'code-review', 'mergeit', '/plan /grill-me')."
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Optional full, faithful directive or context appended after the skill slash command. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity."
+                        "description": "Optional full, faithful directive, side question, or command argument appended after the slash command (e.g. 'btw' for /copy, 'off' for /thinking, 'board' for /swarm). Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity."
                     },
                     "agent": {
                         "type": "string",
@@ -276,16 +276,23 @@ impl Tool for CallSkillTool {
     }
 
     fn transcript_policy(&self, args: &Value) -> ToolTranscriptPolicy {
-        if has_non_empty_str_arg(args, "prompt") {
+        if let Some(prompt) = opt_str(args, "prompt") {
             let skill_name = args
                 .get("skill")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            ToolTranscriptPolicy::Refine {
-                mode: PromptRefinementMode::Skill { skill_name },
-                target_field: "prompt",
+                .unwrap_or("");
+            if hypersession_daemon::should_refine_skill_prompt(skill_name, prompt) {
+                ToolTranscriptPolicy::Refine {
+                    mode: PromptRefinementMode::Skill {
+                        skill_name: skill_name.to_string(),
+                    },
+                    target_field: "prompt",
+                }
+            } else {
+                ToolTranscriptPolicy::ClearOnly {
+                    clear_on_error: false,
+                }
             }
         } else {
             ToolTranscriptPolicy::ClearOnly {

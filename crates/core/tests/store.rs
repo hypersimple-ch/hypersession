@@ -193,6 +193,8 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
     let cfg = AppConfig {
         db_path: db_path.clone(),
         socket_path: sock_path.clone(),
+        chrome_bin: None,
+        chrome_socket_path: dir.path().join("hypersession-chrome.sock"),
         voice_provider: VoiceProvider::Gemini,
         voice_speed: 1.35,
         voice_idle_sleep_ms: 45_000,
@@ -209,6 +211,7 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
         gemini_live_voice: "Puck".into(),
         gemini_language: Some("fr-FR".into()),
         gemini_thinking_level: Some("medium".into()),
+        gemini_vad_silence_duration_ms: 700,
         gemini_custom_vocabulary: vec!["Kubernetes".into(), "PostgreSQL".into()],
         gemini_compression_trigger_tokens: 16_000,
         gemini_compression_target_tokens: 8_000,
@@ -367,6 +370,7 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_vad_silence_duration_ms, 1_000);
     assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 }

@@ -15,9 +15,11 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 
 use chrono::Utc;
 use hypersession_core::{
-    Agent, AgentStatus, AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse,
-    DaemonStatus, OrchestratorMessage, OrchestratorRole, ProjectResolveError,
-    PromptClarificationMode, Store, TurnSummarizer, VoiceState,
+    Agent, AgentStatus, AppConfig, AttentionItem, BrowserBackend, BrowserCloseResult,
+    BrowserError, BrowserFocusResult, BrowserHideResult, BrowserListResult, BrowserOpenRequest,
+    BrowserOpenResult, ContextUsage, CtlRequest, CtlResponse, DaemonStatus, NoopBrowserBackend,
+    OrchestratorMessage, OrchestratorRole, ProjectResolveError, PromptClarificationMode, Store,
+    TurnSummarizer, VoiceState,
 };
 use hypersession_terminal::{
     AgentBackend, DiscoveredAgent, FocusTuiOutcome, GitError, TransportError, TuiFocusController,
@@ -40,6 +42,7 @@ use voice_ui::VoiceUiState;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
 pub use hypersession_core::AgentContext;
+pub use hypersession_terminal::should_refine_skill_prompt;
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -79,6 +82,8 @@ pub enum DaemonError {
     Project(#[from] ProjectResolveError),
     #[error("git error: {0}")]
     Git(#[from] GitError),
+    #[error("browser error: {0}")]
+    Browser(#[from] BrowserError),
 }
 
 pub use hypersession_core::StreamingMessage;
@@ -108,6 +113,7 @@ pub struct DaemonRuntime {
     project_roots: Vec<PathBuf>,
     store: Arc<Store>,
     backend: Arc<dyn AgentBackend>,
+    browser: Mutex<Arc<dyn BrowserBackend>>,
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     voice_ui: Mutex<VoiceUiState>,
@@ -133,6 +139,15 @@ impl DaemonRuntime {
         store: Arc<Store>,
         backend: Arc<dyn AgentBackend>,
     ) -> Self {
+        Self::with_backends(config, store, backend, Arc::new(NoopBrowserBackend))
+    }
+
+    pub fn with_backends(
+        config: &AppConfig,
+        store: Arc<Store>,
+        backend: Arc<dyn AgentBackend>,
+        browser: Arc<dyn BrowserBackend>,
+    ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let summarizer = TurnSummarizer::from_config(config);
@@ -151,6 +166,7 @@ impl DaemonRuntime {
             project_roots: config.project_roots.clone(),
             store,
             backend,
+            browser: Mutex::new(browser),
             events: EventProcessor::new(summarizer),
             event_tx,
             voice_ui: Mutex::new(VoiceUiState::new(config.voice_provider)),
@@ -173,6 +189,52 @@ impl DaemonRuntime {
 
     pub fn backend(&self) -> &Arc<dyn AgentBackend> {
         &self.backend
+    }
+
+    pub fn set_browser_backend(&self, browser: Arc<dyn BrowserBackend>) {
+        *self.browser.lock().expect("browser mutex poisoned") = browser;
+    }
+
+    pub fn browser_backend(&self) -> Arc<dyn BrowserBackend> {
+        self.browser
+            .lock()
+            .expect("browser mutex poisoned")
+            .clone()
+    }
+
+    pub async fn browser_open_url(
+        &self,
+        request: &BrowserOpenRequest,
+    ) -> Result<BrowserOpenResult, BrowserError> {
+        let browser = self.browser_backend();
+        browser.open_url(request).await
+    }
+
+    pub async fn browser_list_tabs(&self) -> Result<BrowserListResult, BrowserError> {
+        let browser = self.browser_backend();
+        browser.list_tabs().await
+    }
+
+    pub async fn browser_focus_tab(&self, tab_id: i64) -> Result<BrowserFocusResult, BrowserError> {
+        let browser = self.browser_backend();
+        browser.focus_tab(tab_id).await
+    }
+
+    pub async fn browser_close_tab(&self, tab_id: i64) -> Result<BrowserCloseResult, BrowserError> {
+        let browser = self.browser_backend();
+        browser.close_tab(tab_id).await
+    }
+
+    pub async fn browser_hide(&self) -> Result<BrowserHideResult, BrowserError> {
+        let browser = self.browser_backend();
+        browser.hide().await
+    }
+
+    pub(crate) async fn hide_browser_best_effort(&self) {
+        let browser = self.browser_backend();
+        if let Err(err) = browser.hide().await {
+            warn!(%err, "failed to hide browser on Focus transition");
+        }
     }
 
     /// Registers the Kitty window hosting the TUI (or `None` in `--headless` mode).
@@ -578,13 +640,19 @@ impl DaemonRuntime {
                     dirty = true;
                 }
                 if next.status != item.status && next.status != AgentStatus::Archived {
-                    let preserve_waiting = item.status == AgentStatus::Idle
+                    let preserve_waiting = (item.status == AgentStatus::Idle
                         && matches!(
                             next.status,
                             AgentStatus::Completed | AgentStatus::Failed | AgentStatus::NeedsInput
-                        );
+                        ))
+                        || (item.status == AgentStatus::Completed
+                            && matches!(next.status, AgentStatus::Failed | AgentStatus::NeedsInput));
                     if !preserve_waiting {
                         next.status = item.status;
+                        if item.status == AgentStatus::Running {
+                            next.pending_question = None;
+                            next.needs_from_user = None;
+                        }
                         dirty = true;
                     }
                 }
@@ -723,6 +791,7 @@ impl DaemonRuntime {
 
         self.store.set_focus(Some(&agent.id))?;
         self.notify_changed();
+        self.hide_browser_best_effort().await;
 
         if agent.status != AgentStatus::Interrupted {
             self.backend.present_agent(&agent).await?;

@@ -1467,3 +1467,75 @@ async fn reconcile_does_not_reattach_concurrently_archived_interrupted_agent() {
         AgentStatus::Archived
     );
 }
+
+#[tokio::test]
+async fn reconcile_running_clears_stale_question_metadata_and_leaves_attention_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
+        pid: 9101,
+        proc_start_time: Some(91010),
+        name: "Scooby".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k1".into()),
+        kitty_window_id: Some(68),
+        kitty_focused: Some(false),
+        ipc_socket: None,
+        session_id: Some("sess-scooby".into()),
+        session_name: Some("Scooby".into()),
+        status: AgentStatus::Running,
+        source: DescriptorSource::Hypersession,
+    }];
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+
+    let mut agent = hypersession_core::test_support::sample_agent("agy-scooby", AgentCli::Agy, 9101);
+    agent.proc_start_time = Some(91010);
+    agent.session_id = Some("sess-scooby".into());
+    agent.status = AgentStatus::NeedsInput;
+    agent.needs_from_user = Some("Pick an option".into());
+    agent.pending_question = Some(hypersession_core::PendingQuestion {
+        request_id: "req-1".into(),
+        question: "Which option?".into(),
+        options: vec![],
+        multi_select: false,
+        questions: vec![],
+        current_index: 0,
+        answered: vec![],
+        raw_html: None,
+        created_at: "2026-12-25T21:50:00Z".into(),
+    });
+    store.upsert_agent(&agent).unwrap();
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agy-scooby")
+    );
+
+    let rep = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep.updated, vec!["agy-scooby".to_string()]);
+
+    let updated = store.get_agent("agy-scooby").unwrap().unwrap();
+    assert_eq!(updated.status, AgentStatus::Running);
+    assert!(updated.pending_question.is_none());
+    assert!(updated.needs_from_user.is_none());
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agy-scooby")
+    );
+}

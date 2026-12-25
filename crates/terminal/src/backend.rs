@@ -113,6 +113,15 @@ pub trait AgentBackend: Send + Sync {
         self.dispatch(agent, command_text, mode).await
     }
 
+    async fn dispatch_instant_slash_command(
+        &self,
+        agent: &Agent,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        self.dispatch_slash_command(agent, command_text, mode).await
+    }
+
     async fn answer_question(
         &self,
         agent: &Agent,
@@ -661,6 +670,17 @@ impl AgentBackend for KittyAgentBackend {
                 .await
             }
         }
+    }
+
+    async fn dispatch_instant_slash_command(
+        &self,
+        agent: &Agent,
+        command_text: &str,
+        mode: DispatchMode,
+    ) -> Result<(), TransportError> {
+        let target = agent_target(agent);
+        crate::adapters::dispatch_slash_command(self.transport.as_ref(), target, command_text, mode)
+            .await
     }
 
     async fn answer_question(

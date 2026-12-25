@@ -4,7 +4,7 @@ use hypersession_core::{
     QuestionAnswerInput, ResolveMode,
 };
 use hypersession_terminal::{
-    SkillEntry, SkillMatchOutcome, format_skill_invocation, is_other_option, match_skill,
+    ResolvedSkillInvocation, SkillEntry, is_other_option, resolve_skill_invocation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,7 @@ impl DaemonRuntime {
         }
         self.store().set_focus(Some(&agent.id))?;
         self.notify_changed();
+        self.hide_browser_best_effort().await;
         self.backend().present_agent(agent).await?;
         Ok(())
     }
@@ -225,35 +226,51 @@ impl DaemonRuntime {
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         let skills = self.backend().list_skills(&agent).await?;
 
-        match match_skill(skill_query, &skills) {
-            SkillMatchOutcome::Matched { entry, .. } => {
-                let dispatched_text = format_skill_invocation(&entry, prompt);
-                self.backend()
-                    .dispatch_slash_command(&agent, &dispatched_text, mode)
-                    .await?;
+        match resolve_skill_invocation(skill_query, prompt, &skills) {
+            ResolvedSkillInvocation::Matched {
+                skill,
+                slash_command,
+                dispatched_text,
+                starts_turn,
+                submit_with_enter,
+            } => {
+                if submit_with_enter {
+                    self.backend()
+                        .dispatch_instant_slash_command(&agent, &dispatched_text, mode)
+                        .await?;
+                } else {
+                    self.backend()
+                        .dispatch_slash_command(&agent, &dispatched_text, mode)
+                        .await?;
+                }
 
-                let now = Utc::now().to_rfc3339();
-                let updated = self
-                    .store()
-                    .record_dispatch_started(&agent.id, false, &now)?
-                    .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
-                self.notify_changed();
+                let updated = if starts_turn {
+                    let now = Utc::now().to_rfc3339();
+                    let next = self
+                        .store()
+                        .record_dispatch_started(&agent.id, false, &now)?
+                        .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
+                    self.notify_changed();
+                    next
+                } else {
+                    agent
+                };
 
                 Ok(CallSkillResult::Dispatched {
                     agent: Box::new(updated),
-                    skill: entry.name,
-                    slash_command: entry.slash_command,
+                    skill,
+                    slash_command,
                     dispatched_text,
                     mode,
                 })
             }
-            SkillMatchOutcome::Ambiguous { suggestions } => Ok(CallSkillResult::Ambiguous {
+            ResolvedSkillInvocation::Ambiguous { suggestions } => Ok(CallSkillResult::Ambiguous {
                 agent_id: agent.id,
                 cli: agent.cli,
                 query: skill_query.to_string(),
                 suggestions: suggestions.into_iter().map(SkillSuggestion::from).collect(),
             }),
-            SkillMatchOutcome::NotFound { suggestions } => Ok(CallSkillResult::NotFound {
+            ResolvedSkillInvocation::NotFound { suggestions } => Ok(CallSkillResult::NotFound {
                 agent_id: agent.id,
                 cli: agent.cli,
                 query: skill_query.to_string(),

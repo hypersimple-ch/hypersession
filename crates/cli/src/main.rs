@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
     AgentCli, AppConfig, CtlRequest, CtlResponse, DEFAULT_TUI_FOCUS_SHORTCUT, MAX_LOG_FILE_BYTES,
-    RotatingLogFile, RuntimeFrontend, Store, VoiceProvider, default_db_path, default_socket_path,
-    legacy_dotenv_paths, log_path_for_db,
+    RotatingLogFile, RuntimeFrontend, Store, VoiceProvider, default_chrome_socket_path,
+    default_db_path, default_socket_path, legacy_dotenv_paths, log_path_for_db,
 };
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
@@ -19,9 +19,10 @@ use hypersession_orchestrator::{
     UltraBriefBilingualProfile,
 };
 use hypersession_terminal::{
-    AgentBackend, DiscoveryPaths, HookEnv, InstallOptions, KittyAgentBackend, KittyOmpTransport,
-    RunAgentEnv, TuiFocusController, TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook,
-    install, run_agent,
+    AgentBackend, ChromeBrowserBackend, DiscoveryPaths, HookEnv, HyprlandCompositor,
+    InstallOptions, KittyAgentBackend, KittyOmpTransport, RunAgentEnv, TuiFocusController,
+    TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook, install, run_agent,
+    run_chrome_host_bridge,
 };
 use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
@@ -98,6 +99,12 @@ enum Commands {
     },
     /// Install Hypersession hooks and extensions, and print hotkey snippets.
     Install,
+    /// Bridge Chrome Native Messaging stdio to the daemon's Unix socket.
+    ChromeHost {
+        /// Override Chrome bridge Unix socket path.
+        #[arg(long)]
+        chrome_socket: Option<PathBuf>,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -179,6 +186,31 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    // Lightweight Native Messaging bridge: current-thread Tokio runtime, no stdout tracing.
+    if let Some(Commands::ChromeHost { chrome_socket }) = cli.command {
+        let socket_path = chrome_socket
+            .or_else(|| {
+                std::env::var_os("HYPERSESSION_CHROME_SOCKET")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| {
+                default_chrome_socket_path(std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
+            });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .context("failed to start chrome-host runtime")?;
+        return rt
+            .block_on(run_chrome_host_bridge(
+                &socket_path,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            ))
+            .context("chrome-host bridge failed");
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -258,6 +290,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Some(Commands::Hook { .. }) => unreachable!("handled synchronously in main"),
         Some(Commands::RunAgent { .. }) => unreachable!("handled synchronously in main"),
+        Some(Commands::ChromeHost { .. }) => unreachable!("handled in lightweight runtime in main"),
         Some(Commands::Install) => {
             let db_path = cli.db.unwrap_or_else(|| {
                 default_db_path(
@@ -284,6 +317,29 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             if let Some(hypr_lua) = &report.hypr_keybinds_path {
                 println!("Updated Hyprland keybinds: {}", hypr_lua.display());
+            }
+            if let Some(ext_dir) = &report.chrome_extension_dir {
+                println!("Installed Chrome extension: {}", ext_dir.display());
+            }
+            if let Some(script_path) = &report.chrome_native_host_script_path {
+                println!(
+                    "Installed Chrome native host wrapper: {}",
+                    script_path.display()
+                );
+            }
+            if let Some(host_manifest) = &report.chrome_native_host_manifest_path {
+                println!(
+                    "Installed Chrome native host manifest: {}",
+                    host_manifest.display()
+                );
+            }
+            if let (Some(ext_dir), Some(ext_id)) =
+                (&report.chrome_extension_dir, &report.chrome_extension_id)
+            {
+                println!(
+                    "\nChrome extension setup (one time):\n  1. Open chrome://extensions in Chrome.\n  2. Enable Developer mode.\n  3. Click \"Load unpacked\" and select: {}\n  Expected extension ID: {ext_id}",
+                    ext_dir.display()
+                );
             }
             println!("\n{}", report.kitty_snippets);
             println!("\n{}", report.compositor_snippets);
@@ -349,6 +405,20 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         DiscoveryPaths::default_paths(),
     ));
     let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
+    let browser = Arc::new(ChromeBrowserBackend::new(
+        Arc::new(HyprlandCompositor::new()),
+        config.chrome_bin.clone(),
+    ));
+    let chrome_bridge = browser
+        .start_bridge(config.chrome_socket_path.clone())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to bind Chrome bridge socket at {}",
+                config.chrome_socket_path.display()
+            )
+        })?;
+    runtime.set_browser_backend(browser);
     if !headless {
         runtime.set_tui_window(Some(TuiWindowTarget::from_env()));
         runtime.set_tui_focus_controller(Some(Arc::new(TuiFocusController::new(transport))));
@@ -383,6 +453,7 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
 
     info!(
         socket = %config.socket_path.display(),
+        chrome_socket = %config.chrome_socket_path.display(),
         db = %config.db_path.display(),
         provider = config.voice_provider.as_str(),
         headless,
@@ -401,6 +472,7 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         run_tui(frontend).await.map_err(Into::into)
     };
 
+    chrome_bridge.shutdown().await;
     server.shutdown().await;
     harness.shutdown().await;
     reconcile.shutdown().await;

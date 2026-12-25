@@ -484,6 +484,7 @@ impl DaemonRuntime {
 
         if params.focus {
             self.store.set_focus(Some(&agent.id))?;
+            self.hide_browser_best_effort().await;
             self.backend.present_agent(&agent).await?;
         }
 
@@ -669,6 +670,7 @@ impl DaemonRuntime {
 
         if params.focus {
             self.store.set_focus(Some(&restored.id))?;
+            self.hide_browser_best_effort().await;
             self.backend.present_agent(&restored).await?;
         }
 

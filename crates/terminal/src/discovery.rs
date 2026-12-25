@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use hypersession_core::{AgentCli, AgentStatus};
 use serde::Deserialize;
 
@@ -87,6 +89,8 @@ struct RawHypersessionDescriptor {
     state: Option<String>,
     #[serde(default)]
     ipc_socket: Option<PathBuf>,
+    #[serde(default)]
+    updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +113,34 @@ struct RawSessionBridgeDescriptor {
     agy_conversation_id: Option<String>,
     #[serde(default, rename = "conversationTitle")]
     conversation_title: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+    #[serde(default, rename = "agyWaitReason")]
+    agy_wait_reason: Option<String>,
+}
+
+impl RawSessionBridgeDescriptor {
+    fn resolved_title(&self) -> Option<&str> {
+        self.conversation_title
+            .as_deref()
+            .or(self.session_name.as_deref())
+    }
+
+    fn resolved_session_id(&self) -> Option<String> {
+        self.agy_conversation_id
+            .clone()
+            .or_else(|| self.session_id.clone())
+    }
+}
+
+struct DiscoveredEntry {
+    index: usize,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn map_descriptor_state(raw: Option<&str>) -> AgentStatus {
@@ -116,6 +148,27 @@ fn map_descriptor_state(raw: Option<&str>) -> AgentStatus {
         Some("working") | Some("running") => AgentStatus::Running,
         Some("waiting") | Some("needs_input") => AgentStatus::NeedsInput,
         _ => AgentStatus::Idle,
+    }
+}
+
+fn is_explicit_input_wait_reason(wait_reason: Option<&str>) -> bool {
+    matches!(
+        wait_reason.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("input") | Some("ask_question")
+    )
+}
+
+fn map_session_bridge_state(raw_state: Option<&str>, wait_reason: Option<&str>) -> AgentStatus {
+    match map_descriptor_state(raw_state) {
+        AgentStatus::NeedsInput
+            if wait_reason
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+                == Some("completion") =>
+        {
+            AgentStatus::Completed
+        }
+        other => other,
     }
 }
 
@@ -196,7 +249,7 @@ pub fn discover_agents(
     kitty_windows: &[KittyWindowInfo],
 ) -> Vec<DiscoveredAgent> {
     let mut results: Vec<DiscoveredAgent> = Vec::new();
-    let mut seen_pids = std::collections::HashSet::new();
+    let mut discovered_by_pid: HashMap<u32, DiscoveredEntry> = HashMap::new();
 
     // 1. Hypersession's own descriptors (preferred source).
     if let Ok(entries) = std::fs::read_dir(&paths.hypersession_agents_dir) {
@@ -240,7 +293,9 @@ pub fn discover_agents(
             } else {
                 clean_session_name(raw.title.as_deref())
             };
-            seen_pids.insert(raw.pid);
+            let updated_at = parse_rfc3339_utc(raw.updated_at.as_deref());
+            let index = results.len();
+            discovered_by_pid.insert(raw.pid, DiscoveredEntry { index, updated_at });
             results.push(DiscoveredAgent {
                 source: DescriptorSource::Hypersession,
                 cli: raw.cli,
@@ -275,10 +330,40 @@ pub fn discover_agents(
             let Ok(raw) = serde_json::from_str::<RawSessionBridgeDescriptor>(&content) else {
                 continue;
             };
-            if seen_pids.contains(&raw.pid) {
+            if !is_pid_alive_with_start_time(&paths.proc_root, raw.pid, raw.start_time) {
                 continue;
             }
-            if !is_pid_alive_with_start_time(&paths.proc_root, raw.pid, raw.start_time) {
+            if let Some(entry) = discovered_by_pid.get(&raw.pid) {
+                let existing = &mut results[entry.index];
+                if let (Some(hs_start), Some(sb_start)) =
+                    (existing.proc_start_time, raw.start_time)
+                    && hs_start != sb_start
+                {
+                    continue;
+                }
+                let sb_updated_at = parse_rfc3339_utc(raw.updated_at.as_deref());
+                let sb_is_newer = matches!(
+                    (entry.updated_at, sb_updated_at),
+                    (Some(hs), Some(sb)) if sb > hs
+                ) || (entry.updated_at.is_none() && sb_updated_at.is_some());
+                if sb_is_newer && existing.cli == AgentCli::Agy {
+                    let sb_status = map_session_bridge_state(
+                        raw.state.as_deref(),
+                        raw.agy_wait_reason.as_deref(),
+                    );
+                    let promote_running = sb_status == AgentStatus::Running;
+                    let promote_needs_input = sb_status == AgentStatus::NeedsInput
+                        && is_explicit_input_wait_reason(raw.agy_wait_reason.as_deref());
+                    if promote_running || promote_needs_input {
+                        existing.status = sb_status;
+                    }
+                }
+                if existing.session_id.is_none() {
+                    existing.session_id = raw.resolved_session_id();
+                }
+                if existing.session_name.is_none() {
+                    existing.session_name = clean_session_name(raw.resolved_title());
+                }
                 continue;
             }
             let cli = infer_session_bridge_cli(&raw, &paths.proc_root);
@@ -291,12 +376,9 @@ pub fn discover_agents(
                 raw.kitty_socket_path.as_deref(),
                 raw.kitty_window_id,
             );
-            let title = raw
-                .conversation_title
-                .as_deref()
-                .or(raw.session_name.as_deref());
+            let title = raw.resolved_title();
             let name = default_agent_name(title, &raw.cwd, cli, raw.pid);
-            let session_id = raw.agy_conversation_id.or(raw.session_id);
+            let session_id = raw.resolved_session_id();
             let session_name = clean_session_name(title).or_else(|| {
                 if cli == AgentCli::Agy {
                     session_id.as_deref().and_then(|id| {
@@ -309,7 +391,17 @@ pub fn discover_agents(
                     None
                 }
             });
-            seen_pids.insert(raw.pid);
+            let sb_status =
+                map_session_bridge_state(raw.state.as_deref(), raw.agy_wait_reason.as_deref());
+            let sb_updated_at = parse_rfc3339_utc(raw.updated_at.as_deref());
+            let index = results.len();
+            discovered_by_pid.insert(
+                raw.pid,
+                DiscoveredEntry {
+                    index,
+                    updated_at: sb_updated_at,
+                },
+            );
             results.push(DiscoveredAgent {
                 source: DescriptorSource::SessionBridge,
                 cli,
@@ -322,7 +414,7 @@ pub fn discover_agents(
                 kitty_focused: win.map(|w| w.is_focused),
                 session_id,
                 session_name,
-                status: map_descriptor_state(raw.state.as_deref()),
+                status: sb_status,
                 ipc_socket: None,
             });
         }

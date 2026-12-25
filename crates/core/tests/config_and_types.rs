@@ -143,6 +143,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.tui_focus_shortcut, "super+section");
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_vad_silence_duration_ms, 1_000);
     assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
     assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 
@@ -298,6 +299,35 @@ fn config_falls_back_to_provider_with_api_key() {
     let mut bad_env = HashMap::new();
     bad_env.insert("GEMINI_COMPRESSION_TRIGGER_TOKENS".into(), "nope".into());
     assert!(AppConfig::from_map(&bad_env).is_err());
+
+    // GEMINI_VAD_SILENCE_DURATION_MS parses, clamps, and rejects invalid numbers.
+    let mut vad_env = HashMap::new();
+    vad_env.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "750".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_env)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        750
+    );
+    let mut vad_low = HashMap::new();
+    vad_low.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "10".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_low)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        100
+    );
+    let mut vad_high = HashMap::new();
+    vad_high.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "50000".into());
+    assert_eq!(
+        AppConfig::from_map(&vad_high)
+            .unwrap()
+            .gemini_vad_silence_duration_ms,
+        10_000
+    );
+    let mut vad_bad = HashMap::new();
+    vad_bad.insert("GEMINI_VAD_SILENCE_DURATION_MS".into(), "nope".into());
+    assert!(AppConfig::from_map(&vad_bad).is_err());
 
     assert_eq!(VoiceProvider::Elevenlabs.other(), VoiceProvider::Openai);
     assert_eq!(VoiceProvider::Openai.other(), VoiceProvider::Gemini);
@@ -632,3 +662,111 @@ fn prompt_clarification_mode_defaults_to_live_and_parses_env_and_settings() {
     );
 }
 
+#[test]
+fn chrome_config_defaults_and_env_overrides() {
+    use hypersession_core::default_chrome_socket_path;
+
+    assert_eq!(
+        default_chrome_socket_path(Some("/run/user/1000")),
+        PathBuf::from("/run/user/1000/hypersession-chrome.sock")
+    );
+    let fallback = default_chrome_socket_path(None);
+    let fallback_str = fallback.to_string_lossy();
+    assert!(
+        fallback_str.starts_with("/tmp/hypersession-chrome-") && fallback_str.ends_with(".sock"),
+        "unexpected fallback socket path: {fallback_str}"
+    );
+    assert_eq!(default_chrome_socket_path(Some("   ")), fallback);
+
+    // Defaults derive chrome_socket_path as sibling of socket_path.
+    let defaults = AppConfig::defaults(
+        PathBuf::from("/tmp/hs/hs.db"),
+        PathBuf::from("/tmp/hs/hs.sock"),
+    );
+    assert_eq!(defaults.chrome_bin, None);
+    assert_eq!(
+        defaults.chrome_socket_path,
+        PathBuf::from("/tmp/hs/hypersession-chrome.sock")
+    );
+
+    // from_map honors CHROME_BIN and HYPERSESSION_CHROME_SOCKET.
+    let mut env = HashMap::new();
+    env.insert("XDG_RUNTIME_DIR".into(), "/run/user/42".into());
+    let cfg_default = AppConfig::from_map(&env).unwrap();
+    assert_eq!(cfg_default.chrome_bin, None);
+    assert_eq!(
+        cfg_default.chrome_socket_path,
+        PathBuf::from("/run/user/42/hypersession-chrome.sock")
+    );
+
+    env.insert("CHROME_BIN".into(), "/opt/chrome/google-chrome".into());
+    env.insert(
+        "HYPERSESSION_CHROME_SOCKET".into(),
+        "/tmp/custom-chrome.sock".into(),
+    );
+    let cfg_override = AppConfig::from_map(&env).unwrap();
+    assert_eq!(
+        cfg_override.chrome_bin,
+        Some(PathBuf::from("/opt/chrome/google-chrome"))
+    );
+    assert_eq!(
+        cfg_override.chrome_socket_path,
+        PathBuf::from("/tmp/custom-chrome.sock")
+    );
+}
+
+#[test]
+fn bootstrap_from_store_applies_chrome_env_on_existing_db() {
+    use hypersession_core::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("existing.db");
+    let sock_path = dir.path().join("hs.sock");
+    let store = Store::open(&db_path).unwrap();
+
+    // Seed existing SQLite settings table.
+    let initial = AppConfig::defaults(db_path.clone(), sock_path.clone());
+    store.save_settings(&initial).unwrap();
+    assert!(store.has_settings().unwrap());
+
+    // Without overrides, uses default runtime dir from process_env.
+    let mut env_default = HashMap::new();
+    env_default.insert("XDG_RUNTIME_DIR".into(), "/run/user/999".into());
+    let loaded_default = AppConfig::bootstrap_from_store(
+        &store,
+        db_path.clone(),
+        sock_path.clone(),
+        &[],
+        &env_default,
+    )
+    .unwrap();
+    assert_eq!(loaded_default.chrome_bin, None);
+    assert_eq!(
+        loaded_default.chrome_socket_path,
+        PathBuf::from("/run/user/999/hypersession-chrome.sock")
+    );
+
+    // With CHROME_BIN and HYPERSESSION_CHROME_SOCKET in process_env, honors them even on existing DB.
+    let mut env_override = HashMap::new();
+    env_override.insert("CHROME_BIN".into(), "/usr/local/bin/my-chrome".into());
+    env_override.insert(
+        "HYPERSESSION_CHROME_SOCKET".into(),
+        "/tmp/override-chrome.sock".into(),
+    );
+    let loaded_override = AppConfig::bootstrap_from_store(
+        &store,
+        db_path,
+        sock_path,
+        &[],
+        &env_override,
+    )
+    .unwrap();
+    assert_eq!(
+        loaded_override.chrome_bin,
+        Some(PathBuf::from("/usr/local/bin/my-chrome"))
+    );
+    assert_eq!(
+        loaded_override.chrome_socket_path,
+        PathBuf::from("/tmp/override-chrome.sock")
+    );
+}
