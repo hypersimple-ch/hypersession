@@ -798,3 +798,514 @@ fn runtime_status_and_snapshot_derive_counts_atomically_from_agents() {
     assert_eq!(snap.status.attention_count, snap.attention.len());
     assert_eq!(snap.attention[0].agent_id, "w-wait");
 }
+
+async fn spawn_mock_summarizer(
+    status: &'static str,
+    summary: &'static str,
+    needs_from_user: Option<&'static str>,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": status,
+                    "summary": summary,
+                    "needs_from_user": needs_from_user,
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    format!("http://{addr}/v1/chat/completions")
+}
+
+fn make_runtime_with_summarizer(api_url: String) -> (Arc<DaemonRuntime>, Arc<FakeAgentBackend>, Arc<Store>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::from_map(&Default::default()).unwrap();
+    cfg.socket_path = tmp.path().join("hs.sock");
+    cfg.summarizer_api_url = api_url;
+    cfg.summarizer_api_key = Some("sk-test-t61".into());
+    cfg.summarizer_model = "test-model".into();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    (runtime, backend, store)
+}
+
+#[tokio::test]
+async fn turn_completed_aligns_agent_status_with_summarizer_classification() {
+    // 1. Summarizer classifies clean TurnCompleted as needs_input
+    let url = spawn_mock_summarizer(
+        "needs_input",
+        "Waiting for DB migration confirmation.",
+        Some("Confirm migration target?"),
+    )
+    .await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+
+    let mut agent = support::sample_agent("a-needs", AgentCli::Omp, 5001);
+    agent.status = AgentStatus::Running;
+    store.upsert_agent(&agent).unwrap();
+
+    let ev = runtime
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 5001,
+            kitty_focused: Some(true),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+
+    let persisted = store.get_agent("a-needs").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::NeedsInput);
+    assert_eq!(
+        persisted.last_summary.as_deref(),
+        Some("Waiting for DB migration confirmation.")
+    );
+    assert_eq!(
+        persisted.needs_from_user.as_deref(),
+        Some("Confirm migration target?")
+    );
+    match ev {
+        Some(RuntimeEvent::AttentionEnqueued { item }) => {
+            assert_eq!(item.agent_id, "a-needs");
+            assert_eq!(item.reason, AttentionReason::NeedsInput);
+            assert_eq!(item.summary, "Waiting for DB migration confirmation.");
+            assert_eq!(
+                item.needs_from_user.as_deref(),
+                Some("Confirm migration target?")
+            );
+            assert_eq!(
+                Some(item.created_at.as_str()),
+                persisted.attention_since.as_deref()
+            );
+            assert_eq!(item.updated_at, persisted.updated_at);
+        }
+        other => panic!("expected AttentionEnqueued(NeedsInput), got {other:?}"),
+    }
+
+    // 2. Summarizer classifies clean TurnCompleted as failed
+    let url = spawn_mock_summarizer(
+        "failed",
+        "Test suite exited with 3 failures.",
+        Some("Check failing assertions."),
+    )
+    .await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+
+    let mut agent = support::sample_agent("a-fail", AgentCli::Omp, 5002);
+    agent.status = AgentStatus::Running;
+    store.upsert_agent(&agent).unwrap();
+
+    let ev = runtime
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 5002,
+            kitty_focused: Some(false),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+
+    let persisted = store.get_agent("a-fail").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Failed);
+    match ev {
+        Some(RuntimeEvent::AttentionEnqueued { item }) => {
+            assert_eq!(item.reason, AttentionReason::Failed);
+            assert_eq!(
+                Some(item.created_at.as_str()),
+                persisted.attention_since.as_deref()
+            );
+        }
+        other => panic!("expected AttentionEnqueued(Failed), got {other:?}"),
+    }
+}
+
+async fn spawn_gated_mock_summarizer(
+    status: &'static str,
+    summary: &'static str,
+    needs_from_user: Option<&'static str>,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": status,
+                    "summary": summary,
+                    "needs_from_user": needs_from_user,
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/v1/chat/completions"), started_rx, release_tx)
+}
+
+#[tokio::test]
+async fn turn_completed_stale_summary_discarded_after_turn_started() {
+    let (url, started_rx, release_tx) = spawn_gated_mock_summarizer(
+        "needs_input",
+        "Stale summary from previous turn.",
+        Some("Stale question?"),
+    )
+    .await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+    let mut rx = runtime.subscribe_events();
+
+    let mut agent = support::sample_agent("race-turn", AgentCli::Omp, 6001);
+    agent.status = AgentStatus::Running;
+    agent.last_summary = Some("Current summary.".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let rt = runtime.clone();
+    let task = tokio::spawn(async move {
+        rt.process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 6001,
+            kitty_focused: Some(false),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+    });
+
+    // Wait until the summarizer HTTP call is in flight.
+    started_rx.await.unwrap();
+
+    // Start a new turn while summarization is still running.
+    runtime
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
+            pid: 6001,
+            source: Some(TurnSource::Keyboard),
+        })
+        .await
+        .unwrap();
+
+    // Now let the stale summarizer response complete.
+    let _ = release_tx.send(());
+    let ev = task.await.unwrap().unwrap();
+
+    assert_eq!(ev, None, "stale summarization must not emit any event");
+    assert!(
+        rx.try_recv().is_err(),
+        "stale summarization must not broadcast AttentionEnqueued"
+    );
+    let persisted = store.get_agent("race-turn").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Running);
+    assert_eq!(persisted.last_summary.as_deref(), Some("Current summary."));
+    assert!(persisted.needs_from_user.is_none());
+    assert!(store.list_attention().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn turn_completed_explicit_error_cannot_be_downgraded_by_summarizer() {
+    let url = spawn_mock_summarizer("completed", "Everything looked fine.", None).await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+
+    let mut agent = support::sample_agent("a-err", AgentCli::Omp, 5003);
+    agent.status = AgentStatus::Running;
+    store.upsert_agent(&agent).unwrap();
+
+    let ev = runtime
+        .process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 5003,
+            kitty_focused: Some(true),
+            error: Some("process crashed with SIGSEGV".into()),
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+
+    let persisted = store.get_agent("a-err").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Failed);
+    match ev {
+        Some(RuntimeEvent::AttentionEnqueued { item }) => {
+            assert_eq!(item.reason, AttentionReason::Failed);
+            assert_eq!(
+                Some(item.created_at.as_str()),
+                persisted.attention_since.as_deref()
+            );
+        }
+        other => panic!("expected AttentionEnqueued(Failed), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn turn_completed_stale_summary_discarded_after_dispatch_to_agent() {
+    let (url, started_rx, release_tx) = spawn_gated_mock_summarizer(
+        "failed",
+        "Stale failure summary.",
+        Some("Stale error action."),
+    )
+    .await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+    let mut rx = runtime.subscribe_events();
+
+    let mut agent = support::sample_agent("race-dispatch", AgentCli::Omp, 6002);
+    agent.status = AgentStatus::Running;
+    agent.last_summary = Some("Previous summary.".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let rt = runtime.clone();
+    let task = tokio::spawn(async move {
+        rt.process_agent_event(AgentEvent::TurnCompleted {
+            cli: AgentCli::Omp,
+            pid: 6002,
+            kitty_focused: Some(false),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+    });
+
+    started_rx.await.unwrap();
+
+    runtime
+        .dispatch_to_agent(
+            Some("race-dispatch"),
+            "Run cargo test again",
+            hypersession_core::DispatchMode::Steer,
+        )
+        .await
+        .unwrap();
+
+    let _ = release_tx.send(());
+    let ev = task.await.unwrap().unwrap();
+
+    assert_eq!(ev, None);
+    assert!(rx.try_recv().is_err());
+    let persisted = store.get_agent("race-dispatch").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Running);
+    assert_eq!(
+        persisted.last_summary.as_deref(),
+        Some("Previous summary.")
+    );
+    assert!(persisted.needs_from_user.is_none());
+    assert!(store.list_attention().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn needs_input_stale_summary_discarded_after_question_answered() {
+    let (url, started_rx, release_tx) = spawn_gated_mock_summarizer(
+        "needs_input",
+        "Stale question summary.",
+        Some("Stale question?"),
+    )
+    .await;
+    let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+    let mut rx = runtime.subscribe_events();
+
+    let mut agent = support::sample_agent("race-needs", AgentCli::Omp, 6003);
+    agent.status = AgentStatus::Running;
+    agent.last_summary = Some("Working on auth.".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let rt = runtime.clone();
+    let task = tokio::spawn(async move {
+        rt.process_agent_event(AgentEvent::NeedsInput {
+            cli: AgentCli::Omp,
+            pid: 6003,
+            question: PendingQuestion {
+                request_id: "q-race".into(),
+                question: "Use JWT?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
+                raw_html: None,
+                created_at: "2026-12-25T00:00:00Z".into(),
+            },
+        })
+        .await
+    });
+
+    started_rx.await.unwrap();
+
+    runtime
+        .process_agent_event(AgentEvent::QuestionAnswered {
+            cli: AgentCli::Omp,
+            pid: 6003,
+        })
+        .await
+        .unwrap();
+
+    let _ = release_tx.send(());
+    let ev = task.await.unwrap().unwrap();
+
+    assert_eq!(ev, None);
+    assert!(rx.try_recv().is_err());
+    let persisted = store.get_agent("race-needs").unwrap().unwrap();
+    assert_eq!(persisted.status, AgentStatus::Running);
+    assert_eq!(persisted.last_summary.as_deref(), Some("Working on auth."));
+    assert!(persisted.needs_from_user.is_none());
+    assert!(persisted.pending_question.is_none());
+    assert!(store.list_attention().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn in_flight_summary_discarded_when_agent_archived_or_interrupted() {
+    for (id, pid, clean, expected_status) in [
+        ("race-arch", 6004, true, AgentStatus::Archived),
+        ("race-intr", 6005, false, AgentStatus::Interrupted),
+    ] {
+        let (url, started_rx, release_tx) = spawn_gated_mock_summarizer(
+            "completed",
+            "Stale completion after shutdown.",
+            None,
+        )
+        .await;
+        let (runtime, _backend, store) = make_runtime_with_summarizer(url);
+        let mut rx = runtime.subscribe_events();
+
+        let mut agent = support::sample_agent(id, AgentCli::Omp, pid);
+        agent.status = AgentStatus::Running;
+        agent.last_summary = Some("Before shutdown.".into());
+        store.upsert_agent(&agent).unwrap();
+
+        let rt = runtime.clone();
+        let task = tokio::spawn(async move {
+            rt.process_agent_event(AgentEvent::TurnCompleted {
+                cli: AgentCli::Omp,
+                pid,
+                kitty_focused: Some(false),
+                error: None,
+                canceled: false,
+                session_id: None,
+            })
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        runtime
+            .process_agent_event(AgentEvent::Shutdown {
+                cli: AgentCli::Omp,
+                pid,
+                clean,
+            })
+            .await
+            .unwrap();
+
+        let _ = release_tx.send(());
+        let ev = task.await.unwrap().unwrap();
+
+        assert_eq!(ev, None);
+        assert!(rx.try_recv().is_err());
+        let persisted = store.get_agent(id).unwrap().unwrap();
+        assert_eq!(persisted.status, expected_status);
+        assert_eq!(persisted.last_summary.as_deref(), Some("Before shutdown."));
+    }
+}

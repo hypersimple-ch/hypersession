@@ -60,6 +60,7 @@ pub(crate) async fn apply_question_answers(
         .await?;
 
     if result.used_fallback || result.remaining_count == 0 {
+        runtime.bump_turn_generation(&agent.id);
         agent.pending_question = None;
         agent.needs_from_user = None;
         agent.status = AgentStatus::Running;
