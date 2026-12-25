@@ -42,7 +42,7 @@ pub fn build_elevenlabs_client_secret_payload(
         "format": { "type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE },
         "turn_detection": {
             "type": "semantic_vad",
-            "eagerness": "medium",
+            "eagerness": "low",
             "create_response": true,
             "interrupt_response": true
         }
@@ -79,7 +79,7 @@ pub fn build_elevenlabs_session_update_event(
         "format": { "type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE },
         "turn_detection": {
             "type": "semantic_vad",
-            "eagerness": "medium",
+            "eagerness": "low",
             "create_response": true,
             "interrupt_response": true
         }

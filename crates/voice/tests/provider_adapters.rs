@@ -377,6 +377,14 @@ async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconne
     let msgs = wait_for_messages(&server.state, 1).await;
     assert_eq!(msgs[0]["type"], "session.update");
     assert_eq!(msgs[0]["session"]["instructions"], "Initial prompt.");
+    assert_eq!(
+        msgs[0]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "semantic_vad"
+    );
+    assert_eq!(
+        msgs[0]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+        "low"
+    );
     let tools = msgs[0]["session"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["type"], "function");
@@ -392,6 +400,14 @@ async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconne
                 .headers
                 .iter()
                 .any(|(k, v)| k == "authorization" && v == "Bearer sk_test_oai")
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["type"],
+            "semantic_vad"
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+            "low"
         );
         assert_eq!(
             st.secret_requests[0].body["session"]["tools"]
@@ -468,6 +484,14 @@ async fn openai_adapter_mints_secret_formats_tools_updates_in_place_and_disconne
     session.update_session(&updated_cfg).await.unwrap();
     let msgs = wait_for_messages(&server.state, 8).await;
     assert_eq!(msgs[7]["type"], "session.update");
+    assert_eq!(
+        msgs[7]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "semantic_vad"
+    );
+    assert_eq!(
+        msgs[7]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+        "low"
+    );
     assert_eq!(msgs[7]["session"]["instructions"], "Updated prompt.");
     assert_eq!(msgs[7]["session"]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(msgs[7]["session"]["tools"][0]["name"], "list_projects");
@@ -548,6 +572,14 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
     let msgs = wait_for_messages(&server.state, 1).await;
     assert_eq!(msgs[0]["type"], "session.update");
     assert_eq!(msgs[0]["session"]["instructions"], "EL prompt.");
+    assert_eq!(
+        msgs[0]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "semantic_vad"
+    );
+    assert_eq!(
+        msgs[0]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+        "low"
+    );
     let tools = msgs[0]["session"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["response_timeout_secs"], 60);
@@ -565,6 +597,14 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
                 .headers
                 .iter()
                 .any(|(k, v)| k == "xi-api-key" && v == "el_test_key")
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["type"],
+            "semantic_vad"
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+            "low"
         );
         assert_eq!(
             st.secret_requests[0].body["session"]["tools"][0]["response_timeout_secs"],
@@ -601,6 +641,14 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
     assert_eq!(msgs[4]["type"], "response.create");
     assert_eq!(msgs[5]["type"], "session.update");
     assert_eq!(msgs[5]["session"]["instructions"], "EL updated.");
+    assert_eq!(
+        msgs[5]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "semantic_vad"
+    );
+    assert_eq!(
+        msgs[5]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+        "low"
+    );
     assert_eq!(msgs[5]["session"]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(msgs[5]["session"]["tools"][0]["response_timeout_secs"], 60);
 
@@ -693,6 +741,14 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     assert_eq!(
         msgs[0]["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
         12_000
+    );
+    assert_eq!(
+        msgs[0]["setup"]["realtimeInputConfig"]["automaticActivityDetection"],
+        json!({
+            "disabled": false,
+            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+            "silenceDurationMs": 1_800
+        })
     );
     assert!(
         msgs[0]["setup"].get("sessionResumption").is_none(),
@@ -923,7 +979,7 @@ fn gemini_setup_configures_relaxed_automatic_activity_detection() {
         json!({
             "disabled": false,
             "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-            "silenceDurationMs": 1_100
+            "silenceDurationMs": 1_800
         })
     );
 }
