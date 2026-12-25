@@ -47,6 +47,20 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
 
     // Dedicated hypersession key added with expected events
     let hs = &parsed["hypersession"];
+    assert_eq!(hs["SessionStart"][0]["type"], "command");
+    assert_eq!(
+        hs["SessionStart"][0]["command"],
+        "/usr/local/bin/hypersession hook agy"
+    );
+    assert_eq!(hs["SessionStart"][0]["timeout"], 3);
+    assert!(hs["SessionStart"][0].get("hooks").is_none());
+    assert_eq!(hs["PreInvocation"][0]["type"], "command");
+    assert_eq!(
+        hs["PreInvocation"][0]["command"],
+        "/usr/local/bin/hypersession hook agy"
+    );
+    assert_eq!(hs["PreInvocation"][0]["timeout"], 3);
+    assert!(hs["PreInvocation"][0].get("hooks").is_none());
     assert_eq!(hs["PreToolUse"][0]["matcher"], "ask_question");
     assert_eq!(
         hs["PreToolUse"][0]["hooks"][0]["command"],
@@ -216,4 +230,30 @@ fn sync_hyprland_lua_keybind_inserts_updates_and_is_idempotent() {
     assert!(after2.contains("bind(\"SUPER SHIFT\", \"H\", exec_cmd(\"/usr/local/bin/hypersession ctl focus-tui\")"));
     assert!(!after2.contains("bind(\"SUPER\", \"section\""));
     assert_eq!(after2.matches("BEGIN HYPERSESSION MANAGED KEYBINDS").count(), 1);
+}
+
+#[test]
+fn install_outputs_optional_agy_shell_wrapper_snippet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = InstallOptions {
+        hooks_path: tmp.path().join("hooks.json"),
+        omp_extensions_dir: tmp.path().join("omp_ext"),
+        hypersession_bin: "/opt/hs/hypersession".to_string(),
+        kitty_config_dir: None,
+        hypr_user_keybinds_path: None,
+        tui_focus_shortcut: "super+h".to_string(),
+    };
+    let report = install(&opts).unwrap();
+    assert!(
+        report.shell_wrapper_snippet.contains("agy()"),
+        "expected agy() function in snippet: {}",
+        report.shell_wrapper_snippet
+    );
+    assert!(
+        report
+            .shell_wrapper_snippet
+            .contains("/opt/hs/hypersession run-agent --cli agy -- command agy \"$@\""),
+        "expected run-agent command agy wrapping in snippet: {}",
+        report.shell_wrapper_snippet
+    );
 }

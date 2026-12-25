@@ -25,6 +25,7 @@ fn seed_agent(store: &Store, id: &str, name: &str, pid: u32, status: AgentStatus
             branch_name: Some(format!("agent/{id}")),
             model: None,
             status,
+            previous_status: None,
             last_summary: Some(format!("{name} latest summary")),
             needs_from_user: None,
             pending_question: None,

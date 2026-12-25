@@ -9,8 +9,8 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, SkillEntry, SkillKind,
-    SkillSource, SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, RestoreAgentRequest, SkillEntry,
+    SkillKind, SkillSource, SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend,
     AgentContext, AgentLivenessReport,
 };
 use hypersession_tools::{
@@ -32,6 +32,7 @@ struct FakeAgentBackend {
     controls: Mutex<Vec<(String, CliControlAction)>>,
     answers: Mutex<Vec<(String, String, String)>>,
     presented: Mutex<Vec<String>>,
+    restores: Mutex<Vec<RestoreAgentRequest>>,
 }
 
 impl FakeAgentBackend {
@@ -57,6 +58,7 @@ impl AgentBackend for FakeAgentBackend {
         Ok(AgentLivenessReport {
             discovered: vec![],
             dead_agent_ids: vec![],
+            cleanly_exited_agent_ids: vec![],
         })
     }
 
@@ -73,6 +75,24 @@ impl AgentBackend for FakeAgentBackend {
             kitty_socket: Some("unix:/tmp/fake-kitty".into()),
             kitty_window_id: Some((pid - 5000) as u64),
             session_id: None,
+            transcript_path: None,
+        })
+    }
+
+    async fn restore_agent(
+        &self,
+        request: &RestoreAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        self.restores.lock().unwrap().push(request.clone());
+        let mut next = self.next_spawn_pid.lock().unwrap();
+        let pid = *next;
+        *next += 1;
+        Ok(SpawnedAgentHandle {
+            pid,
+            proc_start_time: Some(200),
+            kitty_socket: Some("unix:/tmp/fake-kitty".into()),
+            kitty_window_id: Some((pid - 5000) as u64),
+            session_id: request.session_id.clone(),
             transcript_path: None,
         })
     }
@@ -223,9 +243,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 13 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 14 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 13);
+    assert_eq!(active_specs.len(), 14);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -558,6 +578,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             branch_name: None,
             model: None,
             status: AgentStatus::Completed,
+            previous_status: None,
             last_summary: Some("Beta done".into()),
             needs_from_user: None,
             pending_question: None,
@@ -872,6 +893,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             branch_name: None,
             model: None,
             status: AgentStatus::Idle,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1049,6 +1071,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
             branch_name: Some("agent/compact".into()),
             model: Some("anthropic/claude-sonnet-5-5".into()),
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: Some("Working".into()),
             needs_from_user: Some("".into()), // empty must be omitted
             pending_question: Some(PendingQuestion {
@@ -1230,6 +1253,7 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
             branch_name: Some("agent/ctx".into()),
             model: None,
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1345,6 +1369,7 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
         branch_name: Some("main".into()),
         model: None,
         status: AgentStatus::NeedsInput,
+        previous_status: None,
         last_summary: None,
         needs_from_user: Some("Pick DB".into()),
         pending_question: Some(PendingQuestion {
@@ -1527,6 +1552,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         branch_name: Some("main".into()),
         model: Some("anthropic/claude-sonnet-live".into()),
         status: AgentStatus::Completed,
+        previous_status: None,
         last_summary: Some("Alpha done".into()),
         needs_from_user: None,
         pending_question: None,
@@ -1718,4 +1744,245 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
             .iter()
             .any(|i| i.agent_id == "agent-alpha")
     );
+}
+
+#[tokio::test]
+async fn list_agents_includes_previous_status_for_interrupted_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let registry = builtin_tool_registry(runtime);
+
+    let interrupted = Agent {
+        id: "agent-int".into(),
+        cli: AgentCli::Omp,
+        name: "Stopped".into(),
+        adopted: false,
+        pid: 1001,
+        proc_start_time: Some(11),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: Some("sess-1".into()),
+        session_name: None,
+        transcript_path: None,
+        repo_path: repo.clone(),
+        worktree_path: None,
+        branch_name: Some("agent/stopped".into()),
+        model: None,
+        status: AgentStatus::Interrupted,
+        previous_status: Some(AgentStatus::Running),
+        last_summary: Some("Working on auth".into()),
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let live = Agent {
+        id: "agent-live".into(),
+        cli: AgentCli::Agy,
+        name: "Active".into(),
+        adopted: false,
+        pid: 1002,
+        proc_start_time: Some(12),
+        kitty_socket: Some("unix:/tmp/fake".into()),
+        kitty_window_id: Some(2),
+        session_id: None,
+        session_name: None,
+        transcript_path: None,
+        repo_path: repo,
+        worktree_path: None,
+        branch_name: None,
+        model: None,
+        status: AgentStatus::Idle,
+        previous_status: None,
+        last_summary: None,
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    store.upsert_agent(&interrupted).unwrap();
+    store.upsert_agent(&live).unwrap();
+
+    let res = registry
+        .execute("list_agents", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    let agents = res["agents"].as_array().unwrap();
+    let stopped_json = agents.iter().find(|a| a["id"] == "agent-int").unwrap();
+    assert_eq!(stopped_json["status"], "interrupted");
+    assert_eq!(stopped_json["previous_status"], "running");
+    let live_json = agents.iter().find(|a| a["id"] == "agent-live").unwrap();
+    assert_eq!(live_json["status"], "idle");
+    assert!(live_json.get("previous_status").is_none());
+}
+
+#[tokio::test]
+async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_ok = dir.path().join("repo-ok");
+    std::fs::create_dir_all(&repo_ok).unwrap();
+    let repo_missing = dir.path().join("repo-missing");
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
+    let registry = builtin_tool_registry(runtime);
+
+    // Registered in agents.lifecycle group.
+    let spec = registry
+        .active_specs()
+        .into_iter()
+        .find(|s| s.name == "restore_agent")
+        .expect("restore_agent tool should be registered");
+    assert_eq!(spec.group, GROUP_AGENTS_LIFECYCLE);
+
+    let make_interrupted = |id: &str, name: &str, cli: AgentCli, prev: AgentStatus, repo: &Path| {
+        Agent {
+            id: id.into(),
+            cli,
+            name: name.into(),
+            adopted: false,
+            pid: 2000,
+            proc_start_time: Some(20),
+            kitty_socket: None,
+            kitty_window_id: None,
+            session_id: Some(format!("sess-{id}")),
+            session_name: None,
+            transcript_path: None,
+            repo_path: repo.to_path_buf(),
+            worktree_path: None,
+            branch_name: None,
+            model: None,
+            status: AgentStatus::Interrupted,
+            previous_status: Some(prev),
+            last_summary: None,
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    };
+
+    store
+        .upsert_agent(&make_interrupted(
+            "a-one",
+            "One",
+            AgentCli::Omp,
+            AgentStatus::Running,
+            &repo_ok,
+        ))
+        .unwrap();
+    store
+        .upsert_agent(&make_interrupted(
+            "a-two",
+            "Two",
+            AgentCli::Agy,
+            AgentStatus::Idle,
+            &repo_ok,
+        ))
+        .unwrap();
+    store
+        .upsert_agent(&make_interrupted(
+            "a-bad",
+            "Missing",
+            AgentCli::Omp,
+            AgentStatus::Running,
+            &repo_missing,
+        ))
+        .unwrap();
+    store.set_focus(Some("a-two")).unwrap();
+
+    // Validation: neither agent nor all.
+    let err_missing = registry
+        .execute("restore_agent", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(err_missing["ok"], false, "{err_missing}");
+
+    // Validation: mutually exclusive agent and all: true.
+    let err_both = registry
+        .execute(
+            "restore_agent",
+            json!({ "agent": "One", "all": true }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(err_both["ok"], false, "{err_both}");
+
+    // Single restore by name with explicit resumeTurn, prompt, and focus: false overrides.
+    let single = registry
+        .execute(
+            "restore_agent",
+            json!({
+                "agent": "One",
+                "resumeTurn": true,
+                "prompt": "Continue auth refactor",
+                "focus": false
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(single["ok"], true, "{single}");
+    assert_eq!(single["agent"]["id"], "a-one");
+    assert_eq!(single["agent"]["status"], "running");
+    assert!(single["agent"].get("previous_status").is_none());
+    // Focus preserved because focus: false.
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("a-two"));
+    {
+        let reqs = backend.restores.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].resume_turn);
+        assert_eq!(reqs[0].prompt.as_deref(), Some("Continue auth refactor"));
+    }
+
+    // Batch restore restores valid remaining interrupted agent, reports missing worktree failure, preserves focus.
+    let batch = registry
+        .execute(
+            "restore_agent",
+            json!({ "all": true, "resumeTurn": false }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(batch["ok"], true, "{batch}");
+    let restored = batch["restored"].as_array().unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0]["id"], "a-two");
+    assert_eq!(restored[0]["status"], "idle");
+    let failed = batch["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["agent_id"], "a-bad");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("a-two"));
+    {
+        let reqs = backend.restores.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[1].resume_turn);
+        assert!(reqs[1].prompt.is_none());
+    }
 }

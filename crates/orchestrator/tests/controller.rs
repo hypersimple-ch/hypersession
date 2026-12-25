@@ -12,6 +12,8 @@ use hypersession_terminal::DiscoveryPaths;
 use hypersession_tools::{GROUP_ATTENTION, GROUP_AGENTS_READ, builtin_tool_registry};
 
 mod support;
+#[path = "support/fake_backend.rs"]
+mod fake_backend;
 
 fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
     let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
@@ -50,6 +52,7 @@ fn sample_agent(id: &str, name: &str) -> Agent {
         branch_name: Some("main".to_string()),
         model: None,
         status: AgentStatus::Running,
+        previous_status: None,
         last_summary: Some("Working".to_string()),
         needs_from_user: None,
         pending_question: None,
@@ -85,7 +88,7 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     let snap = controller.snapshot();
     assert_eq!(snap.agents.len(), 1);
     assert_eq!(snap.attention.len(), 1);
-    assert_eq!(snap.tools.len(), 13);
+    assert_eq!(snap.tools.len(), 14);
     assert!(snap.tools.iter().all(|t| t.enabled));
     assert_eq!(snap.streaming_messages.len(), 1);
     assert_eq!(snap.streaming_messages[0].text, "On it");
@@ -283,4 +286,117 @@ async fn controller_loads_and_saves_settings_in_sqlite() {
     assert_eq!(got.default_agent_cli, AgentCli::Agy);
     assert_eq!(got.default_agent_model.as_deref(), Some("gemini-4-neon-high"));
     assert_eq!(got.gemini_api_key.as_deref(), Some("sk-gem-test"));
+}
+
+#[tokio::test]
+async fn controller_executes_restore_restore_all_and_archive_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let existing_repo = tmp.path().join("repo-ok");
+    std::fs::create_dir_all(&existing_repo).unwrap();
+    let missing_repo = tmp.path().join("repo-missing");
+
+    let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &config,
+        store.clone(),
+        backend,
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime.clone(), registry);
+
+    // Seed an active focused agent, two interrupted agents with valid dirs, and one with missing dir.
+    let mut active = sample_agent("w-live", "Live");
+    active.repo_path = existing_repo.clone();
+    store.upsert_agent(&active).unwrap();
+    store.set_focus(Some("w-live")).unwrap();
+
+    let mut i1 = sample_agent("w-i1", "Alpha");
+    i1.repo_path = existing_repo.clone();
+    i1.status = AgentStatus::Interrupted;
+    i1.previous_status = Some(AgentStatus::Running);
+    i1.session_id = Some("sess-1".into());
+    store.upsert_agent(&i1).unwrap();
+    store
+        .upsert_attention(&AttentionItem {
+            id: "att-i1".into(),
+            agent_id: "w-i1".into(),
+            agent_name: "Alpha".into(),
+            reason: AttentionReason::Interrupted,
+            summary: "Stopped unexpectedly".into(),
+            needs_from_user: Some("Restore or archive".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let mut i2 = sample_agent("w-i2", "Beta");
+    i2.repo_path = existing_repo.clone();
+    i2.status = AgentStatus::Interrupted;
+    i2.previous_status = Some(AgentStatus::Idle);
+    store.upsert_agent(&i2).unwrap();
+
+    let mut i3 = sample_agent("w-i3", "Broken");
+    i3.repo_path = missing_repo;
+    i3.status = AgentStatus::Interrupted;
+    i3.previous_status = Some(AgentStatus::Running);
+    store.upsert_agent(&i3).unwrap();
+
+    // RestoreAgent shifts Focus by default and clears previous_status + attention.
+    let restored_out = controller
+        .execute(FrontendCommand::RestoreAgent {
+            agent_id: "w-i1".into(),
+            resume_turn: None,
+            prompt: None,
+            focus: true,
+        })
+        .await
+        .unwrap();
+    let FrontendOutcome::AgentRestored { agent: restored } = restored_out else {
+        panic!("expected AgentRestored, got {restored_out:?}");
+    };
+    assert_eq!(restored.id, "w-i1");
+    assert_eq!(restored.status, AgentStatus::Running);
+    assert_eq!(restored.previous_status, None);
+    assert_eq!(
+        controller.snapshot().status.focused_agent_id.as_deref(),
+        Some("w-i1")
+    );
+    assert!(controller.snapshot().attention.is_empty());
+
+    // RestoreAllAgents preserves Focus ("w-i1") and reports partial failures.
+    let batch_out = controller
+        .execute(FrontendCommand::RestoreAllAgents {
+            resume_turn: None,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    let FrontendOutcome::AgentsRestored { restored, failed } = batch_out else {
+        panic!("expected AgentsRestored, got {batch_out:?}");
+    };
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "w-i2");
+    assert_eq!(restored[0].status, AgentStatus::Idle);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].agent_id, "w-i3");
+    assert_eq!(
+        controller.snapshot().status.focused_agent_id.as_deref(),
+        Some("w-i1")
+    );
+
+    // ArchiveAgent archives w-i3 and returns AgentArchived.
+    let archived_out = controller
+        .execute(FrontendCommand::ArchiveAgent {
+            agent_id: "w-i3".into(),
+            force: false,
+        })
+        .await
+        .unwrap();
+    let FrontendOutcome::AgentArchived { agent: archived } = archived_out else {
+        panic!("expected AgentArchived, got {archived_out:?}");
+    };
+    assert_eq!(archived.id, "w-i3");
+    assert_eq!(archived.status, AgentStatus::Archived);
 }

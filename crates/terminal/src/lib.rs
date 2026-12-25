@@ -7,6 +7,7 @@ pub mod installer;
 pub mod kitty;
 pub mod proc;
 pub mod questions;
+pub mod run_agent;
 pub mod skills;
 pub mod transcripts;
 pub mod transport;
@@ -18,8 +19,9 @@ pub use adapters::{
     dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
-    KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, TuiWindowTarget, AgentBackend,
-    AgentContext, AgentLivenessReport, resolve_transcript_path,
+    DEFAULT_RESTORE_PROMPT, KittyAgentBackend, RestoreAgentRequest, SpawnAgentRequest,
+    SpawnedAgentHandle, TuiWindowTarget, AgentBackend, AgentContext, AgentLivenessReport,
+    resolve_transcript_path,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,
@@ -40,7 +42,7 @@ pub use hook::{
 };
 pub use installer::{
     InstallError, InstallOptions, InstallReport, KITTY_CONF_FILENAME, OMP_EXTENSION_FILENAME,
-    OMP_EXTENSION_SOURCE, ShortcutSyncReport, apply_tui_focus_shortcut,
+    OMP_EXTENSION_SOURCE, ShortcutSyncReport, agy_shell_wrapper_snippet, apply_tui_focus_shortcut,
     build_hypersession_hooks_group, compositor_keybinding_snippets,
     compositor_keybinding_snippets_with_shortcut, default_agy_settings_path,
     ensure_agy_workspace_trusted, install, install_kitty_config, install_omp_extension,
@@ -60,6 +62,10 @@ pub use questions::{
     answer_agent_questions_with_delay, answer_agy_question, answer_omp_question, is_other_option,
     match_item_multi_options, match_item_option, match_question_option, screen_shows_item,
     screen_shows_question, screen_shows_submit_confirmation,
+};
+pub use run_agent::{
+    CleanExitMarker, RunAgentEnv, clean_exit_marker_path, consume_clean_exit_marker, run_agent,
+    write_clean_exit_marker,
 };
 pub use skills::{
     SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,

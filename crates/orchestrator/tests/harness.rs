@@ -299,6 +299,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus) -> Agent {
         branch_name: None,
         model: None,
         status,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -506,7 +507,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
         state.lock().unwrap().connect_calls.len() == 1
     })
     .await;
-    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 13);
+    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 14);
 
     registry.set_tool_enabled("list_projects", false).unwrap();
 
@@ -522,7 +523,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
             st.update_calls.is_empty(),
             "must prefer tool-only update_tools over full update_session"
         );
-        assert_eq!(st.update_tools_calls[0].len(), 12);
+        assert_eq!(st.update_tools_calls[0].len(), 13);
         assert!(
             !st.update_tools_calls[0]
                 .iter()
@@ -587,7 +588,7 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
         assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
         let (cfg, resumed) = &st.connect_calls[1];
         assert!(*resumed, "reconnect must mark resumed=true");
-        assert_eq!(cfg.tools.len(), 12);
+        assert_eq!(cfg.tools.len(), 13);
         assert!(!cfg.tools.iter().any(|t| t.name == "archive_agent"));
         assert!(
             cfg.instructions.contains("Remember the billing bug"),
@@ -1241,7 +1242,7 @@ async fn harness_coalesces_tool_bursts_and_skips_noop_updates() {
         state.lock().unwrap().update_tools_calls.len() == 1
     })
     .await;
-    assert_eq!(state.lock().unwrap().update_tools_calls[0].len(), 11);
+    assert_eq!(state.lock().unwrap().update_tools_calls[0].len(), 12);
 
     handle.shutdown().await;
 }
@@ -1280,7 +1281,7 @@ async fn harness_falls_back_to_reconnect_when_update_tools_unsupported() {
     })
     .await;
     assert_eq!(state.lock().unwrap().close_count, 1);
-    assert_eq!(state.lock().unwrap().connect_calls[1].0.tools.len(), 12);
+    assert_eq!(state.lock().unwrap().connect_calls[1].0.tools.len(), 13);
 
     handle.shutdown().await;
 }

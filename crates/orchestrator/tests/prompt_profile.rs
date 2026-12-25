@@ -29,6 +29,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>
         branch_name: Some("feat/test".to_string()),
         model: None,
         status,
+        previous_status: None,
         last_summary: summary.map(str::to_string),
         needs_from_user: None,
         pending_question: None,
@@ -610,4 +611,35 @@ fn prompt_renders_all_remaining_questions_for_multi_question_needs_input_agent()
     assert!(rendered.contains("Q1/2 [active]: [DB] Which DB?"), "{rendered}");
     assert!(rendered.contains("2. Postgres (Recommended)"), "{rendered}");
     assert!(rendered.contains("Q2/2 [multi-select]: [Extras] Which extras?"), "{rendered}");
+}
+
+#[test]
+fn prompt_lists_restore_agent_and_renders_interrupted_previous_status() {
+    let mut stopped = sample_agent("w-int", "Auth", AgentStatus::Interrupted, Some("Halfway through JWT"));
+    stopped.previous_status = Some(AgentStatus::Running);
+    let mut stopped_no_prev = sample_agent("w-int2", "Docs", AgentStatus::Interrupted, None);
+    stopped_no_prev.previous_status = None;
+
+    let ctx = PromptContext {
+        agents: vec![stopped, stopped_no_prev],
+        focused_agent_id: None,
+        ..Default::default()
+    };
+    let rendered = UltraBriefBilingualProfile.build_instructions(&ctx);
+    assert!(
+        rendered.contains("`restore_agent`"),
+        "prompt missing restore_agent command:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("status=interrupted, previous_status=running"),
+        "prompt missing interrupted previous_status context:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Docs (id=w-int2, status=interrupted, repo="),
+        "prompt should omit previous_status when absent:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("`Interrupted` Agents can be inspected"),
+        "prompt missing Interrupted Agent guidance:\n{rendered}"
+    );
 }

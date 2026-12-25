@@ -4,10 +4,10 @@ use std::sync::Mutex;
 
 use hypersession_core::{DispatchMode, PendingQuestion, Agent};
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredAgent, SkillEntry,
-    SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend, AgentContext,
-    AgentLivenessReport, answer_agent_question_with_cli, read_transcript_tail,
-    resolve_transcript_path,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, DiscoveredAgent,
+    RestoreAgentRequest, SkillEntry, SpawnAgentRequest, SpawnedAgentHandle, TransportError,
+    AgentBackend, AgentContext, AgentLivenessReport, answer_agent_question_with_cli,
+    read_transcript_tail, resolve_transcript_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,7 @@ pub struct AnswerCall {
 pub struct FakeAgentBackend {
     pub discovered: Mutex<Vec<DiscoveredAgent>>,
     pub dead_agent_ids: Mutex<Vec<String>>,
+    pub cleanly_exited_agent_ids: Mutex<Vec<String>>,
     pub spawned: Mutex<Vec<SpawnAgentRequest>>,
     pub next_spawn_pid: Mutex<u32>,
     pub spawn_with_kitty: Mutex<bool>,
@@ -84,6 +85,7 @@ impl AgentBackend for FakeAgentBackend {
         Ok(AgentLivenessReport {
             discovered: self.discovered.lock().unwrap().clone(),
             dead_agent_ids: self.dead_agent_ids.lock().unwrap().clone(),
+            cleanly_exited_agent_ids: self.cleanly_exited_agent_ids.lock().unwrap().clone(),
         })
     }
 
@@ -108,6 +110,30 @@ impl AgentBackend for FakeAgentBackend {
             kitty_socket: with_kitty.then(|| "unix:/tmp/fake-kitty".to_string()),
             kitty_window_id: with_kitty.then(|| (pid - 5000) as u64),
             session_id: None,
+            transcript_path: None,
+        })
+    }
+
+    async fn restore_agent(
+        &self,
+        request: &RestoreAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        let mut next = self.next_spawn_pid.lock().unwrap();
+        let pid = if *next == 0 {
+            *next = 6101;
+            6100
+        } else {
+            let cur = *next;
+            *next += 1;
+            cur
+        };
+        let with_kitty = *self.spawn_with_kitty.lock().unwrap();
+        Ok(SpawnedAgentHandle {
+            pid,
+            proc_start_time: Some(777),
+            kitty_socket: with_kitty.then(|| "unix:/tmp/fake-kitty".to_string()),
+            kitty_window_id: with_kitty.then(|| (pid - 5000) as u64),
+            session_id: request.session_id.clone(),
             transcript_path: None,
         })
     }
@@ -263,6 +289,7 @@ pub fn sample_agent(id: &str, cli: hypersession_core::AgentCli, pid: u32) -> Age
         branch_name: None,
         model: None,
         status: hypersession_core::AgentStatus::Idle,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

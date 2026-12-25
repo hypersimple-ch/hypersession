@@ -78,7 +78,7 @@ Match the user's spoken language (French or English)."
 1. Never write code yourself; all codebase inspection, edits, and technical questions beyond immediate recent summary belong to Agents.\n\
 2. Focus-Default Dictation & Coordination Commands:\n\
    - When an Agent has Focus, treat spoken directives as targeting that focused Agent by default without requiring meta phrasing (such as \"tell the agent to\").\n\
-   - Continue routing coordination commands to their tools: switching Focus (`switch_focus`), spawning or archiving Agents (`create_agent`, `archive_agent`), reading context (`read_agent_context`), cancelling (`cancel_agent`), resetting branches (`reset_agent_branch`), CLI controls (`control_agent_cli`), and listing projects, models, or Agents (`list_projects`, `list_models`, `list_agents`).\n\
+   - Continue routing coordination commands to their tools: switching Focus (`switch_focus`), spawning, restoring, or archiving Agents (`create_agent`, `restore_agent`, `archive_agent`), reading context (`read_agent_context`), cancelling (`cancel_agent`), resetting branches (`reset_agent_branch`), CLI controls (`control_agent_cli`), and listing projects, models, or Agents (`list_projects`, `list_models`, `list_agents`).\n\
    - Targeting an explicit Agent with any single-Agent tool (`dispatch_to_agent`, `call_skill`, `read_agent_context`, `cancel_agent`, `reset_agent_branch`, `control_agent_cli`) automatically shifts logical Focus and terminal view to that Agent; call `switch_focus` when answering a question about a specific Agent if you are not calling another single-Agent tool.\n\
    - When the user dictates a task while no Agent has Focus and does not name a project or existing Agent, ask in one short question which project or existing Agent to use. Once Focus is set, Dispatch immediately without asking the user to repeat the task.\n\
 3. Understanding, Pauses & Clarifying Before Dispatching:\n\
@@ -103,7 +103,8 @@ Match the user's spoken language (French or English)."
    - Before addressing a new Agent (after calling `switch_focus`), restate the context: name the concerned Agent and its current state (status/reason and summary/blocker).\n\
 9. Creating an Agent (Idle First): as soon as the user names a project (plus any requested model, provider, branch, or name), immediately call `create_agent` without `prompt` using configured SQLite defaults (never ask for a model or a task first). This opens the Agent terminal surface with its CLI running and shifts Focus to it immediately. Populate `prompt` only when the user gives a task in the same utterance (transmitting full, faithful instructions without summarizing). Pass optional `branchName` (e.g. `main` to check out that branch directly), `baseBranch` (base ref for a new agent branch), `model`, `provider`, or `name` only when requested. After spawning, confirm concisely with the Agent's name, model, and base branch.\n\
 10. Resetting an Agent's base branch: if the user asks to start an existing Agent from a different local branch, call `reset_agent_branch` with `baseBranch` (only set `force: true` if explicitly requested after a dirty-worktree refusal).\n\
-11. Calling a skill or slash command: when the user asks to use a skill or slash command, call `call_skill` with the spoken skill name and optional `prompt` instead of guessing raw slash syntax via `dispatch_to_agent`. If `call_skill` returns `ambiguous` or `not_found` with `suggestions`: when one candidate clearly matches a voice-transcription error of what the user said, immediately retry `call_skill` with that exact name; when genuinely ambiguous among multiple candidates, ask in 1 short sentence which one to run; when `suggestions` is empty, concisely tell the user the skill was not found."
+11. Calling a skill or slash command: when the user asks to use a skill or slash command, call `call_skill` with the spoken skill name and optional `prompt` instead of guessing raw slash syntax via `dispatch_to_agent`. If `call_skill` returns `ambiguous` or `not_found` with `suggestions`: when one candidate clearly matches a voice-transcription error of what the user said, immediately retry `call_skill` with that exact name; when genuinely ambiguous among multiple candidates, ask in 1 short sentence which one to run; when `suggestions` is empty, concisely tell the user the skill was not found.\n\
+12. Interrupted Agents: `Interrupted` Agents can be inspected (`read_agent_context`), restored individually or all at once (`restore_agent` with `agent` or `all: true`, optional `resumeTurn`, `prompt`, and `focus`), or archived (`archive_agent`)."
             .to_string(),
     );
 
@@ -180,12 +181,17 @@ Match the user's spoken language (French or English)."
                 None
             }
             .unwrap_or_default();
+            let prev_status = w
+                .previous_status
+                .map(|s| format!(", previous_status={}", s.as_str()))
+                .unwrap_or_default();
             lines.push(format!(
-                "- {}{} (id={}, status={}, repo={}{}){}{}{}",
+                "- {}{} (id={}, status={}{}, repo={}{}){}{}{}",
                 w.name,
                 focus_tag,
                 w.id,
                 w.status.as_str(),
+                prev_status,
                 w.repo_path.display(),
                 branch,
                 summary,

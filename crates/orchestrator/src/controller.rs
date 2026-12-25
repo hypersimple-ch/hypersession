@@ -6,7 +6,7 @@ use hypersession_core::{
     AppConfig, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot,
     RuntimeFrontend, default_db_path, default_socket_path,
 };
-use hypersession_daemon::{CreateAgentParams, DaemonRuntime};
+use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use hypersession_tools::ToolRegistry;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -221,6 +221,49 @@ impl RuntimeFrontend for OrchestratorController {
                 }
                 self.notify_changed();
                 Ok(FrontendOutcome::Ack)
+            }
+            FrontendCommand::RestoreAgent {
+                agent_id,
+                resume_turn,
+                prompt,
+                focus,
+            } => {
+                let agent = self
+                    .runtime
+                    .restore_agent(RestoreAgentParams {
+                        agent: Some(agent_id),
+                        resume_turn,
+                        prompt,
+                        focus,
+                    })
+                    .await
+                    .map_err(|err| FrontendError::new(err.to_string()))?;
+                self.notify_changed();
+                Ok(FrontendOutcome::AgentRestored { agent })
+            }
+            FrontendCommand::RestoreAllAgents {
+                resume_turn,
+                prompt,
+            } => {
+                let result = self
+                    .runtime
+                    .restore_all_interrupted(resume_turn, prompt.as_deref())
+                    .await
+                    .map_err(|err| FrontendError::new(err.to_string()))?;
+                self.notify_changed();
+                Ok(FrontendOutcome::AgentsRestored {
+                    restored: result.restored,
+                    failed: result.failed,
+                })
+            }
+            FrontendCommand::ArchiveAgent { agent_id, force } => {
+                let agent = self
+                    .runtime
+                    .archive_agent(&agent_id, force)
+                    .await
+                    .map_err(|err| FrontendError::new(err.to_string()))?;
+                self.notify_changed();
+                Ok(FrontendOutcome::AgentArchived { agent })
             }
         }
     }

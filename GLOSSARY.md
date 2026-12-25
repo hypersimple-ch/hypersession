@@ -13,7 +13,7 @@ The conversational voice coordinator the user speaks with to discuss progress, d
 _Avoid_: voice agent, agent de discussion, router
 
 **Agent**:
-An external coding agent, either adopted from an already-running session or spawned for a new task, that works autonomously and escalates only when finished, blocked on clarification, or failed.
+An external coding agent, either adopted from an already-running session or spawned for a new task, that works autonomously and escalates only when finished, blocked on clarification, or failed. Lifecycle states are `Idle`, `Running`, `NeedsInput`, `Completed`, `Failed`, `Interrupted` (stopped unexpectedly without a clean exit, retaining its identity, `previous_status`, and reserved git worktree until restored or archived), and `Archived`.
 _Avoid_: worker, subagent, session, tab
 
 **Focus**:
@@ -27,7 +27,7 @@ An autonomous request or follow-up sent by the Orchestrator to an Agent whenever
 _Avoid_: forward, prompt relay
 
 **Attention Queue**:
-The state-derived, urgency-ordered list of every active Agent that is neither `Running` nor `Archived` (`NeedsInput`, then `Failed`, then `Completed`, then `Idle`, and FIFO within each tier). An Agent leaves the Attention Queue only when it transitions back to `Running` or is `Archived`, never merely because Focus shifted to inspect it.
+The state-derived, urgency-ordered list of every active Agent that is neither `Running` nor `Archived` (`NeedsInput`, then `Failed`, then `Interrupted`, then `Completed`, then `Idle`, and FIFO within each tier). An Agent leaves the Attention Queue only when it transitions back to `Running` or is `Archived`, never merely because Focus shifted to inspect it.
 _Avoid_: notification queue, inbox, event buffer
 
 **Turn Boundary**:

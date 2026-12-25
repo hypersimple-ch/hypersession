@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hypersession_core::{ToolSpec, AgentCli};
-use hypersession_daemon::{CreateAgentParams, DaemonRuntime};
+use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{
@@ -23,7 +23,10 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(ArchiveAgentTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(ResetAgentBranchTool { runtime }),
+        Arc::new(ResetAgentBranchTool {
+            runtime: runtime.clone(),
+        }),
+        Arc::new(RestoreAgentTool { runtime }),
     ]
 }
 
@@ -187,6 +190,74 @@ impl Tool for ResetAgentBranchTool {
         let agent = self
             .runtime
             .reset_agent_branch(agent_id.as_deref(), base_branch, branch_name, force)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "agent": compact_agent_json(&agent) }))
+    }
+}
+
+struct RestoreAgentTool {
+    runtime: Arc<DaemonRuntime>,
+}
+
+#[async_trait]
+impl Tool for RestoreAgentTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "restore_agent".to_string(),
+            group: GROUP_AGENTS_LIFECYCLE.to_string(),
+            description: "Restore one Interrupted Agent (by name or ID) or all Interrupted Agents in place, preserving identity, worktree, branch, and session.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Target Interrupted Agent id or name (mutually exclusive with all)." },
+                    "all": { "type": "boolean", "description": "Restore all Interrupted Agents without shifting Focus (mutually exclusive with agent)." },
+                    "resumeTurn": { "type": "boolean", "description": "Optional override to continue the interrupted turn (defaults to true when previous_status was running)." },
+                    "prompt": { "type": "string", "description": "Optional resume prompt when continuing the turn." },
+                    "focus": { "type": "boolean", "description": "Switch Focus to the restored Agent on single restore (default true; ignored when all is true)." }
+                },
+                "required": []
+            }),
+        }
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+        let agent_target = opt_str(&args, "agent");
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let resume_turn = args.get("resumeTurn").and_then(Value::as_bool);
+        let prompt = opt_str(&args, "prompt");
+
+        if all && agent_target.is_some() {
+            return Err("parameters 'agent' and 'all' are mutually exclusive".to_string());
+        }
+        if !all && agent_target.is_none() {
+            return Err("must specify either 'agent' or 'all': true".to_string());
+        }
+
+        if all {
+            let batch = self
+                .runtime
+                .restore_all_interrupted(resume_turn, prompt)
+                .await
+                .map_err(|e| e.to_string())?;
+            let restored: Vec<Value> = batch.restored.iter().map(compact_agent_json).collect();
+            return Ok(json!({
+                "restored": restored,
+                "failed": batch.failed,
+            }));
+        }
+
+        let agent_id = resolve_agent_id(&self.runtime, agent_target.unwrap())?;
+        let focus = args.get("focus").and_then(Value::as_bool).unwrap_or(true);
+        let params = RestoreAgentParams {
+            agent: Some(agent_id),
+            resume_turn,
+            prompt: prompt.map(str::to_string),
+            focus,
+        };
+        let agent = self
+            .runtime
+            .restore_agent(params)
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({ "agent": compact_agent_json(&agent) }))
