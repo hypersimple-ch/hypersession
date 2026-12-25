@@ -350,6 +350,56 @@ fn install_materializes_chrome_extension_wrapper_and_native_host_manifest_idempo
         .expect("node must be available to syntax check background.js");
     assert!(node_check.success(), "background.js failed node --check");
 
+    // isWebUrl in background.js accepts http/https case-insensitively and rejects other schemes.
+    let is_web_url_script = format!(
+        r#"
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync({}, "utf8");
+const sandbox = {{
+  chrome: {{
+    runtime: {{
+      connectNative: () => ({{
+        onMessage: {{ addListener: () => {{}} }},
+        onDisconnect: {{ addListener: () => {{}} }},
+        postMessage: () => {{}},
+      }}),
+      onStartup: {{ addListener: () => {{}} }},
+      onInstalled: {{ addListener: () => {{}} }},
+      lastError: null,
+    }},
+    tabs: {{
+      onActivated: {{ addListener: () => {{}} }},
+      onCreated: {{ addListener: () => {{}} }},
+      onUpdated: {{ addListener: () => {{}} }},
+    }},
+  }},
+  setTimeout: () => 0,
+  clearTimeout: () => {{}},
+}};
+vm.runInNewContext(code, sandbox);
+const assert = require("assert");
+assert.strictEqual(sandbox.isWebUrl("http://example.com"), true);
+assert.strictEqual(sandbox.isWebUrl("https://example.com"), true);
+assert.strictEqual(sandbox.isWebUrl("HTTP://example.com"), true);
+assert.strictEqual(sandbox.isWebUrl("HTTPS://example.com"), true);
+assert.strictEqual(sandbox.isWebUrl("HtTpS://example.com/path"), true);
+assert.strictEqual(sandbox.isWebUrl("chrome://extensions"), false);
+assert.strictEqual(sandbox.isWebUrl("file:///etc/passwd"), false);
+assert.strictEqual(sandbox.isWebUrl("javascript:alert(1)"), false);
+assert.strictEqual(sandbox.isWebUrl(null), false);
+"#,
+        serde_json::to_string(&background_path.to_string_lossy().as_ref()).unwrap()
+    );
+    let node_url_check = Command::new("node")
+        .args(["-e", &is_web_url_script])
+        .status()
+        .expect("node must be available to run isWebUrl check");
+    assert!(
+        node_url_check.success(),
+        "background.js isWebUrl case-insensitivity check failed"
+    );
+
     // Executable wrapper script invoking hypersession chrome-host.
     let script_path = report1
         .chrome_native_host_script_path
