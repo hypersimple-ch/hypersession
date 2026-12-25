@@ -179,3 +179,83 @@ fn custom_prompt_profile_replaces_instructions() {
     let cfg = build_session_config(&CustomTestProfile, &store, vec![], false);
     assert_eq!(cfg.instructions, "CUSTOM: workers=0, focus=None");
 }
+
+#[test]
+fn build_session_config_prunes_stale_silent_context_sync_for_workers_with_summary() {
+    let store = Store::open_in_memory().expect("in-memory store");
+    // Auth has a non-empty last_summary rendered in Active Workers -> stale sync pruned.
+    let mut auth = sample_worker("w1", "Auth", WorkerStatus::Running, Some("JWT refactored"));
+    auth.pid = 1001;
+    // Docs has no last_summary -> sync preserved in resume history.
+    let mut docs = sample_worker("w2", "Docs", WorkerStatus::Running, None);
+    docs.pid = 1002;
+    // Old is archived -> not rendered in Active Workers, so sync preserved.
+    let mut old = sample_worker("w3", "Old", WorkerStatus::Archived, Some("Final summary"));
+    old.pid = 1003;
+    store.upsert_worker(&auth).unwrap();
+    store.upsert_worker(&docs).unwrap();
+    store.upsert_worker(&old).unwrap();
+    store.set_focus(Some("w1")).unwrap();
+
+    let messages = vec![
+        OrchestratorMessage {
+            id: "m1".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Auth completed in focused window: Old auth summary".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:01Z".to_string(),
+            updated_at: "2026-01-01T00:00:01Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m2".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Docs completed in focused window: Updated README".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:02Z".to_string(),
+            updated_at: "2026-01-01T00:00:02Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m3".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Old completed in focused window: Archived note".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:03Z".to_string(),
+            updated_at: "2026-01-01T00:00:03Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m4".to_string(),
+            role: OrchestratorRole::User,
+            text: "Keep moving".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Gemini),
+            created_at: "2026-01-01T00:00:04Z".to_string(),
+            updated_at: "2026-01-01T00:00:04Z".to_string(),
+        },
+    ];
+    for m in &messages {
+        store.append_orchestrator_message(m).unwrap();
+    }
+
+    let cfg = build_session_config(&UltraBriefBilingualProfile, &store, vec![], true);
+    assert!(cfg.instructions.contains("JWT refactored"));
+    assert!(
+        !cfg.instructions.contains("Old auth summary"),
+        "stale [CONTEXT_SYNC] for active worker with summary must be filtered out"
+    );
+    assert!(
+        cfg.instructions.contains("Updated README"),
+        "[CONTEXT_SYNC] for active worker without summary must be kept"
+    );
+    assert!(
+        cfg.instructions.contains("Archived note"),
+        "[CONTEXT_SYNC] for archived worker (not in Active Workers) must be kept"
+    );
+    assert!(cfg.instructions.contains("[User] Keep moving"));
+}
