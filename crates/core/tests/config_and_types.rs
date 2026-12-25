@@ -81,7 +81,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.db_path, default_db_path(None, None));
     assert_eq!(cfg.voice_provider, VoiceProvider::Elevenlabs);
     assert!((cfg.voice_speed - 1.15).abs() < f32::EPSILON);
-    assert_eq!(cfg.voice_idle_sleep_ms, 30_000);
+    assert_eq!(cfg.voice_idle_sleep_ms, 15_000);
     assert_eq!(cfg.elevenlabs_realtime_model, "eleven_realtime_v1_max");
     assert_eq!(cfg.elevenlabs_realtime_voice, "brian");
     assert_eq!(cfg.elevenlabs_api_base_url, "https://api.elevenlabs.io");

@@ -366,6 +366,7 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     entries.insert("voice_provider".into(), Some("openai".into()));
     let cfg = AppConfig::from_settings_entries(db_path, sock_path, &entries).unwrap();
     assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+    assert_eq!(cfg.voice_idle_sleep_ms, 15_000);
     assert_eq!(cfg.gemini_live_model, "gemini-live-1");
     assert_eq!(cfg.gemini_live_voice, "Kore");
     assert_eq!(

@@ -9,7 +9,7 @@ use crate::{VoiceProvider, WorkerCli};
 pub const DEFAULT_VOICE_SPEED: f32 = 1.15;
 pub const MIN_VOICE_SPEED: f32 = 0.25;
 pub const MAX_VOICE_SPEED: f32 = 1.5;
-pub const DEFAULT_VOICE_IDLE_SLEEP_MS: u64 = 30_000;
+pub const DEFAULT_VOICE_IDLE_SLEEP_MS: u64 = 15_000;
 pub const DEFAULT_ELEVENLABS_REALTIME_MODEL: &str = "eleven_realtime_v1_max";
 pub const DEFAULT_ELEVENLABS_REALTIME_VOICE: &str = "brian";
 pub const DEFAULT_ELEVENLABS_API_BASE_URL: &str = "https://api.elevenlabs.io";
