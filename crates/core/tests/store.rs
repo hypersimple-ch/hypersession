@@ -216,6 +216,7 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
         summarizer_api_url: "https://sum.example/v1/chat/completions".into(),
         summarizer_api_key: Some("sum-key".into()),
         summarizer_model: "sum-model-1".into(),
+        prompt_clarification_mode: hypersession_core::PromptClarificationMode::Supervisor,
         project_roots: vec![PathBuf::from("/tmp/root-a"), PathBuf::from("/tmp/root-b")],
         default_agent_cli: AgentCli::Agy,
         default_agent_model: Some("gemini-4-neon-high".into()),

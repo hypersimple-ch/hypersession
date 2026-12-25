@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, ToolSpec, VoiceProvider,
-    VoiceState,
+    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, PromptClarificationMode,
+    ToolSpec, VoiceProvider, VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolProgressEvent, ToolRegistry};
@@ -26,7 +26,7 @@ use crate::tool_runner::{
 };
 use crate::transcript_buffer::TranscriptBuffer;
 use crate::visual_focus::{AgentRef, VisualFocusFollower};
-use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
+use crate::{PromptProfile, build_session_config_with_mode, compact_orchestrator_history};
 
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
@@ -324,6 +324,13 @@ impl OrchestratorHarness {
         {
             self.config.idle_sleep_ms = ms;
         }
+        if let Some(raw) = entries
+            .get("prompt_clarification_mode")
+            .and_then(|v| v.as_deref())
+            .and_then(PromptClarificationMode::parse)
+        {
+            self.runtime.set_prompt_clarification_mode(raw);
+        }
         for model in self.models.values() {
             model.apply_settings_entries(&entries);
         }
@@ -336,11 +343,12 @@ impl OrchestratorHarness {
         let model = self
             .active_model()
             .ok_or_else(|| format!("no RealtimeModel configured for {}", self.provider.as_str()))?;
-        let cfg = build_session_config(
+        let cfg = build_session_config_with_mode(
             &*self.profile,
             self.runtime.store(),
             self.registry.active_specs(),
             resumed,
+            self.runtime.prompt_clarification_mode(),
         );
         let session = model
             .connect(&cfg, resumed)
@@ -526,11 +534,12 @@ impl OrchestratorHarness {
         }
         self.pending_instructions_sync = false;
         let tools = self.registry.active_specs();
-        let cfg = build_session_config(
+        let cfg = build_session_config_with_mode(
             &*self.profile,
             self.runtime.store(),
             tools.clone(),
             self.session_resumed,
+            self.runtime.prompt_clarification_mode(),
         );
         if cfg.instructions == self.last_synced_instructions {
             return;
@@ -568,7 +577,13 @@ impl OrchestratorHarness {
         }
 
         self.refresh_voice_config_from_store();
-        let reconnect_cfg = build_session_config(&*self.profile, self.runtime.store(), tools, true);
+        let reconnect_cfg = build_session_config_with_mode(
+            &*self.profile,
+            self.runtime.store(),
+            tools,
+            true,
+            self.runtime.prompt_clarification_mode(),
+        );
         self.cancel_all_in_flight_tools();
         if let Some(mut old) = self.session.take() {
             let _ = old.close().await;
@@ -636,7 +651,13 @@ impl OrchestratorHarness {
         }
 
         self.refresh_voice_config_from_store();
-        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
+        let cfg = build_session_config_with_mode(
+            &*self.profile,
+            self.runtime.store(),
+            tools.clone(),
+            true,
+            self.runtime.prompt_clarification_mode(),
+        );
         self.cancel_all_in_flight_tools();
         if let Some(mut old) = self.session.take() {
             let _ = old.close().await;

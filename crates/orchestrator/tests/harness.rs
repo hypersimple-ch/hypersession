@@ -2273,6 +2273,7 @@ fn setup_dispatch_harness(
     let mut env = HashMap::new();
     env.insert("SUMMARIZER_API_URL".into(), summarizer_url);
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     if let Some(key) = summarizer_key {
         env.insert("SUMMARIZER_API_KEY".into(), key.into());
     }
@@ -2810,6 +2811,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
     );
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_API_KEY".into(), "sk-create".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();
 
@@ -3200,6 +3202,7 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
     let mut env = HashMap::new();
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_API_KEY".into(), "sk-ans".into());
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
@@ -3481,6 +3484,7 @@ async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subse
     );
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_API_KEY".into(), "sk-nofocus".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();
 
@@ -3640,6 +3644,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_
     let mut env = HashMap::new();
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_API_KEY".into(), "sk-same-turn".into());
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
@@ -3853,6 +3858,7 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     );
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_API_KEY".into(), "sk-same-create".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();
 
@@ -4000,6 +4006,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     );
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_API_KEY".into(), "sk-clear".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();
 
@@ -4264,6 +4271,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     let mut env = HashMap::new();
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_API_KEY".into(), "sk-lifecycle".into());
     env.insert("VOICE_PROVIDER".into(), "gemini".into());
     let cfg = AppConfig::from_map(&env).unwrap();
@@ -4531,6 +4539,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     let mut env = HashMap::new();
     env.insert("SUMMARIZER_API_URL".into(), url);
     env.insert("SUMMARIZER_API_KEY".into(), "sk-interrupt-opt".into());
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();
 
@@ -5404,6 +5413,345 @@ async fn harness_deduplicates_repeated_dispatch_without_new_user_speech_and_allo
 }
 
 #[tokio::test]
+async fn harness_default_live_mode_bypasses_refiner_dispatches_verbatim_and_clears_watermark() {
+    use hypersession_core::PromptClarificationMode;
+
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body("SHOULD NOT BE CALLED"),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let tmp_repo = tempfile::tempdir().unwrap();
+    let projects_root = tmp_repo.path().join("projects");
+    init_temp_project_repo(&projects_root, "demo");
+    let repo_path = projects_root.join("demo");
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-unused".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().to_string(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(cfg.prompt_clarification_mode, PromptClarificationMode::Live);
+
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut agent = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    agent.repo_path = repo_path.clone();
+    store.upsert_agent(&agent).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. dispatch_to_agent in default live mode
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Raw noisy transcript that must NOT overwrite the drafted prompt.".into(),
+    });
+    let drafted_dispatch = "Add unit tests for retry backoff.";
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-live-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": drafted_dispatch }),
+    });
+    wait_for("live dispatch", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-live-1")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[0].message,
+        drafted_dispatch
+    );
+
+    // 2. Same dispatch again without new speech should deduplicate (proving watermark cleared).
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-live-dup".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": drafted_dispatch }),
+    });
+    wait_for("live dedup", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-live-dup")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().len(),
+        1,
+        "watermark must be cleared in live mode so repeat without new speech deduplicates"
+    );
+
+    // 3. call_skill with prompt in default live mode
+    backend.skills.lock().unwrap().push(hypersession_terminal::SkillEntry {
+        name: "review".into(),
+        slash_command: "/review".into(),
+        kind: hypersession_terminal::SkillKind::Skill,
+        source: hypersession_terminal::SkillSource::Global,
+        path: PathBuf::from("/tmp/skills/review/SKILL.md"),
+    });
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Noisy skill preamble.".into(),
+    });
+    let drafted_skill = "Focus on error handling.";
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-live-skill".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "review", "prompt": drafted_skill }),
+    });
+    wait_for("live call_skill", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-live-skill")
+    })
+    .await;
+    let slashes = backend.slash_dispatches.lock().unwrap().clone();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(slashes[0].agent_id, "w-nav");
+    assert_eq!(slashes[0].message, format!("/review {drafted_skill}"));
+
+    // 4. create_agent with inline prompt in default live mode
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u3".into()),
+        transcript: "Noisy create preamble.".into(),
+    });
+    let drafted_create = "Scaffold the CLI parser.";
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-live-create".into(),
+        name: "create_agent".into(),
+        arguments: json!({
+            "project": "demo",
+            "prompt": drafted_create,
+        }),
+    });
+    wait_for("live create_agent", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-live-create")
+    })
+    .await;
+    let spawned = backend.spawned.lock().unwrap().clone();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(
+        spawned[0].prompt.as_deref(),
+        Some(drafted_create)
+    );
+
+    assert!(
+        captured.lock().await.is_empty(),
+        "default live mode must make zero HTTP calls to backend TurnSummarizer"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn controller_save_settings_hot_reloads_prompt_clarification_mode_in_place() {
+    use hypersession_core::{FrontendCommand, PromptClarificationMode, RuntimeFrontend};
+    use hypersession_orchestrator::OrchestratorController;
+
+    let refined = "Refined by supervisor mock.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    cfg.summarizer_api_url = url;
+    cfg.summarizer_api_key = Some("sk-hot".into());
+    cfg.prompt_clarification_mode = PromptClarificationMode::Live;
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    store.save_settings(&cfg).unwrap();
+    let agent = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    store.upsert_agent(&agent).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime.clone(), registry.clone());
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+    assert!(
+        state.lock().unwrap().connect_calls[0]
+            .0
+            .instructions
+            .contains("(Live Mode)")
+    );
+
+    // Flip to supervisor mode via SaveSettings -> in-place update_session, no reconnect.
+    let mut sup_cfg = cfg.clone();
+    sup_cfg.prompt_clarification_mode = PromptClarificationMode::Supervisor;
+    controller
+        .execute(FrontendCommand::SaveSettings { config: sup_cfg })
+        .await
+        .unwrap();
+
+    wait_for("in-place update to supervisor mode", || {
+        state
+            .lock()
+            .unwrap()
+            .update_calls
+            .iter()
+            .any(|u| u.instructions.contains("(Supervisor Mode)"))
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().connect_calls.len(), 1);
+    assert_eq!(
+        runtime.prompt_clarification_mode(),
+        PromptClarificationMode::Supervisor
+    );
+
+    // Dispatch now enters backend refiner.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-sup".into()),
+        transcript: "Spoken task for supervisor.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sup-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "drafted" }),
+    });
+    wait_for("supervisor dispatch", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-sup-1")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, refined);
+
+    // End the model's post-tool turn so it is idle before the next live mode flip.
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Gemini,
+        response_id: Some("r-sup-1".to_string()),
+    });
+
+    // Flip back to live mode -> in-place update_session, no reconnect, zero new HTTP calls.
+    let mut live_cfg = cfg.clone();
+    live_cfg.prompt_clarification_mode = PromptClarificationMode::Live;
+    controller
+        .execute(FrontendCommand::SaveSettings { config: live_cfg })
+        .await
+        .unwrap();
+
+    wait_for("in-place update back to live mode", || {
+        state
+            .lock()
+            .unwrap()
+            .update_calls
+            .last()
+            .is_some_and(|u| u.instructions.contains("(Live Mode)"))
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().connect_calls.len(), 1);
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-live".into()),
+        transcript: "New noisy transcript.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-live-after".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Exact live prompt." }),
+    });
+    wait_for("live dispatch after flip", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-live-after")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "Exact live prompt."
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_preserves_it() {
     let dir = tempfile::tempdir().unwrap();
     let projects_root = dir.path().join("projects");
@@ -5430,6 +5778,7 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
         projects_root.to_string_lossy().into_owned(),
     );
     env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
     env.insert("SUMMARIZER_API_KEY".into(), "sk-focus-iso".into());
     env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
     let cfg = AppConfig::from_map(&env).unwrap();

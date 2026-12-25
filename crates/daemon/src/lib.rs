@@ -16,8 +16,8 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 use chrono::Utc;
 use hypersession_core::{
     Agent, AgentStatus, AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse,
-    DaemonStatus, OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store,
-    TurnSummarizer, VoiceState,
+    DaemonStatus, OrchestratorMessage, OrchestratorRole, ProjectResolveError,
+    PromptClarificationMode, Store, TurnSummarizer, VoiceState,
 };
 use hypersession_terminal::{
     AgentBackend, DiscoveredAgent, FocusTuiOutcome, GitError, TransportError, TuiFocusController,
@@ -111,6 +111,7 @@ pub struct DaemonRuntime {
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     voice_ui: Mutex<VoiceUiState>,
+    prompt_clarification_mode: Mutex<PromptClarificationMode>,
     tui_window: Mutex<Option<TuiWindowTarget>>,
     tui_focus: Mutex<Option<Arc<TuiFocusController>>>,
     shortcut_sync: Mutex<Option<ShortcutSyncHook>>,
@@ -153,6 +154,7 @@ impl DaemonRuntime {
             events: EventProcessor::new(summarizer),
             event_tx,
             voice_ui: Mutex::new(VoiceUiState::new(config.voice_provider)),
+            prompt_clarification_mode: Mutex::new(config.prompt_clarification_mode),
             tui_window: Mutex::new(None),
             tui_focus: Mutex::new(None),
             shortcut_sync: Mutex::new(None),
@@ -248,9 +250,26 @@ impl DaemonRuntime {
         self.events.summarizer()
     }
 
+    pub fn prompt_clarification_mode(&self) -> PromptClarificationMode {
+        *self
+            .prompt_clarification_mode
+            .lock()
+            .expect("prompt_clarification_mode mutex poisoned")
+    }
+
+    /// Updates the live prompt clarification mode without emitting a revision notification.
+    pub fn set_prompt_clarification_mode(&self, mode: PromptClarificationMode) {
+        *self
+            .prompt_clarification_mode
+            .lock()
+            .expect("prompt_clarification_mode mutex poisoned") = mode;
+    }
+
     /// Applies updated configuration values to the live `TurnSummarizer` and
-    /// notifies subscribers so attached orchestrators refresh settings immediately.
+    /// prompt clarification mode, then notifies subscribers so attached
+    /// orchestrators refresh settings immediately.
     pub fn apply_settings_config(&self, config: &AppConfig) {
+        self.set_prompt_clarification_mode(config.prompt_clarification_mode);
         self.events.summarizer().apply_config(config);
         self.notify_changed();
     }

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hypersession_core::{
-    AgentStatus, PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, TurnSummarizer,
+    AgentStatus, PromptClarificationMode, PromptDialogueTurn, PromptRefinementInput,
+    PromptRefinementMode, TurnSummarizer,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry, ToolTranscriptPolicy};
@@ -485,7 +486,9 @@ fn plan_tool_transcript(
             }
         }
         ToolTranscriptPolicy::Refine { mode, target_field } => {
-            if targets_other_active_agent {
+            if runtime.prompt_clarification_mode() == PromptClarificationMode::Live
+                || targets_other_active_agent
+            {
                 let (_, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::ClearOnly {
                     watermark,
@@ -503,6 +506,13 @@ fn plan_tool_transcript(
             }
         }
         ToolTranscriptPolicy::DeferredDispatch => {
+            if runtime.prompt_clarification_mode() == PromptClarificationMode::Live {
+                let (_, watermark) = transcript_buffer.snapshot();
+                return ToolTranscriptPlan::ClearOnly {
+                    watermark,
+                    clear_on_error: false,
+                };
+            }
             if defer_focus_check {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::DeferredDispatch {
