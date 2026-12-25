@@ -80,6 +80,7 @@ enum CtlAction {
     PttUp,
     PttToggle,
     ToggleVoice,
+    TogglePause,
     SwitchProvider,
     FocusTui,
 }
@@ -167,6 +168,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 CtlAction::PttUp => CtlRequest::PttUp,
                 CtlAction::PttToggle => CtlRequest::PttToggle,
                 CtlAction::ToggleVoice => CtlRequest::ToggleVoice,
+                CtlAction::TogglePause => CtlRequest::TogglePause,
                 CtlAction::SwitchProvider => CtlRequest::SwitchProvider {
                     provider: provider.map(Into::into),
                 },

@@ -79,8 +79,21 @@ impl RuntimeFrontend for FakeFrontend {
                         snap.status.voice_state = if snap.status.voice_enabled {
                             VoiceState::Standby
                         } else {
+                            snap.status.ptt_active = false;
                             VoiceState::Off
                         };
+                    }
+                    CtlRequest::TogglePause => {
+                        if snap.status.voice_enabled {
+                            snap.status.voice_enabled = false;
+                            snap.status.muted = true;
+                            snap.status.ptt_active = false;
+                            snap.status.voice_state = VoiceState::Off;
+                        } else {
+                            snap.status.voice_enabled = true;
+                            snap.status.muted = false;
+                            snap.status.voice_state = VoiceState::Standby;
+                        }
                     }
                     CtlRequest::SwitchProvider { provider } => {
                         snap.status.provider = provider.unwrap_or_else(|| snap.status.provider.other());
@@ -234,8 +247,9 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     assert!(rendered.contains("STANDBY"), "missing voice state:\n{rendered}");
     assert!(rendered.contains("elevenlabs"), "missing provider:\n{rendered}");
     assert!(rendered.contains("MIC:ON"), "missing mic indicator:\n{rendered}");
-    assert!(rendered.contains("PTT:OFF"), "missing ptt indicator:\n{rendered}");
     assert!(rendered.contains("AEC:ON"), "missing aec indicator:\n{rendered}");
+    assert!(rendered.contains("Space:pause"), "missing pause hint:\n{rendered}");
+    assert!(!rendered.contains("m:mic"), "unexpected m:mic hint:\n{rendered}");
     assert!(rendered.contains("A:1"), "missing agent count:\n{rendered}");
     assert!(rendered.contains("Q:1"), "missing attention count:\n{rendered}");
     assert!(rendered.contains("Agents"), "missing Agents pane");
@@ -256,7 +270,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     terminal
         .draw(|frame| render_snapshot(frame, &frontend.snapshot()))
         .unwrap();
-    assert!(buffer_text(&terminal).contains("MIC:MUTE"));
+    assert!(buffer_text(&terminal).contains("MIC:OFF"));
 
     let action = handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
     assert_eq!(
@@ -315,7 +329,7 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
-    assert!(buffer_text(&terminal).contains("OFF"));
+    assert!(buffer_text(&terminal).contains("PAUSED"));
     frontend
         .execute(FrontendCommand::Ctl {
             request: CtlRequest::ToggleVoice,
@@ -326,8 +340,47 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
-        KeyAction::PttSpace
+        KeyAction::Ctl(CtlRequest::TogglePause)
     );
+    frontend
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::TogglePause,
+        })
+        .await
+        .unwrap();
+    assert!(!frontend.snapshot().status.voice_enabled);
+    assert!(frontend.snapshot().status.muted);
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
+        .unwrap();
+    let paused_txt = buffer_text(&terminal);
+    assert!(
+        paused_txt.contains("PAUSED")
+            && paused_txt.contains("MIC:OFF")
+            && paused_txt.contains("Space:resume")
+            && !paused_txt.contains("m:mic"),
+        "{paused_txt}"
+    );
+
+    frontend
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::TogglePause,
+        })
+        .await
+        .unwrap();
+    assert!(frontend.snapshot().status.voice_enabled);
+    assert!(!frontend.snapshot().status.muted);
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
+        .unwrap();
+    let resumed_txt = buffer_text(&terminal);
+    assert!(
+        resumed_txt.contains("MIC:ON")
+            && resumed_txt.contains("Space:pause")
+            && !resumed_txt.contains("m:mic"),
+        "{resumed_txt}"
+    );
+
     frontend
         .execute(FrontendCommand::Ctl {
             request: CtlRequest::Mute,
@@ -344,7 +397,7 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
     let txt = buffer_text(&terminal);
-    assert!(txt.contains("MIC:MUTE") && txt.contains("PTT:ON"), "{txt}");
+    assert!(txt.contains("MIC:PTT"), "{txt}");
 
     let _ = rev_rx.borrow_and_update();
     assert_eq!(

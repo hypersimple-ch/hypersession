@@ -128,6 +128,37 @@ async fn ctl_server_handles_all_actions_and_agent_event_roundtrip() {
     assert!(st.voice_enabled);
     assert_eq!(st.voice_state, VoiceState::Standby);
 
+    // Toggle pause -> pauses voice, mutes mic, clears PTT
+    let CtlResponse::Ok {
+        message,
+        status: Some(st),
+    } = send_ctl_request(&sock, &CtlRequest::TogglePause)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ok");
+    };
+    assert_eq!(message.as_deref(), Some("paused"));
+    assert!(!st.voice_enabled);
+    assert!(st.muted);
+    assert!(!st.ptt_active);
+    assert_eq!(st.voice_state, VoiceState::Off);
+
+    // Toggle pause again -> resumes voice and unmutes mic
+    let CtlResponse::Ok {
+        message,
+        status: Some(st),
+    } = send_ctl_request(&sock, &CtlRequest::TogglePause)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ok");
+    };
+    assert_eq!(message.as_deref(), Some("resumed"));
+    assert!(st.voice_enabled);
+    assert!(!st.muted);
+    assert_eq!(st.voice_state, VoiceState::Standby);
+
     // Switch provider toggle & explicit
     let CtlResponse::Ok {
         status: Some(st), ..

@@ -77,8 +77,7 @@ hypersession install
 | `Enter` | Focus selected Agent (updates Focus in SQLite, clears its Attention item, invokes Kitty `focus-window`) |
 | `n` | Open Quick Spawn Agent modal (`Tab` switches Project/CLI/Prompt, `Space` on CLI toggles `omp`/`agy`, `Enter` spawns, `Esc` cancels) |
 | `a` | Acknowledge selected (or first) Attention Queue item |
-| `m` | Toggle microphone mute |
-| `Space` | Toggle Push-To-Talk while muted |
+| `Space` | Pause / resume everything (mutes mic and disconnects realtime voice; press again to unmute and resume) |
 | `v` | Toggle voice active / off |
 | `p` | Switch voice provider (`elevenlabs` → `openai` → `gemini`) |
 | `q` / `Ctrl+C` | Exit cleanly (removes control socket) |

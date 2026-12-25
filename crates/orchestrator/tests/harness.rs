@@ -5110,3 +5110,64 @@ async fn harness_cancels_pending_visual_focus_on_barge_in_disconnect_and_sleep()
         handle.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::ReconnectRequired);
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(20),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let gates = harness.gates().clone();
+    let ring = harness.playback_ring().clone();
+    let mut events = harness.subscribe_events();
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+    assert!(!gates.is_muted());
+
+    ring.push(&vec![0.1_f32; 48_000 / 10]);
+    assert!(ring.buffered_ms() > 0);
+
+    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    wait_for("paused close and mute", || {
+        state.lock().unwrap().close_count >= 1 && gates.is_muted()
+    })
+    .await;
+    assert_eq!(ring.buffered_ms(), 0);
+    assert_eq!(runtime.status().voice_state, VoiceState::Off);
+    assert!(!runtime.status().voice_enabled);
+    assert!(runtime.status().muted);
+
+    // Drain events prior to resume.
+    while events.try_recv().is_ok() {}
+
+    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    wait_for("resumed reconnect and unmute", || {
+        state.lock().unwrap().connect_calls.len() == 2 && !gates.is_muted()
+    })
+    .await;
+    assert!(
+        state.lock().unwrap().connect_calls[1].1,
+        "second connect after resume should set resumed=true"
+    );
+    assert!(runtime.status().voice_enabled);
+    assert!(!runtime.status().muted);
+
+    handle.shutdown().await;
+}

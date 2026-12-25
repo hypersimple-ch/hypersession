@@ -215,7 +215,6 @@ pub enum KeyAction {
     AcknowledgeAttention,
     ScrollLogUp,
     ScrollLogDown,
-    PttSpace,
     Ctl(CtlRequest),
     Quit,
 }
@@ -226,7 +225,7 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         | (KeyCode::Char('c'), KeyModifiers::CONTROL) => KeyAction::Quit,
         (KeyCode::Char('m'), KeyModifiers::NONE) => KeyAction::Ctl(CtlRequest::ToggleMute),
         (KeyCode::Char('v'), KeyModifiers::NONE) => KeyAction::Ctl(CtlRequest::ToggleVoice),
-        (KeyCode::Char(' '), KeyModifiers::NONE) => KeyAction::PttSpace,
+        (KeyCode::Char(' '), KeyModifiers::NONE) => KeyAction::Ctl(CtlRequest::TogglePause),
         (KeyCode::Char('p'), KeyModifiers::NONE) => {
             KeyAction::Ctl(CtlRequest::SwitchProvider { provider: None })
         }
@@ -451,15 +450,6 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                         + snapshot.streaming_messages.len();
                                     tui_state.scroll_log_down(total, rows);
                                 }
-                                KeyAction::PttSpace => {
-                                    if snapshot.status.muted || snapshot.status.ptt_active {
-                                        let _ = frontend
-                                            .execute(FrontendCommand::Ctl {
-                                                request: CtlRequest::PttToggle,
-                                            })
-                                            .await;
-                                    }
-                                }
                                 KeyAction::Ctl(req) => {
                                     let _ = frontend
                                         .execute(FrontendCommand::Ctl { request: req })
@@ -523,7 +513,7 @@ pub fn render_snapshot_with_state(
                     .saturating_add(chunks[3].height),
             ));
         render_settings_screen(frame, body[0], settings);
-        render_footer(frame, chunks[4], state);
+        render_footer(frame, chunks[4], snapshot, state);
         return;
     }
 
@@ -535,7 +525,7 @@ pub fn render_snapshot_with_state(
     render_agents_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
     render_orchestrator_pane(frame, chunks[3], snapshot, state);
-    render_footer(frame, chunks[4], state);
+    render_footer(frame, chunks[4], snapshot, state);
 
     if let Some(form) = &state.spawn_form {
         render_spawn_modal(frame, form);
@@ -679,7 +669,12 @@ fn render_context_window_bar(frame: &mut Frame<'_>, area: Rect, usage: Option<&C
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &FrontendSnapshot,
+    state: &TuiState,
+) {
     let line = if let Some(settings) = &state.settings {
         if settings.is_vocab_typing() {
             Line::from(vec![
@@ -753,6 +748,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
+        let space_desc = if snapshot.status.voice_enabled {
+            ":pause "
+        } else {
+            ":resume "
+        };
         Line::from(vec![
             hint_key(" j/k"),
             hint_desc(":select "),
@@ -764,12 +764,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             hint_desc(":ack "),
             hint_key("[/]"),
             hint_desc(":scroll "),
-            hint_key("m"),
-            hint_desc(":mute "),
             hint_key("Space"),
-            hint_desc(":PTT "),
-            hint_key("v"),
-            hint_desc(":voice "),
+            hint_desc(space_desc),
             hint_key("p"),
             hint_desc(":provider "),
             hint_key("s"),
@@ -860,20 +856,19 @@ fn render_spawn_modal(frame: &mut Frame<'_>, form: &SpawnForm) {
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnapshot) {
     let st = &snapshot.status;
     let (voice_dot, voice_label, voice_color) = match st.voice_state {
-        VoiceState::Off => ("○", "OFF", Color::DarkGray),
+        VoiceState::Off => ("⏸", "PAUSED", Color::Yellow),
         VoiceState::Standby => ("◐", "STANDBY", Color::Yellow),
         VoiceState::Listening => ("●", "LISTENING", Color::Green),
         VoiceState::Speaking => ("◉", "SPEAKING", Color::Cyan),
         VoiceState::Error => ("✗", "ERROR", Color::Red),
     };
 
-    let mic_text = if st.muted { "MIC:MUTE" } else { "MIC:ON" };
-    let mic_color = if st.muted { Color::Red } else { Color::Green };
-    let ptt_text = if st.ptt_active { "PTT:ON" } else { "PTT:OFF" };
-    let ptt_color = if st.ptt_active {
-        Color::Yellow
+    let (mic_text, mic_color) = if st.voice_enabled && st.muted && st.ptt_active {
+        ("MIC:PTT", Color::Yellow)
+    } else if !st.voice_enabled || st.muted {
+        ("MIC:OFF", Color::Red)
     } else {
-        Color::DarkGray
+        ("MIC:ON", Color::Green)
     };
     let aec_text = if st.aec_enabled { "AEC:ON" } else { "AEC:OFF" };
     let aec_color = if st.aec_enabled {
@@ -915,8 +910,6 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnaps
             mic_text,
             Style::default().fg(mic_color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
-        Span::styled(ptt_text, Style::default().fg(ptt_color)),
         Span::raw(" "),
         Span::styled(aec_text, Style::default().fg(aec_color)),
         sep(),
@@ -1172,8 +1165,13 @@ fn render_orchestrator_pane(
     let is_streaming = !snapshot.streaming_messages.is_empty();
     let total_messages = snapshot.messages.len() + snapshot.streaming_messages.len();
     let text: Vec<Line<'_>> = if total_messages == 0 {
+        let empty_hint = if !snapshot.status.voice_enabled {
+            "Paused (mic off, voice disconnected). Press Space to resume."
+        } else {
+            "No orchestrator messages yet. Speak to start, or press Space to pause."
+        };
         vec![Line::from(Span::styled(
-            "No orchestrator messages yet. Speak to wake, or press Space (PTT) / 'v' to connect.",
+            empty_hint,
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::ITALIC),
@@ -1290,7 +1288,14 @@ fn render_orchestrator_pane(
     let scroll_y = state.log_scroll.unwrap_or(max_scroll).min(max_scroll);
     let is_live = state.log_scroll.is_none() || scroll_y >= max_scroll;
 
-    let status_badge = if is_live && is_streaming {
+    let status_badge = if is_live && !snapshot.status.voice_enabled {
+        Span::styled(
+            " ⏸ PAUSED ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if is_live && is_streaming {
         Span::styled(
             " ◉ STREAMING ",
             Style::default()

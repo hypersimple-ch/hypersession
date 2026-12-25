@@ -508,6 +508,22 @@ impl DaemonRuntime {
                         .to_string(),
                     )
                 }
+                CtlRequest::TogglePause => {
+                    if st.voice_enabled {
+                        st.voice_enabled = false;
+                        st.muted = true;
+                        st.ptt_active = false;
+                        st.voice_state = VoiceState::Off;
+                        changed = true;
+                        Some("paused".to_string())
+                    } else {
+                        st.voice_enabled = true;
+                        st.muted = false;
+                        st.voice_state = VoiceState::Standby;
+                        changed = true;
+                        Some("resumed".to_string())
+                    }
+                }
                 CtlRequest::SwitchProvider { provider } => {
                     let next = provider.unwrap_or_else(|| st.provider.other());
                     st.provider = next;

@@ -659,6 +659,7 @@ pub enum CtlRequest {
     PttUp,
     PttToggle,
     ToggleVoice,
+    TogglePause,
     SwitchProvider {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<VoiceProvider>,

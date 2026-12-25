@@ -1036,6 +1036,7 @@ impl OrchestratorHarness {
     }
 
     async fn sleep(&mut self) {
+        self.playback_ring.flush();
         self.cancel_all_in_flight_tools();
         self.cancel_pending_visual_switches();
         if let Some(mut session) = self.session.take() {
