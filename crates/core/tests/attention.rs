@@ -17,6 +17,7 @@ fn seed_agent(store: &Store, id: &str, name: &str, pid: u32) {
             kitty_socket: Some("unix:/tmp/kitty-1".into()),
             kitty_window_id: Some(pid as u64),
             session_id: None,
+            session_name: None,
             transcript_path: None,
             repo_path: PathBuf::from("/tmp/repo"),
             worktree_path: None,

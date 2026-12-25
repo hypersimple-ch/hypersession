@@ -372,6 +372,7 @@ impl DaemonRuntime {
             kitty_socket: handle.kitty_socket,
             kitty_window_id: handle.kitty_window_id,
             session_id: handle.session_id,
+            session_name: None,
             transcript_path: handle.transcript_path,
             repo_path,
             worktree_path,

@@ -21,6 +21,7 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
         hypersession_agents_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-ctrl"),
         session_bridge_dir: PathBuf::from("/tmp/hypersession-nonexistent-22-ctrl-omp"),
         proc_root: PathBuf::from("/proc"),
+        agy_summaries_db_path: None,
     };
     let runtime = Arc::new(DaemonRuntime::with_transport(
         &config,
@@ -42,6 +43,7 @@ fn sample_agent(id: &str, name: &str) -> Agent {
         kitty_socket: None,
         kitty_window_id: None,
         session_id: None,
+        session_name: None,
         transcript_path: None,
         repo_path: PathBuf::from("/tmp/repo"),
         worktree_path: None,

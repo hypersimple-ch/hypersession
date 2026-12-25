@@ -95,6 +95,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             kitty_socket: None,
             kitty_window_id: None,
             session_id: None,
+            session_name: None,
             transcript_path: None,
             repo_path: PathBuf::from("/tmp/repo"),
             worktree_path: None,

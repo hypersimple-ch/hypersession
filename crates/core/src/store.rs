@@ -68,6 +68,7 @@ impl Store {
                 kitty_socket TEXT,
                 kitty_window_id INTEGER,
                 session_id TEXT,
+                session_name TEXT,
                 transcript_path TEXT,
                 repo_path TEXT NOT NULL,
                 worktree_path TEXT,
@@ -120,6 +121,22 @@ impl Store {
             );
             "#,
         )?;
+        // Idempotent migration for existing databases created before `session_name` existed.
+        let has_session_name = {
+            let mut stmt = conn.prepare("PRAGMA table_info(agents)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "session_name" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_session_name {
+            conn.execute("ALTER TABLE agents ADD COLUMN session_name TEXT", [])?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -142,16 +159,16 @@ impl Store {
             r#"
             INSERT INTO agents (
                 id, cli, name, adopted, pid, proc_start_time,
-                kitty_socket, kitty_window_id, session_id, transcript_path,
+                kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23
             )
             ON CONFLICT(id) DO UPDATE SET
                 cli = excluded.cli,
@@ -162,6 +179,7 @@ impl Store {
                 kitty_socket = excluded.kitty_socket,
                 kitty_window_id = excluded.kitty_window_id,
                 session_id = excluded.session_id,
+                session_name = excluded.session_name,
                 transcript_path = excluded.transcript_path,
                 repo_path = excluded.repo_path,
                 worktree_path = excluded.worktree_path,
@@ -185,6 +203,7 @@ impl Store {
                 agent.kitty_socket,
                 agent.kitty_window_id.map(|v| v as i64),
                 agent.session_id,
+                agent.session_name,
                 agent
                     .transcript_path
                     .as_ref()
@@ -226,7 +245,7 @@ impl Store {
             r#"
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
-                kitty_socket, kitty_window_id, session_id, transcript_path,
+                kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
@@ -246,7 +265,7 @@ impl Store {
             r#"
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
-                kitty_socket, kitty_window_id, session_id, transcript_path,
+                kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
@@ -257,7 +276,7 @@ impl Store {
             r#"
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
-                kitty_socket, kitty_window_id, session_id, transcript_path,
+                kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
                 repo_path, worktree_path, branch_name, model, status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
@@ -664,19 +683,20 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
     let kitty_socket: Option<String> = row.get(6)?;
     let kitty_window_id: Option<i64> = row.get(7)?;
     let session_id: Option<String> = row.get(8)?;
-    let transcript_path: Option<String> = row.get(9)?;
-    let repo_path: String = row.get(10)?;
-    let worktree_path: Option<String> = row.get(11)?;
-    let branch_name: Option<String> = row.get(12)?;
-    let model: Option<String> = row.get(13)?;
-    let status_raw: String = row.get(14)?;
-    let last_summary: Option<String> = row.get(15)?;
-    let needs_from_user: Option<String> = row.get(16)?;
-    let pending_json: Option<String> = row.get(17)?;
-    let last_turn_source_raw: Option<String> = row.get(18)?;
-    let last_cursor: Option<String> = row.get(19)?;
-    let created_at: String = row.get(20)?;
-    let updated_at: String = row.get(21)?;
+    let session_name: Option<String> = row.get(9)?;
+    let transcript_path: Option<String> = row.get(10)?;
+    let repo_path: String = row.get(11)?;
+    let worktree_path: Option<String> = row.get(12)?;
+    let branch_name: Option<String> = row.get(13)?;
+    let model: Option<String> = row.get(14)?;
+    let status_raw: String = row.get(15)?;
+    let last_summary: Option<String> = row.get(16)?;
+    let needs_from_user: Option<String> = row.get(17)?;
+    let pending_json: Option<String> = row.get(18)?;
+    let last_turn_source_raw: Option<String> = row.get(19)?;
+    let last_cursor: Option<String> = row.get(20)?;
+    let created_at: String = row.get(21)?;
+    let updated_at: String = row.get(22)?;
 
     let parse = || -> Result<Agent, StoreError> {
         let cli = AgentCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
@@ -708,6 +728,7 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
             kitty_socket,
             kitty_window_id: kitty_window_id.map(|v| v as u64),
             session_id,
+            session_name,
             transcript_path: transcript_path.map(PathBuf::from),
             repo_path: PathBuf::from(repo_path),
             worktree_path: worktree_path.map(PathBuf::from),

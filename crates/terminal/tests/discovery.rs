@@ -144,6 +144,7 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
         hypersession_agents_dir: hs_dir,
         session_bridge_dir: sb_dir.clone(),
         proc_root,
+        agy_summaries_db_path: None,
     };
 
     let discovered = discover_agents(&paths, &kitty_windows);
@@ -153,6 +154,7 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
     assert_eq!(omp.source, DescriptorSource::Hypersession);
     assert_eq!(omp.cli, AgentCli::Omp);
     assert_eq!(omp.name, "auth-agent");
+    assert_eq!(omp.session_name.as_deref(), Some("auth-agent"));
     assert_eq!(omp.status, AgentStatus::Running);
     assert_eq!(omp.kitty_focused, Some(true));
     assert_eq!(omp.ipc_socket, Some(PathBuf::from("/tmp/hypersession-omp-1001.sock")));
@@ -162,6 +164,7 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
     assert_eq!(agy.cli, AgentCli::Agy);
     assert_eq!(agy.name, "Fix invoice rounding");
     assert_eq!(agy.session_id.as_deref(), Some("conv-abc-123"));
+    assert_eq!(agy.session_name.as_deref(), Some("Fix invoice rounding"));
     assert_eq!(agy.status, AgentStatus::NeedsInput);
 
     // Confirm session-bridge files are completely untouched (strictly read-only).
@@ -170,4 +173,59 @@ fn discovery_guards_pid_reuse_prefers_hypersession_and_keeps_session_bridge_read
     assert_eq!(std::fs::read_to_string(sb_dir.join("1003.json")).unwrap(), sb_reused_content);
     assert!(sb_dir.join(".1002.lock").exists());
     assert!(sb_dir.join("1002.json.tmp").exists());
+}
+
+#[test]
+fn discovery_populates_agy_session_name_from_summaries_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs_dir = dir.path().join("hypersession-agents");
+    let sb_dir = dir.path().join("session-bridge");
+    let proc_root = dir.path().join("proc");
+    let db_path = dir.path().join("conversation_summaries.db");
+    std::fs::create_dir_all(&hs_dir).unwrap();
+    std::fs::create_dir_all(&sb_dir).unwrap();
+    std::fs::create_dir_all(&proc_root).unwrap();
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT
+        );
+        INSERT INTO conversation_summaries (conversation_id, title)
+            VALUES ('conv-live-1', 'TUI Agent Row Polish');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+
+    write_proc_entry(&proc_root, 2001, "agy", 'S', 4242);
+    std::fs::write(
+        hs_dir.join("2001.json"),
+        r#"{
+            "cli": "agy",
+            "pid": 2001,
+            "proc_start_time": 4242,
+            "session_id": "conv-live-1",
+            "cwd": "/tmp/my-app",
+            "state": "working"
+        }"#,
+    )
+    .unwrap();
+
+    let paths = DiscoveryPaths {
+        hypersession_agents_dir: hs_dir,
+        session_bridge_dir: sb_dir,
+        proc_root,
+        agy_summaries_db_path: Some(db_path),
+    };
+
+    let discovered = discover_agents(&paths, &[]);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].name, "my-app");
+    assert_eq!(
+        discovered[0].session_name.as_deref(),
+        Some("TUI Agent Row Polish")
+    );
 }

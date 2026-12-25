@@ -106,6 +106,7 @@ fn hook_updates_descriptor_filters_subagents_and_posts_to_daemon_or_offline() {
         start_pid: 501,
         socket_timeout: Duration::from_millis(50),
         kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
     };
 
     let pre_json = json!({
@@ -222,6 +223,7 @@ fn hook_parses_agy_protojson_tool_call_and_transcript_path() {
         start_pid: 701,
         socket_timeout: Duration::from_millis(200),
         kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
     };
 
     let pre_json = json!({
@@ -320,6 +322,7 @@ fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
         start_pid: 801,
         socket_timeout: Duration::from_millis(200),
         kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
     };
 
     let pre_json = json!({

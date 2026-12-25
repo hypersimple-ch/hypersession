@@ -24,6 +24,7 @@ pub struct DiscoveredAgent {
     pub kitty_window_id: Option<u64>,
     pub kitty_focused: Option<bool>,
     pub session_id: Option<String>,
+    pub session_name: Option<String>,
     pub status: AgentStatus,
     pub ipc_socket: Option<PathBuf>,
 }
@@ -33,6 +34,7 @@ pub struct DiscoveryPaths {
     pub hypersession_agents_dir: PathBuf,
     pub session_bridge_dir: PathBuf,
     pub proc_root: PathBuf,
+    pub agy_summaries_db_path: Option<PathBuf>,
 }
 
 impl DiscoveryPaths {
@@ -53,6 +55,7 @@ impl DiscoveryPaths {
             hypersession_agents_dir: state_base.join("hypersession").join("agents"),
             session_bridge_dir,
             proc_root: PathBuf::from("/proc"),
+            agy_summaries_db_path: crate::transcripts::default_agy_summaries_db_path(),
         }
     }
 }
@@ -108,9 +111,16 @@ fn map_descriptor_state(raw: Option<&str>) -> AgentStatus {
     }
 }
 
+fn clean_session_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .map(|s| s.trim_start_matches("✦ ").trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn default_agent_name(title: Option<&str>, cwd: &Path, cli: AgentCli, pid: u32) -> String {
-    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
-        return t.trim_start_matches("✦ ").trim().to_string();
+    if let Some(t) = clean_session_name(title) {
+        return t;
     }
     if let Some(base) = cwd.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
         return base.to_string();
@@ -209,6 +219,19 @@ pub fn discover_agents(
                 raw.kitty_window_id,
             );
             let name = default_agent_name(raw.title.as_deref(), &raw.cwd, raw.cli, raw.pid);
+            let session_name = if raw.cli == AgentCli::Agy {
+                raw.session_id
+                    .as_deref()
+                    .and_then(|id| {
+                        paths
+                            .agy_summaries_db_path
+                            .as_deref()
+                            .and_then(|db| crate::transcripts::lookup_agy_conversation_title(db, id))
+                    })
+                    .or_else(|| clean_session_name(raw.title.as_deref()))
+            } else {
+                clean_session_name(raw.title.as_deref())
+            };
             seen_pids.insert(raw.pid);
             results.push(DiscoveredAgent {
                 source: DescriptorSource::Hypersession,
@@ -221,6 +244,7 @@ pub fn discover_agents(
                 kitty_window_id: win.map(|w| w.window_id).or(raw.kitty_window_id),
                 kitty_focused: win.map(|w| w.is_focused),
                 session_id: raw.session_id,
+                session_name,
                 status: map_descriptor_state(raw.state.as_deref()),
                 ipc_socket: raw.ipc_socket,
             });
@@ -265,6 +289,18 @@ pub fn discover_agents(
                 .or(raw.session_name.as_deref());
             let name = default_agent_name(title, &raw.cwd, cli, raw.pid);
             let session_id = raw.agy_conversation_id.or(raw.session_id);
+            let session_name = clean_session_name(title).or_else(|| {
+                if cli == AgentCli::Agy {
+                    session_id.as_deref().and_then(|id| {
+                        paths
+                            .agy_summaries_db_path
+                            .as_deref()
+                            .and_then(|db| crate::transcripts::lookup_agy_conversation_title(db, id))
+                    })
+                } else {
+                    None
+                }
+            });
             seen_pids.insert(raw.pid);
             results.push(DiscoveredAgent {
                 source: DescriptorSource::SessionBridge,
@@ -277,6 +313,7 @@ pub fn discover_agents(
                 kitty_window_id: win.map(|w| w.window_id).or(raw.kitty_window_id),
                 kitty_focused: win.map(|w| w.is_focused),
                 session_id,
+                session_name,
                 status: map_descriptor_state(raw.state.as_deref()),
                 ipc_socket: None,
             });

@@ -30,6 +30,7 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
             kitty_focused: Some(false),
             ipc_socket: None,
             session_id: None,
+            session_name: None,
             status: AgentStatus::Running,
             source: DescriptorSource::Hypersession,
         },
@@ -44,6 +45,7 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
             kitty_focused: Some(true),
             ipc_socket: None,
             session_id: Some("conv-2".into()),
+            session_name: None,
             status: AgentStatus::NeedsInput,
             source: DescriptorSource::SessionBridge,
         },
@@ -244,6 +246,7 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
             kitty_focused: Some(false),
             ipc_socket: None,
             session_id: None,
+            session_name: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -258,6 +261,7 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
             kitty_focused: Some(true),
             ipc_socket: None,
             session_id: Some("conv-main".into()),
+            session_name: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::SessionBridge,
         },
@@ -325,6 +329,7 @@ async fn reconcile_does_not_readopt_archived_agent_still_tearing_down() {
         kitty_focused: Some(false),
         ipc_socket: None,
         session_id: None,
+        session_name: None,
         status: AgentStatus::Idle,
         source: DescriptorSource::SessionBridge,
     }];
@@ -337,4 +342,93 @@ async fn reconcile_does_not_readopt_archived_agent_still_tearing_down() {
     backend.discovered.lock().unwrap()[0].proc_start_time = Some(88888);
     let rep2 = runtime.reconcile_agents().await.unwrap();
     assert_eq!(rep2.adopted.len(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_updates_session_name_on_spawned_and_adopted_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
+
+    let mut spawned = support::sample_agent("agy-spawned", AgentCli::Agy, 3001);
+    spawned.name = "Milou".into();
+    spawned.adopted = false;
+    spawned.proc_start_time = Some(10101);
+    store.upsert_agent(&spawned).unwrap();
+
+    *backend.discovered.lock().unwrap() = vec![
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
+            pid: 3001,
+            proc_start_time: Some(10101),
+            name: "my-repo".into(),
+            cwd: PathBuf::from("/tmp/repo"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: Some("conv-3001".into()),
+            session_name: Some("Refactor TUI".into()),
+            status: AgentStatus::Running,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 3002,
+            proc_start_time: Some(20202),
+            name: "Initial Title".into(),
+            cwd: PathBuf::from("/tmp/other"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            kitty_focused: None,
+            ipc_socket: None,
+            session_id: Some("sess-3002".into()),
+            session_name: Some("Initial Title".into()),
+            status: AgentStatus::Idle,
+            source: DescriptorSource::Hypersession,
+        },
+    ];
+
+    let rep1 = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep1.updated, vec!["agy-spawned".to_string()]);
+    assert_eq!(rep1.adopted.len(), 1);
+
+    let spawned_after = store.get_agent("agy-spawned").unwrap().unwrap();
+    assert_eq!(spawned_after.name, "Milou", "spawned agent name must be preserved");
+    assert_eq!(
+        spawned_after.session_name.as_deref(),
+        Some("Refactor TUI")
+    );
+
+    let adopted_id = rep1.adopted[0].clone();
+    let adopted_after = store.get_agent(&adopted_id).unwrap().unwrap();
+    assert_eq!(adopted_after.session_name.as_deref(), Some("Initial Title"));
+
+    // Subsequent rename updates session_name on both agents.
+    {
+        let mut list = backend.discovered.lock().unwrap();
+        list[0].session_name = Some("Refactor TUI v2".into());
+        list[1].session_name = Some("Renamed Session".into());
+    }
+    runtime.reconcile_agents().await.unwrap();
+
+    assert_eq!(
+        store.get_agent("agy-spawned").unwrap().unwrap().session_name.as_deref(),
+        Some("Refactor TUI v2")
+    );
+    assert_eq!(
+        store.get_agent(&adopted_id).unwrap().unwrap().session_name.as_deref(),
+        Some("Renamed Session")
+    );
 }

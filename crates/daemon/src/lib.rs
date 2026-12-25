@@ -515,6 +515,10 @@ impl DaemonRuntime {
                     next.session_id = item.session_id.clone();
                     dirty = true;
                 }
+                if item.session_name.is_some() && next.session_name != item.session_name {
+                    next.session_name = item.session_name.clone();
+                    dirty = true;
+                }
                 if next.proc_start_time.is_none() && item.proc_start_time.is_some() {
                     next.proc_start_time = item.proc_start_time;
                     dirty = true;
@@ -551,6 +555,7 @@ impl DaemonRuntime {
                     kitty_socket: item.kitty_socket.clone(),
                     kitty_window_id: item.kitty_window_id,
                     session_id: item.session_id.clone(),
+                    session_name: item.session_name.clone(),
                     transcript_path: None,
                     repo_path,
                     worktree_path,
