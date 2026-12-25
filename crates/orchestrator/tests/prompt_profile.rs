@@ -473,3 +473,48 @@ fn build_session_config_populates_up_to_five_existing_recent_projects_deduped_an
     assert!(!cfg.instructions.contains("deleted-repo"));
     assert!(!cfg.instructions.contains("delta"));
 }
+
+#[test]
+fn build_session_config_does_not_starve_when_many_recent_projects_were_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+
+    let mut valid = Vec::new();
+    for name in ["p1", "p2", "p3", "p4", "p5"] {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        valid.push((name, dir));
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    // 5 older valid projects.
+    for (idx, (name, dir)) in valid.iter().enumerate() {
+        let mut agent = sample_agent(name, name, AgentStatus::Archived, None);
+        agent.pid = 200 + idx as u32;
+        agent.repo_path = dir.clone();
+        let ts = format!("2026-12-24T01:{idx:02}:00Z");
+        agent.created_at = ts.clone();
+        agent.updated_at = ts;
+        store.upsert_agent(&agent).unwrap();
+    }
+    // 25 newer deleted projects (> 4 * MAX_RECENT_PROJECTS).
+    for idx in 0..25 {
+        let id = format!("gone-{idx:02}");
+        let mut agent = sample_agent(&id, &id, AgentStatus::Archived, None);
+        agent.pid = 500 + idx as u32;
+        agent.repo_path = base.join(&id);
+        let ts = format!("2026-12-24T02:{idx:02}:00Z");
+        agent.created_at = ts.clone();
+        agent.updated_at = ts;
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    let cfg = build_session_config(&UltraBriefBilingualProfile, &store, vec![], false);
+    assert!(
+        cfg.instructions.contains(
+            "Recent projects (partial list, last 5 used; other projects still exist and can be passed directly to `create_agent` or discovered via `list_projects`): p5, p4, p3, p2, p1"
+        ),
+        "unexpected instructions:\n{}",
+        cfg.instructions
+    );
+}

@@ -1,4 +1,46 @@
-use hypersession_core::projects::{ProjectResolveError, discover_projects, project_name, resolve_project};
+use hypersession_core::projects::{
+    ProjectResolveError, discover_projects, project_name, resolve_project,
+    resolve_recent_project_names,
+};
+
+#[test]
+fn resolve_recent_project_names_filters_missing_dedups_and_caps() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+
+    let hs_main = base.join("hypersession").join("hypersession-main");
+    let gaia_lower = base.join("gaia");
+    let gaia_upper = base.join("Gaia");
+    let alpha = base.join("alpha");
+    let beta = base.join("beta");
+    for d in [&hs_main, &gaia_lower, &gaia_upper, &alpha, &beta] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let missing = base.join("deleted");
+
+    let input = vec![
+        missing,
+        hs_main.clone(),
+        gaia_lower,
+        hs_main,
+        gaia_upper,
+        alpha,
+        beta,
+    ];
+
+    assert_eq!(
+        resolve_recent_project_names(&input, 0),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        resolve_recent_project_names(&input, 3),
+        vec!["hypersession", "gaia", "alpha"]
+    );
+    assert_eq!(
+        resolve_recent_project_names(&input, 10),
+        vec!["hypersession", "gaia", "alpha", "beta"]
+    );
+}
 
 #[test]
 fn project_name_handles_sibling_main_layout_and_regular_dirs() {

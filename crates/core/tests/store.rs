@@ -495,8 +495,11 @@ fn store_persists_orchestrator_history_summary_cursor_and_messages_since() {
 fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
     let store = Store::open_in_memory().unwrap();
 
-    // Limit 0 returns empty immediately.
-    assert_eq!(store.list_recent_project_paths(0).unwrap(), Vec::<PathBuf>::new());
+    // Limit Some(0) returns empty immediately.
+    assert_eq!(
+        store.list_recent_project_paths(Some(0)).unwrap(),
+        Vec::<PathBuf>::new()
+    );
 
     let mut a1 = sample_agent("a1", AgentCli::Agy, 101, Some(1));
     a1.repo_path = PathBuf::from("/tmp/proj-alpha");
@@ -533,9 +536,12 @@ fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
         store.upsert_agent(a).unwrap();
     }
 
-    assert_eq!(store.list_recent_project_paths(0).unwrap(), Vec::<PathBuf>::new());
     assert_eq!(
-        store.list_recent_project_paths(10).unwrap(),
+        store.list_recent_project_paths(Some(0)).unwrap(),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        store.list_recent_project_paths(None).unwrap(),
         vec![
             PathBuf::from("/tmp/proj-gamma"),
             PathBuf::from("/tmp/proj-alpha"),
@@ -543,7 +549,15 @@ fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
         ]
     );
     assert_eq!(
-        store.list_recent_project_paths(2).unwrap(),
+        store.list_recent_project_paths(Some(10)).unwrap(),
+        vec![
+            PathBuf::from("/tmp/proj-gamma"),
+            PathBuf::from("/tmp/proj-alpha"),
+            PathBuf::from("/tmp/proj-beta"),
+        ]
+    );
+    assert_eq!(
+        store.list_recent_project_paths(Some(2)).unwrap(),
         vec![
             PathBuf::from("/tmp/proj-gamma"),
             PathBuf::from("/tmp/proj-alpha"),

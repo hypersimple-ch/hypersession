@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod config;
 pub mod frontend;
+pub mod logging;
 pub mod projects;
 pub mod store;
 pub mod summarizer;
@@ -18,9 +19,10 @@ pub use frontend::{
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,
     StreamingMessage, ToolSummary,
 };
+pub use logging::{MAX_LOG_FILE_BYTES, RotatingLogFile};
 pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
-    project_name, resolve_project,
+    project_name, resolve_project, resolve_recent_project_names,
 };
 pub use store::{Store, StoreError};
 pub use summarizer::{

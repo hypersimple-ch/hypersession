@@ -1,8 +1,6 @@
-use std::collections::HashSet;
-
 use hypersession_core::{
     AttentionItem, OrchestratorMessage, OrchestratorRole, Store, StoreError, ToolSpec,
-    TurnSummarizer, Agent, AgentStatus, project_name,
+    TurnSummarizer, Agent, AgentStatus, resolve_recent_project_names,
 };
 use hypersession_voice::SessionConfig;
 
@@ -366,40 +364,6 @@ pub async fn compact_orchestrator_history(
     Ok(true)
 }
 
-fn resolve_recent_projects(store: &Store, limit: usize) -> Vec<String> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let paths = store
-        .list_recent_project_paths(limit.saturating_mul(4))
-        .unwrap_or_default();
-    let mut seen_paths = HashSet::new();
-    let mut seen_names = HashSet::new();
-    let mut names = Vec::with_capacity(limit);
-    for path in paths {
-        if !path.is_dir() {
-            continue;
-        }
-        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-        if !seen_paths.insert(canonical.clone()) {
-            continue;
-        }
-        let name = project_name(&canonical);
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !seen_names.insert(trimmed.to_lowercase()) {
-            continue;
-        }
-        names.push(trimmed.to_string());
-        if names.len() >= limit {
-            break;
-        }
-    }
-    names
-}
-
 /// Builds a provider-neutral `SessionConfig` by reading live Agents, Focus,
 /// Attention Queue, rolling history summary, and post-cursor recent conversation history
 /// from `store`.
@@ -421,7 +385,10 @@ pub fn build_session_config(
         .unwrap_or_default();
     let history_text =
         format_conversation_history_with_agents(&messages, DEFAULT_HISTORY_CHAR_BUDGET, &agents);
-    let recent_projects = resolve_recent_projects(store, MAX_RECENT_PROJECTS);
+    let recent_projects = store
+        .list_recent_project_paths(None)
+        .map(|paths| resolve_recent_project_names(&paths, MAX_RECENT_PROJECTS))
+        .unwrap_or_default();
 
     let ctx = PromptContext {
         agents,

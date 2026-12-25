@@ -1,16 +1,15 @@
-mod logging;
-
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, RuntimeFrontend, Store, VoiceProvider, default_db_path,
-    default_socket_path, legacy_dotenv_paths, log_path_for_db,
+    AppConfig, CtlRequest, CtlResponse, MAX_LOG_FILE_BYTES, RotatingLogFile, RuntimeFrontend,
+    Store, VoiceProvider, default_db_path, default_socket_path, legacy_dotenv_paths,
+    log_path_for_db,
 };
 use hypersession_daemon::{
     DaemonRuntime, RECONCILE_INTERVAL, send_ctl_request, start_ctl_server,
@@ -133,6 +132,17 @@ fn default_env_filter() -> tracing_subscriber::EnvFilter {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
 }
 
+fn init_tui_file_logging(log_path: &Path, env_filter: tracing_subscriber::EnvFilter) {
+    let Ok(writer) = RotatingLogFile::open(log_path, MAX_LOG_FILE_BYTES) else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_ansi(false)
+        .with_writer(Mutex::new(writer))
+        .try_init();
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     if cli.headless || cli.command.is_some() {
         tracing_subscriber::fmt()
@@ -192,7 +202,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             });
             if !cli.headless {
                 let log_path = log_path_for_db(&db_path);
-                logging::init_tui_file_logging(&log_path, default_env_filter());
+                init_tui_file_logging(&log_path, default_env_filter());
             }
             run_daemon(db_path, socket_path, cli.headless).await
         }

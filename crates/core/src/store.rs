@@ -275,13 +275,15 @@ impl Store {
         Ok(out)
     }
 
-    /// Returns up to `limit` distinct non-empty `repo_path` values from the `agents`
-    /// table (including archived Agents), ordered by most recent `updated_at` descending.
-    pub fn list_recent_project_paths(&self, limit: usize) -> Result<Vec<PathBuf>, StoreError> {
-        if limit == 0 {
+    /// Returns distinct non-empty `repo_path` values from the `agents` table
+    /// (including archived Agents), ordered by most recent `updated_at` descending.
+    /// Pass `None` to return all distinct paths, or `Some(n)` to cap the result.
+    pub fn list_recent_project_paths(&self, limit: Option<usize>) -> Result<Vec<PathBuf>, StoreError> {
+        if limit == Some(0) {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql_limit = limit.map(|n| n as i64).unwrap_or(-1);
         let mut stmt = conn.prepare(
             r#"
             SELECT repo_path
@@ -292,7 +294,7 @@ impl Store {
             LIMIT ?1
             "#,
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![sql_limit], |row| row.get::<_, String>(0))?;
         let mut paths = Vec::new();
         for row in rows {
             paths.push(PathBuf::from(row?));

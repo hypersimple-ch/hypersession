@@ -71,6 +71,40 @@ pub fn project_name(path: &Path) -> String {
     dir_name
 }
 
+/// Resolves up to `limit` distinct, currently existing project names from
+/// `repo_paths` (preserving input recency order), skipping missing directories
+/// and deduplicating by canonical path and case-insensitive project name.
+pub fn resolve_recent_project_names(repo_paths: &[PathBuf], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen_paths = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut names = Vec::with_capacity(limit);
+    for path in repo_paths {
+        if !path.is_dir() {
+            continue;
+        }
+        let canonical = canonical_or_raw(path);
+        if !seen_paths.insert(canonical.clone()) {
+            continue;
+        }
+        let name = project_name(&canonical);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !seen_names.insert(trimmed.to_lowercase()) {
+            continue;
+        }
+        names.push(trimmed.to_string());
+        if names.len() >= limit {
+            break;
+        }
+    }
+    names
+}
+
 /// Scans configured `roots` up to `max_depth` for local git repositories,
 /// skipping hidden directories and common dependency/build caches.
 pub fn discover_projects(roots: &[PathBuf], max_depth: usize) -> Vec<DiscoveredProject> {
