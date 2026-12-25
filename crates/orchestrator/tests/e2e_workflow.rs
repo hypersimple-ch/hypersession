@@ -474,7 +474,6 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         "create_agent",
         json!({
             "project": "core-app",
-            "name": "agent-one",
             "provider": "omp",
             "useWorktree": false,
             "prompt": "Fix test",
@@ -484,6 +483,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
     let w1_out = wait_for_tool_output(&backend.capture, "c3").await;
     assert_eq!(w1_out["ok"], true, "{w1_out}");
     let w1_id = w1_out["agent"]["id"].as_str().unwrap().to_string();
+    let w1_name = w1_out["agent"]["name"].as_str().unwrap().to_string();
 
     call_tool(&backend, "c4", "list_agents", json!({}));
     let lw = wait_for_tool_output(&backend.capture, "c4").await;
@@ -493,7 +493,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         &backend,
         "c5",
         "dispatch_to_agent",
-        json!({ "agent": "agent-one", "message": "check lib.rs", "mode": "steer" }),
+        json!({ "agent": &w1_name, "message": "check lib.rs", "mode": "steer" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c5").await["ok"],
@@ -515,7 +515,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         &backend,
         "c8",
         "control_agent_cli",
-        json!({ "agent": "agent-one", "action": "set_model", "value": "anthropic/claude-opus-5-5" }),
+        json!({ "agent": &w1_name, "action": "set_model", "value": "anthropic/claude-opus-5-5" }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c8").await["ok"],
@@ -547,7 +547,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         &backend,
         "c9",
         "dispatch_to_agent",
-        json!({ "agent": "agent-one", "message": "Yes", "option": 1 }),
+        json!({ "agent": &w1_name, "message": "Yes", "option": 1 }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c9").await["ok"],
@@ -606,7 +606,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         &backend,
         "c12",
         "cancel_agent",
-        json!({ "agent": "agent-one" }),
+        json!({ "agent": &w1_name }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c12").await["ok"],
@@ -677,12 +677,12 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
         .await
         .unwrap();
-    wait_for_ws_predicate(&backend.capture, "session.update with agent-one", |msgs| {
+    wait_for_ws_predicate(&backend.capture, "session.update with w1_name", |msgs| {
         msgs[before_lifecycle..].iter().any(|m| {
             m["type"] == "session.update"
                 && m["session"]["instructions"].as_str().is_some_and(|t| {
                     t.contains("Active Agents:")
-                        && t.contains("agent-one")
+                        && t.contains(&w1_name)
                         && !t.contains("Pending Attention Queue:")
                 })
         })
@@ -753,7 +753,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         &backend,
         "c13",
         "archive_agent",
-        json!({ "agent": "agent-one", "force": false }),
+        json!({ "agent": &w1_name, "force": false }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c13").await["agent"]["status"],

@@ -40,12 +40,11 @@ impl Tool for CreateAgentTool {
         ToolSpec {
             name: "create_agent".to_string(),
             group: GROUP_AGENTS_LIFECYCLE.to_string(),
-            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn using configured SQLite defaults (never ask for a model or task first). Call immediately as soon as a project (plus any optional model, provider, branch, or name) is known, omitting prompt for an idle Agent so its terminal surface opens and receives Focus right away; include prompt only when a task is given in the same utterance. Returns the created Agent and resolved baseBranch.".to_string(),
+            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name, and spawn using configured SQLite defaults (never ask for a model or task first). Call immediately as soon as a project (plus any optional model, provider, or branch) is known, omitting prompt for an idle Agent so its terminal surface opens and receives Focus right away; include prompt only when a task is given in the same utterance. Returns the created Agent and resolved baseBranch.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Project name or path." },
-                    "name": { "type": "string", "description": "Optional Agent display name (auto-assigned if omitted)." },
                     "model": { "type": "string", "description": "Optional model identifier override (defaults to configured SQLite default)." },
                     "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
                     "prompt": { "type": "string", "description": "Optional full, faithful initial task prompt when the user states a task in the same utterance. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity. Omit by default to spawn an idle Agent immediately." },
@@ -86,7 +85,7 @@ impl Tool for CreateAgentTool {
         let params = CreateAgentParams {
             project: project.to_string(),
             cli,
-            name: opt_str(&args, "name").map(str::to_string),
+            name: None,
             model: opt_str(&args, "model").map(str::to_string),
             prompt: opt_str(&args, "prompt").map(str::to_string),
             use_worktree: args.get("useWorktree").and_then(Value::as_bool),
