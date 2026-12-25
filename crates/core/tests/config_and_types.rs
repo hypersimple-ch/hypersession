@@ -94,6 +94,9 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.summarizer_model, "gpt-4.1-mini");
     assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
     assert_eq!(cfg.default_worker_model, None);
+    assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
+    assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
 
     let expected_fallback = PathBuf::from(format!(
         "/tmp/hypersession-{}.sock",
@@ -228,6 +231,21 @@ fn config_falls_back_to_provider_with_api_key() {
         google_cfg.gemini_custom_vocabulary,
         vec!["Kubernetes", "PostgreSQL", "FastAPI"]
     );
+
+    // Explicit empty GEMINI_THINKING_LEVEL clears the default "low" to None.
+    let mut cleared_env = HashMap::new();
+    cleared_env.insert("GEMINI_THINKING_LEVEL".into(), "".into());
+    cleared_env.insert("GEMINI_COMPRESSION_TRIGGER_TOKENS".into(), "0".into());
+    cleared_env.insert("GEMINI_COMPRESSION_TARGET_TOKENS".into(), "4000".into());
+    let cleared_cfg = AppConfig::from_map(&cleared_env).unwrap();
+    assert_eq!(cleared_cfg.gemini_thinking_level, None);
+    assert_eq!(cleared_cfg.gemini_compression_trigger_tokens, 0);
+    assert_eq!(cleared_cfg.gemini_compression_target_tokens, 4_000);
+
+    // Invalid compression numbers fail cleanly.
+    let mut bad_env = HashMap::new();
+    bad_env.insert("GEMINI_COMPRESSION_TRIGGER_TOKENS".into(), "nope".into());
+    assert!(AppConfig::from_map(&bad_env).is_err());
 
     assert_eq!(VoiceProvider::Elevenlabs.other(), VoiceProvider::Openai);
     assert_eq!(VoiceProvider::Openai.other(), VoiceProvider::Gemini);

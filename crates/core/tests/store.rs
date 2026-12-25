@@ -221,6 +221,8 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
         gemini_language: Some("fr-FR".into()),
         gemini_thinking_level: Some("medium".into()),
         gemini_custom_vocabulary: vec!["Kubernetes".into(), "PostgreSQL".into()],
+        gemini_compression_trigger_tokens: 16_000,
+        gemini_compression_target_tokens: 8_000,
         gemini_api_base_url: "https://custom.googleapis.com".into(),
         summarizer_api_url: "https://sum.example/v1/chat/completions".into(),
         summarizer_api_key: Some("sum-key".into()),
@@ -373,6 +375,9 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     );
     assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
     assert_eq!(cfg.default_worker_model, None);
+    assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
+    assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
 }
 
 #[test]
