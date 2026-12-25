@@ -463,10 +463,10 @@ impl DaemonRuntime {
         };
 
         self.store.upsert_agent(&agent)?;
+        crate::events::sync_attention_for_agent_status(&self.store, &agent)?;
 
         if params.focus {
             self.store.set_focus(Some(&agent.id))?;
-            let _ = self.store.remove_attention_for_agent(&agent.id)?;
             self.backend.present_agent(&agent).await?;
         }
 

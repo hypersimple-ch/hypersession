@@ -68,6 +68,7 @@ pub enum AttentionReason {
     Completed,
     NeedsInput,
     Failed,
+    Idle,
 }
 
 impl AttentionReason {
@@ -76,6 +77,7 @@ impl AttentionReason {
             Self::Completed => "completed",
             Self::NeedsInput => "needs_input",
             Self::Failed => "failed",
+            Self::Idle => "idle",
         }
     }
 
@@ -84,6 +86,7 @@ impl AttentionReason {
             "completed" => Some(Self::Completed),
             "needs_input" => Some(Self::NeedsInput),
             "failed" => Some(Self::Failed),
+            "idle" => Some(Self::Idle),
             _ => None,
         }
     }

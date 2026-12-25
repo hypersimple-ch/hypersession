@@ -95,13 +95,22 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
 
     runtime.switch_focus(&w1.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
-    assert!(store.list_attention().unwrap().is_empty());
+    // Under state-derived Attention Queue membership, switch_focus keeps queued Agents in the queue,
+    // and adopted non-Running w2 is also present.
+    let queued_ids: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert!(queued_ids.contains(&w1.id));
+    assert!(queued_ids.contains(&w2.id));
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec![w1.id.clone()]
     );
 
-    // Reconcile reports w2 dead -> w2 archived; Focus stays on w1.
+    // Reconcile reports w2 dead -> w2 archived and removed from Attention Queue; Focus stays on w1.
     backend.discovered.lock().unwrap().retain(|d| d.pid != 2002);
     *backend.dead_agent_ids.lock().unwrap() = vec![w2.id.clone()];
     let rep2 = runtime.reconcile_agents().await.unwrap();
@@ -111,6 +120,14 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
         AgentStatus::Archived
     );
     assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1.id.as_str()));
+    let remaining_ids: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert!(!remaining_ids.contains(&w2.id));
+    assert!(remaining_ids.contains(&w1.id));
 }
 
 #[tokio::test]
@@ -152,10 +169,10 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
         })
         .unwrap();
 
-    // switch_focus persists Focus, clears Attention Queue, notifies subscribers, calls present_agent.
+    // switch_focus persists Focus, KEEPS Attention Queue item, notifies subscribers, calls present_agent.
     runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
-    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]
@@ -187,10 +204,10 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     assert_eq!(store.list_attention().unwrap().len(), 1);
     assert!(backend.presented_agent_ids.lock().unwrap().is_empty());
 
-    // After confirmation, switch_focus shifts Focus, clears the queue, and presents the agent.
+    // After confirmation, switch_focus shifts Focus, keeps the queue item, and presents the agent.
     runtime.switch_focus(&agent.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
-    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     assert_eq!(
         *backend.presented_agent_ids.lock().unwrap(),
         vec!["headless-1".to_string()]

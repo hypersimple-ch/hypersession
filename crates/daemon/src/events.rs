@@ -214,6 +214,7 @@ impl DaemonRuntime {
                 }
                 agent.updated_at = now;
                 self.store.upsert_agent(&agent)?;
+                sync_attention_for_agent_status(&self.store, &agent)?;
                 self.notify_changed();
                 Ok(None)
             }
@@ -230,6 +231,7 @@ impl DaemonRuntime {
                 }
                 agent.updated_at = now;
                 self.store.upsert_agent(&agent)?;
+                let _ = self.store.remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
                 Ok(None)
             }
@@ -337,6 +339,14 @@ impl DaemonRuntime {
                     && resolved_kitty_focused == Some(true)
                     && summary.status == AttentionReason::Completed;
 
+                let item = enqueue_attention(
+                    &self.store,
+                    &agent,
+                    summary.status,
+                    &summary.summary,
+                    summary.needs_from_user.clone(),
+                )?;
+
                 let ev = if is_silent_keyboard_completion {
                     let text = format_silent_context_sync(
                         &agent.name,
@@ -359,13 +369,6 @@ impl DaemonRuntime {
                         text,
                     }
                 } else {
-                    let item = enqueue_attention(
-                        &self.store,
-                        &agent,
-                        summary.status,
-                        &summary.summary,
-                        summary.needs_from_user.clone(),
-                    )?;
                     RuntimeEvent::AttentionEnqueued { item }
                 };
 
@@ -540,7 +543,7 @@ fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &
     }
 }
 
-fn enqueue_attention(
+pub(crate) fn enqueue_attention(
     store: &hypersession_core::Store,
     agent: &Agent,
     reason: AttentionReason,
@@ -560,6 +563,44 @@ fn enqueue_attention(
     };
     store.upsert_attention(&item)?;
     Ok(item)
+}
+
+/// Ensures Attention Queue membership strictly matches `agent.status`:
+/// - `Running` / `Archived`: removes any existing queue item.
+/// - `NeedsInput` / `Failed` / `Completed` / `Idle`: ensures a queue item exists
+///   with the matching urgency reason (preserving `created_at` when staying in the same tier).
+pub(crate) fn sync_attention_for_agent_status(
+    store: &hypersession_core::Store,
+    agent: &Agent,
+) -> Result<Option<AttentionItem>, DaemonError> {
+    let reason = match agent.status {
+        AgentStatus::Running | AgentStatus::Archived => {
+            let _ = store.remove_attention_for_agent(&agent.id)?;
+            return Ok(None);
+        }
+        AgentStatus::NeedsInput => AttentionReason::NeedsInput,
+        AgentStatus::Failed => AttentionReason::Failed,
+        AgentStatus::Completed => AttentionReason::Completed,
+        AgentStatus::Idle => AttentionReason::Idle,
+    };
+    let summary = agent
+        .last_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| match reason {
+            AttentionReason::NeedsInput => {
+                format!("{} needs input to proceed.", agent.name)
+            }
+            AttentionReason::Failed => format!("{} failed its turn.", agent.name),
+            AttentionReason::Completed => format!("{} completed its turn.", agent.name),
+            AttentionReason::Idle => {
+                format!("{} is idle and ready for instructions.", agent.name)
+            }
+        });
+    let item = enqueue_attention(store, agent, reason, &summary, agent.needs_from_user.clone())?;
+    Ok(Some(item))
 }
 
 pub fn pending_question_text(q: &PendingQuestion) -> String {
