@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 
 use hypersession_core::{
-    Agent, AgentCli, AgentStatus, OrchestratorMessage, OrchestratorRole, Store, ToolSpec,
-    TurnSummarizer, VoiceProvider,
+    Agent, AgentCli, AgentStatus, AppConfig, OrchestratorMessage, OrchestratorRole,
+    PromptClarificationMode, Store, ToolSpec, TurnSummarizer, VoiceProvider,
 };
 use hypersession_orchestrator::{
     COMPACT_KEEP_RECENT_ENTRIES, COMPACT_MIN_UNCOMPACTED_ENTRIES, PromptContext, PromptProfile,
-    UltraBriefBilingualProfile, build_session_config, compact_orchestrator_history,
-    format_conversation_history,
+    UltraBriefBilingualProfile, build_session_config, build_session_config_with_mode,
+    compact_orchestrator_history, format_conversation_history,
 };
 use serde_json::json;
 
@@ -83,6 +83,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
         history_text: Some(history),
         resumed_from_sleep: true,
         recent_projects: Vec::new(),
+        prompt_clarification_mode: PromptClarificationMode::Live,
     };
 
     let instructions = profile.build_instructions(&ctx);
@@ -661,4 +662,89 @@ fn ultra_brief_profile_orders_active_agents_by_attention_priority_without_duplic
     assert!(lines[0].contains("[question: Continue?]"));
     assert!(lines[4].contains("status=interrupted, previous_status=running"));
     assert!(lines[6].contains("RunOne [FOCUS]"));
+}
+
+#[test]
+fn ultra_brief_profile_emits_live_clarification_and_shared_prompt_hygiene_rules() {
+    let profile = UltraBriefBilingualProfile;
+    let live_ctx = PromptContext {
+        prompt_clarification_mode: PromptClarificationMode::Live,
+        ..Default::default()
+    };
+    let live = profile.build_instructions(&live_ctx);
+
+    // Exception to brevity rule prohibiting suggestions.
+    assert!(live.contains("except offering one concise default suggestion during clarification"), "{live}");
+    // Shared rules: Q&A separation, selective back-reference resolution, adaptive formatting.
+    assert!(live.contains("exploratory"), "{live}");
+    assert!(live.contains("back-reference"), "{live}");
+    assert!(live.contains("one clean sentence"), "{live}");
+    assert!(live.contains("goal, expected behavior, and concise bullet constraints"), "{live}");
+    assert!(live.contains("user's original language"), "{live}");
+    // Live-mode clarification ownership.
+    assert!(live.contains("at most 1 short spoken question per turn"), "{live}");
+    assert!(live.contains("two clarification rounds"), "{live}");
+    assert!(live.contains("never ask for a final send confirmation"), "{live}");
+    assert!(live.contains("pending_question"), "{live}");
+    assert!(live.contains("interrupt"), "{live}");
+
+    // Supervisor mode differs from live mode instructions so hot reload detects a change.
+    let sup_ctx = PromptContext {
+        prompt_clarification_mode: PromptClarificationMode::Supervisor,
+        ..Default::default()
+    };
+    let sup = profile.build_instructions(&sup_ctx);
+    assert_ne!(live, sup);
+    assert!(sup.contains("exploratory"), "{sup}");
+    assert!(sup.contains("back-reference"), "{sup}");
+    assert!(
+        sup.to_ascii_lowercase().contains("do not ask your own clarifying questions"),
+        "supervisor instructions must stay passive on clarification: {sup}"
+    );
+    assert!(
+        sup.contains("needs_clarification"),
+        "supervisor instructions must handle needs_clarification payload: {sup}"
+    );
+    assert!(
+        sup.contains("defaultSuggestion") || sup.contains("default_suggestion"),
+        "supervisor instructions must speak returned default suggestion aloud: {sup}"
+    );
+    assert!(
+        sup.contains("skip_clarification: true"),
+        "supervisor instructions must direct passing skip_clarification: true on direct send requests: {sup}"
+    );
+    let sup_rule3 = sup
+        .split("3. Understanding, Pauses & Clarifying Before Dispatching (Supervisor Mode):")
+        .nth(1)
+        .and_then(|s| s.split("4. Faithful Agent Instructions").next())
+        .expect("supervisor rule 3 section");
+    assert!(
+        sup_rule3.contains("dispatch_to_agent")
+            && sup_rule3.contains("call_skill")
+            && sup_rule3.contains("create_agent"),
+        "supervisor rule 3 must cover dispatch_to_agent, call_skill, and create_agent (inline prompt): {sup_rule3}"
+    );
+    assert!(
+        sup_rule3.contains("calling `dispatch_to_agent` or `call_skill` again")
+            || sup_rule3.contains("calling `dispatch_to_agent` (or `call_skill`)"),
+        "supervisor rule 3 must instruct following up with dispatch_to_agent or call_skill after needs_clarification: {sup_rule3}"
+    );
+
+    // build_session_config reads mode from SQLite settings; build_session_config_with_mode overrides.
+    let store = Store::open_in_memory().unwrap();
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    cfg.prompt_clarification_mode = PromptClarificationMode::Supervisor;
+    store.save_settings(&cfg).unwrap();
+
+    let from_store = build_session_config(&profile, &store, vec![], false);
+    assert_eq!(from_store.instructions, sup);
+
+    let overridden = build_session_config_with_mode(
+        &profile,
+        &store,
+        vec![],
+        false,
+        PromptClarificationMode::Live,
+    );
+    assert_eq!(overridden.instructions, live);
 }

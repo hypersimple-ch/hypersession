@@ -137,6 +137,38 @@ impl VoiceProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptClarificationMode {
+    #[default]
+    Live,
+    Supervisor,
+}
+
+impl PromptClarificationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Supervisor => "supervisor",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "live" => Some(Self::Live),
+            "supervisor" => Some(Self::Supervisor),
+            _ => None,
+        }
+    }
+
+    pub fn other(&self) -> Self {
+        match self {
+            Self::Live => Self::Supervisor,
+            Self::Supervisor => Self::Live,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceState {
