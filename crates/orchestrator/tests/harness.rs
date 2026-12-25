@@ -12,7 +12,8 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_orchestrator::{
-    HarnessConfig, HarnessEvent, OrchestratorHarness, PromptProfile, UltraBriefBilingualProfile,
+    HarnessConfig, HarnessEvent, OrchestratorHarness, OrchestratorHarnessHandle, PromptProfile,
+    UltraBriefBilingualProfile,
 };
 use hypersession_terminal::DiscoveryPaths;
 use hypersession_tools::{Tool, ToolContext, builtin_tool_registry};
@@ -23,6 +24,8 @@ use hypersession_voice::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+#[path = "support/fake_backend.rs"]
+mod fake_backend;
 mod support;
 
 // --- Fake RealtimeModel / RealtimeSession ---
@@ -72,6 +75,10 @@ impl FakeRealtimeModel {
         for tx in txs.iter() {
             let _ = tx.send(event.clone());
         }
+    }
+
+    fn close_stream(&self) {
+        self.session_event_txs.lock().unwrap().clear();
     }
 }
 
@@ -1768,6 +1775,2773 @@ async fn harness_gemini_zero_tools_reconnects_then_updates_in_place() {
     .await;
     assert_eq!(state.lock().unwrap().connect_calls.len(), 2);
     assert!(state.lock().unwrap().update_tools_calls[0].is_empty());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn controller_save_settings_refreshes_summarizer_and_harness_live() {
+    use hypersession_core::{
+        AttentionReason, FrontendCommand, RuntimeFrontend, SummaryInput, TranscriptExcerpt,
+    };
+    use hypersession_orchestrator::OrchestratorController;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let captured_clone = captured.clone();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "Refreshed via controller.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            *captured_clone.lock().await = Some(String::from_utf8_lossy(&buf).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime.clone(), registry.clone());
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: false,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/c.db"), PathBuf::from("/tmp/c.sock"));
+    cfg.openai_api_key = Some("sk-oa-live".into());
+    cfg.summarizer_api_url = format!("http://{addr}/v1/chat/completions");
+    cfg.summarizer_api_key = Some("sk-sum-live".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+
+    controller
+        .execute(FrontendCommand::SaveSettings { config: cfg })
+        .await
+        .unwrap();
+
+    // Live TurnSummarizer updates immediately without restarting runtime.
+    let res = runtime
+        .summarizer()
+        .summarize(&SummaryInput {
+            worker_name: "Nav".into(),
+            reason: AttentionReason::Completed,
+            pending_question_text: None,
+            error_message: None,
+            transcript: vec![TranscriptExcerpt {
+                role: "assistant".into(),
+                text: "Done.".into(),
+            }],
+        })
+        .await;
+    server.await.unwrap();
+    assert!(!res.used_fallback);
+    assert_eq!(res.summary, "Refreshed via controller.");
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-sum-live"));
+    assert!(raw_req.contains("\"model\":\"gemini-3.5-flash-lite\""));
+
+    // Runtime revision change wakes harness so it refreshes settings from SQLite.
+    wait_for("harness applies saved settings on runtime revision", || {
+        state.lock().unwrap().applied_settings.iter().any(|m| {
+            m.get("summarizer_model").and_then(|v| v.as_deref()) == Some("gemini-3.5-flash-lite")
+        })
+    })
+    .await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_idle_create_worker_without_prompt_launches_idle_and_shifts_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    let repo = projects_root.join("alpha");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "# alpha\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle".to_string(),
+        name: "create_worker".to_string(),
+        arguments: json!({ "project": "alpha" }),
+    });
+
+    wait_for("create_worker tool output delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, name, _)| id == "c-idle" && name == "create_worker")
+    })
+    .await;
+
+    let output = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-idle")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(output["ok"], true, "{output}");
+    assert_eq!(output["worker"]["status"], "idle", "{output}");
+    let worker_id = output["worker"]["id"].as_str().unwrap().to_string();
+
+    let spawned = backend.spawned.lock().unwrap();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0].prompt, None);
+    drop(spawned);
+
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(worker_id.as_str()));
+    let persisted = store.get_worker(&worker_id).unwrap().expect("worker persisted");
+    assert_eq!(persisted.status, WorkerStatus::Idle);
+    assert_eq!(
+        backend.presented_worker_ids.lock().unwrap().as_slice(),
+        &[worker_id]
+    );
+
+    handle.shutdown().await;
+}
+
+async fn spawn_refiner_mock(
+    responses: Vec<(&'static str, String, Duration)>,
+) -> (
+    String,
+    Arc<tokio::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured.clone();
+
+    let handle = tokio::spawn(async move {
+        for (status_line, body, delay) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let headers = &s[..header_end];
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            captured_clone
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/v1/chat/completions"), captured, handle)
+}
+
+fn refiner_ok_body(text: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": { "content": text }
+        }]
+    })
+    .to_string()
+}
+
+fn setup_dispatch_harness(
+    summarizer_url: String,
+    summarizer_key: Option<&str>,
+) -> (
+    Arc<DaemonRuntime>,
+    Arc<Store>,
+    Arc<fake_backend::FakeWorkerBackend>,
+    Arc<FakeRealtimeModel>,
+    Arc<Mutex<FakeModelState>>,
+    OrchestratorHarnessHandle,
+) {
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), summarizer_url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    if let Some(key) = summarizer_key {
+        env.insert("SUMMARIZER_API_KEY".into(), key.into());
+    }
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let worker = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
+    store.upsert_worker(&worker).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    (runtime, store, backend, model, state, handle)
+}
+
+#[tokio::test]
+async fn harness_refines_spoken_dispatch_keeps_compact_log_and_skips_refiner_when_buffer_empty() {
+    let refined = "Refactorise la gestion du backoff dans reconnect.rs sans modifier DEFAULT_IDLE_SLEEP_MS, et ajoute un test unitaire pour le cas zero retry.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let (_runtime, store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Euh dis lui de refactorer le backoff dans reconnect.rs sans casser DEFAULT_IDLE_SLEEP_MS, et ajoute un test pour zero retry.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-ref-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "refactor backoff" }),
+    });
+
+    wait_for("first dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-ref-1")
+    })
+    .await;
+
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].worker_id, "w-nav");
+        assert_eq!(dispatches[0].message, refined);
+    }
+
+    let tool_logs: Vec<String> = store
+        .list_orchestrator_messages(20)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == OrchestratorRole::Tool)
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(tool_logs, vec!["dispatch_to_worker(Nav): ok".to_string()]);
+    assert!(!tool_logs[0].contains("DEFAULT_IDLE_SLEEP_MS"));
+
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("refactorer le backoff"));
+    drop(reqs);
+
+    // Subsequent non-voice dispatch with empty transcript buffer bypasses the refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-text-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "explicit text dispatch" }),
+    });
+
+    wait_for("second dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-text-2")
+    })
+    .await;
+
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 2);
+        assert_eq!(dispatches[1].message, "explicit text dispatch");
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_merges_multiturn_qa_ignores_unsolicited_greeting_and_uses_pending_deltas() {
+    let refined_first = "Migre la table users avec un index unique sur email tout en préservant la compatibilité SQLite.";
+    let refined_second = "Ajoute un test couvrant l'index unique email.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined_first), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined_second), Duration::ZERO),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-refine"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Unsolicited greeting before any user speech must not enter the buffer.
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Bonjour, je suis prêt.".into(),
+    });
+    // Multi-turn pause + clarifying Q&A exchange.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Euh dis lui de migrer la table users".into(),
+    });
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Avec index unique sur email ?".into(),
+    });
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Oui, et garde la compatibilité SQLite.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-qa-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "migrate users" }),
+    });
+
+    wait_for("first qa dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-qa-1")
+    })
+    .await;
+
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, refined_first);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let (_, body) = reqs[0].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("Bonjour, je suis prêt."), "{user_prompt}");
+        let p1 = user_prompt.find("[User] Euh dis lui de migrer la table users").unwrap();
+        let p2 = user_prompt.find("[Orchestrator] Avec index unique sur email ?").unwrap();
+        let p3 = user_prompt.find("[User] Oui, et garde la compatibilité SQLite.").unwrap();
+        assert!(p1 < p2 && p2 < p3, "turns out of order: {user_prompt}");
+    }
+
+    // Async transcription provider: deltas arrive without UserTranscriptCompleted.
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("u3".into()),
+        delta: "Ajoute ".into(),
+    });
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("u3".into()),
+        delta: "un test sur l'index unique".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-delta-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "add test" }),
+    });
+
+    wait_for("delta dispatch delivered", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-delta-2")
+    })
+    .await;
+
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, refined_second);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("migrer la table users"), "{user_prompt}");
+        assert!(user_prompt.contains("[User] Ajoute un test sur l'index unique"), "{user_prompt}");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_and_http_500() {
+    let expected = "Fix backoff in reconnect.rs Yes keep DEFAULT_IDLE_SLEEP_MS.";
+
+    // Case 1: missing Summarizer API key.
+    let (_rt1, _st1, backend1, model1, state1, handle1) =
+        setup_dispatch_harness("http://127.0.0.1:1/v1/chat/completions".into(), None);
+    wait_for("missing-key connect", || {
+        state1.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model1.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "  Fix   backoff\tin reconnect.rs ".into(),
+    });
+    model1.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+    });
+    model1.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Yes keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+    model1.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-nokey".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "short paraphrase" }),
+    });
+    wait_for("missing-key dispatch", || {
+        state1
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-nokey")
+    })
+    .await;
+    assert_eq!(backend1.dispatches.lock().unwrap()[0].message, expected);
+    handle1.shutdown().await;
+
+    // Case 2: HTTP 500 error.
+    let (err_url, _cap, _srv) = spawn_refiner_mock(vec![(
+        "500 Internal Server Error",
+        "{}".into(),
+        Duration::ZERO,
+    )])
+    .await;
+    let (_rt2, _st2, backend2, model2, state2, handle2) =
+        setup_dispatch_harness(err_url, Some("sk-err"));
+    wait_for("http-500 connect", || {
+        state2.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model2.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "  Fix   backoff\tin reconnect.rs ".into(),
+    });
+    model2.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+    });
+    model2.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Yes keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+    model2.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-500".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "short paraphrase" }),
+    });
+    wait_for("http-500 dispatch", || {
+        state2
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-500")
+    })
+    .await;
+    assert_eq!(backend2.dispatches.lock().unwrap()[0].message, expected);
+    handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispatch_buffer() {
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            refiner_ok_body("Refined parser prompt"),
+            Duration::from_millis(200),
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined fuzz prompt"),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined fuzz prompt"),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined delta prefix"),
+            Duration::from_millis(200),
+        ),
+        (
+            "200 OK",
+            refiner_ok_body("Refined delta followup"),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-wm"));
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Mid-turn completed follow-up while c1 refinement is in flight.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Fix parser edge case".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fix parser" }),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Also add fuzz test".into(),
+    });
+
+    wait_for("c-wm-1 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-1")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[0].message,
+        "Refined parser prompt"
+    );
+
+    // 2. Failed dispatch must NOT clear the buffered follow-up.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-fail".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "MissingWorker", "message": "fuzz" }),
+    });
+    wait_for("c-wm-fail completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-fail")
+    })
+    .await;
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-wm-fail")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+
+    // 3. Retry dispatch to Focus still refines the preserved follow-up speech only.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-wm-retry".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fuzz" }),
+    });
+    wait_for("c-wm-retry completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-wm-retry")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "Refined fuzz prompt"
+    );
+    {
+        let reqs = captured.lock().await;
+        for idx in [1usize, 2usize] {
+            let (_, body) = reqs[idx].split_once("\r\n\r\n").unwrap();
+            let payload: Value = serde_json::from_str(body).unwrap();
+            let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+            assert!(!user_prompt.contains("Fix parser edge case"), "{user_prompt}");
+            assert!(user_prompt.contains("Also add fuzz test"), "{user_prompt}");
+        }
+    }
+
+    // 4. Mid-turn delta appended to the same pending buffer while refinement is in flight.
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("d1".into()),
+        delta: "Fix lexer ".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-d-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "fix lexer" }),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptDelta {
+        item_id: Some("d1".into()),
+        delta: "and add snapshot test".into(),
+    });
+    wait_for("c-d-1 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-d-1")
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-d-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "snapshot" }),
+    });
+    wait_for("c-d-2 completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-d-2")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[3].message,
+        "Refined delta followup"
+    );
+    {
+        let reqs = captured.lock().await;
+        let (_, body) = reqs[4].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains("Fix lexer"), "{user_prompt}");
+        assert!(user_prompt.contains("and add snapshot test"), "{user_prompt}");
+    }
+
+    handle.shutdown().await;
+}
+
+fn init_temp_project_repo(projects_root: &std::path::Path, name: &str) {
+    let repo = projects_root.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), format!("# {name}\n")).unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let refined = "Add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+    ])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-create".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Spawn a worker on alpha with codex branch feat/jitter named Spike and add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+
+    // 1. Idle create_worker without prompt must NOT call refiner or clear buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle-1".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha" }),
+    });
+    wait_for("c-idle-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-idle-1")
+    })
+    .await;
+    assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 2. Idle create_worker with whitespace prompt must NOT call refiner or clear buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle-2".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "prompt": "   \n\t " }),
+    });
+    wait_for("c-idle-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-idle-2")
+    })
+    .await;
+    assert_eq!(backend.spawned.lock().unwrap()[1].prompt, None);
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. Inline create_worker on unknown project refines via InlineWorkerCreate, fails, and preserves buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-inline-fail".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "nonexistent", "prompt": "add jitter test" }),
+    });
+    wait_for("c-inline-fail done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-inline-fail")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-inline-fail")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+
+    // 4. Inline create_worker on valid project still sees preserved buffer, refines via InlineWorkerCreate,
+    // delivers refined prompt to backend, and clears buffer on ok == true.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-inline-ok".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "prompt": "short paraphrase" }),
+    });
+    wait_for("c-inline-ok done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-inline-ok")
+    })
+    .await;
+    assert_eq!(
+        backend.spawned.lock().unwrap()[2].prompt.as_deref(),
+        Some(refined)
+    );
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        let lower = user_prompt.to_ascii_lowercase();
+        assert!(lower.contains("inline worker creation"), "{user_prompt}");
+        assert!(lower.contains("project"), "{user_prompt}");
+        assert!(lower.contains("model"), "{user_prompt}");
+        assert!(lower.contains("provider"), "{user_prompt}");
+        assert!(lower.contains("branch"), "{user_prompt}");
+        assert!(lower.contains("worker naming"), "{user_prompt}");
+        assert!(user_prompt.contains("DEFAULT_IDLE_SLEEP_MS"), "{user_prompt}");
+    }
+
+    // 5. Subsequent dispatch sees empty buffer and bypasses refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-create".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "verbatim follow up" }),
+    });
+    wait_for("c-after-create done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-create")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "verbatim follow up");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
+    use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+
+    let refined = "Stress test the reconnect backoff bounds and preserve DEFAULT_IDLE_SLEEP_MS.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-skill"));
+    backend.skills.lock().unwrap().push(SkillEntry {
+        name: "grill-me".into(),
+        slash_command: "/grill-me".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+    });
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Run grill-me to stress test the reconnect backoff bounds and keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+
+    // 1. Prompted call_skill on missing skill refines via Skill mode, fails (ok=false), and preserves buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-miss".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "nonexistent", "prompt": "stress test" }),
+    });
+    wait_for("c-skill-miss done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-miss")
+    })
+    .await;
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-skill-miss")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // 2. Prompted call_skill on grill-me refines via Skill { skill_name: "grill-me" },
+    // delivers refined prompt, and clears buffer on ok == true.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-prompted".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "backoff bounds" }),
+    });
+    wait_for("c-skill-prompted done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-prompted")
+    })
+    .await;
+    {
+        let slashes = backend.slash_dispatches.lock().unwrap();
+        assert_eq!(slashes.len(), 1);
+        assert_eq!(slashes[0].worker_id, "w-nav");
+        assert_eq!(slashes[0].message, format!("/grill-me {refined}"));
+    }
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(user_prompt.contains("Skill prompt for 'grill-me'"), "{user_prompt}");
+    }
+
+    // 3. Buffer was cleared by prompted call_skill: next dispatch bypasses refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after prompted skill" }),
+    });
+    wait_for("c-after-skill-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-1")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "after prompted skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    // 4. Bare call_skill (omitted prompt) with buffered user speech does NOT call refiner,
+    // omits prompt, and clears buffer on ok == true.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Run grill-me now.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-bare".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me" }),
+    });
+    wait_for("c-skill-bare done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-bare")
+    })
+    .await;
+    assert_eq!(backend.slash_dispatches.lock().unwrap()[1].message, "/grill-me");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after bare skill" }),
+    });
+    wait_for("c-after-skill-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-2")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, "after bare skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    // 5. Bare call_skill with whitespace-only prompt also bypasses refiner, omits prompt, and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u3".into()),
+        transcript: "Launch grill-me again.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-ws".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "   " }),
+    });
+    wait_for("c-skill-ws done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-ws")
+    })
+    .await;
+    assert_eq!(backend.slash_dispatches.lock().unwrap()[2].message, "/grill-me");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-3".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after ws skill" }),
+    });
+    wait_for("c-after-skill-3 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-3")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[2].message, "after ws skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    handle.shutdown().await;
+}
+
+fn sample_pending_question(id: &str) -> hypersession_core::PendingQuestion {
+    use hypersession_core::{PendingQuestion, QuestionOption};
+    PendingQuestion {
+        request_id: id.into(),
+        question: "Which database?".into(),
+        options: vec![
+            QuestionOption {
+                id: "opt-1".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "opt-2".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    }
+}
+
+#[tokio::test]
+async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_refiner_and_clear_buffer() {
+    let refined_interrupt = "Stop and run full regression suite.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined_interrupt),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-ans".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    nav.pid = 1001;
+    nav.session_id = Some("s-nav".into());
+    nav.pending_question = Some(sample_pending_question("q-nav-1"));
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let mut auth = sample_worker("w-auth", "Auth", WorkerStatus::NeedsInput);
+    auth.pid = 1002;
+    auth.session_id = Some("s-auth".into());
+    auth.pending_question = Some(sample_pending_question("q-auth-1"));
+    store.upsert_worker(&auth).unwrap();
+
+    let mut db = sample_worker("w-db", "Db", WorkerStatus::NeedsInput);
+    db.pid = 1003;
+    db.session_id = Some("s-db".into());
+    db.pending_question = Some(sample_pending_question("q-db-1"));
+    store.upsert_worker(&db).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let recorded_legacy_args = Arc::new(Mutex::new(None::<Value>));
+    struct CaptureAnswerTool {
+        captured: Arc<Mutex<Option<Value>>>,
+    }
+    #[async_trait]
+    impl Tool for CaptureAnswerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "answer_worker_question".into(),
+                group: "workers.control".into(),
+                description: "Legacy test stub".into(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+        async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            *self.captured.lock().unwrap() = Some(args);
+            Ok(json!({ "ok": true }))
+        }
+    }
+    registry.register(Arc::new(CaptureAnswerTool {
+        captured: recorded_legacy_args.clone(),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Focused NeedsInput Worker with option: 1 bypasses Summarizer and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Pick option 1 SQLite for Nav.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-opt-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "SQLite", "option": 1 }),
+    });
+    wait_for("c-opt-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-opt-1")
+    })
+    .await;
+    {
+        let answers = backend.answers.lock().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].worker_id, "w-nav");
+        assert_eq!(answers[0].answer, "1");
+    }
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // Confirm buffer was cleared: next dispatch on now-Running Nav bypasses Summarizer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-opt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after option reply" }),
+    });
+    wait_for("c-after-opt done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-opt")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "after option reply");
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 2. Non-focused NeedsInput Worker (matched by name) with omitted option (free-text reply)
+    // bypasses Summarizer, delivers exact verbatim message, and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Tell Auth to use SQLite with WAL mode enabled.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-free-text".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Auth", "message": "SQLite with WAL mode enabled, no Postgres" }),
+    });
+    wait_for("c-free-text done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-free-text")
+    })
+    .await;
+    {
+        let answers = backend.answers.lock().unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1].worker_id, "w-auth");
+        assert_eq!(answers[1].answer, "SQLite with WAL mode enabled, no Postgres");
+    }
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // Confirm buffer was cleared after free-text answer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-free".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Auth", "message": "after free text" }),
+    });
+    wait_for("c-after-free done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-free")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, "after free text");
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. mode: "interrupt" on a NeedsInput Worker with pending_question (and no option)
+    // still refines via Summarizer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u3".into()),
+        transcript: "Actually interrupt Db and run the full regression suite.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-interrupt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Db", "message": "interrupt", "mode": "interrupt" }),
+    });
+    wait_for("c-interrupt done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-interrupt")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(backend.dispatches.lock().unwrap()[2].message, refined_interrupt);
+
+    // 4. Defensive legacy tool name "answer_worker_question" bypasses Summarizer and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u4".into()),
+        transcript: "Answer with exact label Option B only.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-legacy-ans".into(),
+        name: "answer_worker_question".into(),
+        arguments: json!({ "worker": "Nav", "answer": "Option B", "message": "Option B exact" }),
+    });
+    wait_for("c-legacy-ans done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-legacy-ans")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(
+        recorded_legacy_args.lock().unwrap().as_ref().unwrap()["message"],
+        "Option B exact"
+    );
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-legacy".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after legacy answer" }),
+    });
+    wait_for("c-after-legacy done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-legacy")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[3].message, "after legacy answer");
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_no_focus_dictation_survives_idle_create_worker_and_refines_subsequent_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let refined = "Refactor the backoff loop in reconnect.rs and preserve DEFAULT_IDLE_SLEEP_MS without repetition.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-nofocus".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    assert_eq!(store.get_focus().unwrap(), None);
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. User dictates a task while no Worker has Focus.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Refactor the backoff loop in reconnect.rs and keep DEFAULT_IDLE_SLEEP_MS unchanged.".into(),
+    });
+    // 2. Orchestrator asks which project or Worker to use.
+    model.emit(ModelEvent::AssistantTranscriptCompleted {
+        transcript: "Which project should I spawn a worker on?".into(),
+    });
+    // 3. User names the project.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Use alpha.".into(),
+    });
+    // 4. Orchestrator spawns an idle Worker on alpha (no prompt), shifting Focus.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-nf-create".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha" }),
+    });
+    wait_for("idle create_worker completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-nf-create")
+    })
+    .await;
+
+    let created_worker_id = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-nf-create")
+        .unwrap()
+        .2["worker"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
+    assert_eq!(
+        store.get_focus().unwrap().as_deref(),
+        Some(created_worker_id.as_str())
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 5. Orchestrator dispatches the original task to the newly focused Worker without asking user to repeat.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-nf-dispatch".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "refactor backoff" }),
+    });
+    wait_for("dispatch after idle create completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-nf-dispatch")
+    })
+    .await;
+
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].worker_id, created_worker_id);
+        assert_eq!(dispatches[0].message, refined);
+    }
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let (_, body) = reqs[0].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        let p1 = user_prompt
+            .find("[User] Refactor the backoff loop in reconnect.rs and keep DEFAULT_IDLE_SLEEP_MS unchanged.")
+            .unwrap();
+        let p2 = user_prompt
+            .find("[Orchestrator] Which project should I spawn a worker on?")
+            .unwrap();
+        let p3 = user_prompt.find("[User] Use alpha.").unwrap();
+        assert!(p1 < p2 && p2 < p3, "dialogue out of order: {user_prompt}");
+    }
+
+    // 6. Buffer is now clear: subsequent dispatch bypasses refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-nf-followup".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "verbatim follow up" }),
+    });
+    wait_for("followup dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-nf-followup")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "verbatim follow up"
+    );
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserves_transcript() {
+    let refined_auth = "Refactor session expiry validation and preserve JWT_TTL_SECS.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined_auth),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-same-turn".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    nav.pid = 1001;
+    nav.session_id = Some("s-nav".into());
+    nav.pending_question = Some(sample_pending_question("q-nav-st"));
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let mut auth = sample_worker("w-auth", "Auth", WorkerStatus::Idle);
+    auth.pid = 1002;
+    auth.session_id = Some("s-auth".into());
+    store.upsert_worker(&auth).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    struct DelayedSwitchFocusTool {
+        runtime: Arc<DaemonRuntime>,
+        delay: Duration,
+    }
+    #[async_trait]
+    impl Tool for DelayedSwitchFocusTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "switch_focus".into(),
+                group: "workers.control".into(),
+                description: "Delayed test wrapper for switch_focus".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "worker": { "type": "string" } },
+                    "required": ["worker"]
+                }),
+            }
+        }
+        async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            tokio::time::sleep(self.delay).await;
+            let target = args["worker"].as_str().unwrap();
+            let workers = self.runtime.store().list_workers(false).unwrap();
+            let id = workers
+                .into_iter()
+                .find(|w| w.name.eq_ignore_ascii_case(target) || w.id == target)
+                .map(|w| w.id)
+                .ok_or_else(|| "worker not found".to_string())?;
+            let worker = self
+                .runtime
+                .switch_focus(&id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "worker": { "id": worker.id, "name": worker.name } }))
+        }
+    }
+    registry.register(Arc::new(DelayedSwitchFocusTool {
+        runtime: runtime.clone(),
+        delay: Duration::from_millis(80),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Case A: Switch away from NeedsInput Nav onto Idle Auth + dispatch in the same turn.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Switch to Auth and refactor session expiry without breaking JWT_TTL_SECS.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sw-a".into(),
+        name: "switch_focus".into(),
+        arguments: json!({ "worker": "Auth" }),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-a".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "refactor expiry" }),
+    });
+
+    wait_for("Case A dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-a")
+    })
+    .await;
+
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-auth"));
+    assert_eq!(backend.answers.lock().unwrap().len(), 0);
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].worker_id, "w-auth");
+        assert_eq!(dispatches[0].message, refined_auth);
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // Case B: Switch from Idle Auth onto NeedsInput Nav + dispatch verbatim answer in the same turn.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Switch back to Nav and answer use Postgres.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sw-b".into(),
+        name: "switch_focus".into(),
+        arguments: json!({ "worker": "Nav" }),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-b".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "Postgres" }),
+    });
+
+    wait_for("Case B dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-b")
+    })
+    .await;
+
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-nav"));
+    {
+        let answers = backend.answers.lock().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].worker_id, "w-nav");
+        assert_eq!(answers[0].answer, "Postgres");
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // Confirm buffer was cleared by Case B.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-b-after".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after same turn answer" }),
+    });
+    wait_for("Case B followup completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-b-after")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "after same turn answer"
+    );
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_same_turn_idle_create_worker_and_dispatch_sequences_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let refined = "Add regression tests for the reconnect timer.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-same-create".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    struct DelayedCreateWorkerTool {
+        runtime: Arc<DaemonRuntime>,
+        delay: Duration,
+    }
+    #[async_trait]
+    impl Tool for DelayedCreateWorkerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "create_worker".into(),
+                group: "workers.lifecycle".into(),
+                description: "Delayed test wrapper for create_worker".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "project": { "type": "string" } },
+                    "required": ["project"]
+                }),
+            }
+        }
+        async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            tokio::time::sleep(self.delay).await;
+            let project = args["project"].as_str().unwrap();
+            let created = self
+                .runtime
+                .create_worker_detailed(hypersession_daemon::CreateWorkerParams {
+                    project: project.to_string(),
+                    cli: None,
+                    name: None,
+                    model: None,
+                    prompt: None,
+                    use_worktree: None,
+                    branch_name: None,
+                    base_branch: None,
+                    focus: true,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "worker": { "id": created.worker.id, "name": created.worker.name, "status": "idle" },
+                "baseBranch": created.base_branch,
+            }))
+        }
+    }
+    registry.register(Arc::new(DelayedCreateWorkerTool {
+        runtime: runtime.clone(),
+        delay: Duration::from_millis(80),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Create a worker on alpha and add regression tests for the reconnect timer.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-cr-same".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha" }),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-same".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "add timer tests" }),
+    });
+
+    wait_for("same-turn create + dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-same")
+    })
+    .await;
+
+    let created_id = store.get_focus().unwrap().expect("worker focused");
+    let dispatches = backend.dispatches.lock().unwrap();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].worker_id, created_id);
+    assert_eq!(dispatches[0].message, refined);
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+    let reset_repo = projects_root.join("alpha");
+
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body("Post list follow up task"),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-clear".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::Running);
+    nav.pid = 1001;
+    nav.session_id = Some("s-nav".into());
+    nav.repo_path = reset_repo.clone();
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let mut reset_me = sample_worker("w-reset", "ResetMe", WorkerStatus::Idle);
+    reset_me.pid = 1002;
+    reset_me.session_id = Some("s-reset".into());
+    reset_me.repo_path = reset_repo.clone();
+    reset_me.worktree_path = Some(reset_repo.clone());
+    reset_me.branch_name = Some("main".into());
+    store.upsert_worker(&reset_me).unwrap();
+
+    let mut archive_me = sample_worker("w-archive", "ArchiveMe", WorkerStatus::Idle);
+    archive_me.pid = 1003;
+    archive_me.session_id = Some("s-archive".into());
+    store.upsert_worker(&archive_me).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    struct CaptureDiffStub;
+    #[async_trait]
+    impl Tool for CaptureDiffStub {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "get_worker_diff".into(),
+                group: "workers.read".into(),
+                description: "Legacy test stub".into(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            Ok(json!({ "ok": true, "diff": "" }))
+        }
+    }
+    registry.register(Arc::new(CaptureDiffStub));
+
+    struct DelayedListWorkersTool {
+        runtime: Arc<DaemonRuntime>,
+        delay: Duration,
+    }
+    #[async_trait]
+    impl Tool for DelayedListWorkersTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "list_workers".into(),
+                group: "workers.read".into(),
+                description: "Delayed list_workers wrapper".into(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            tokio::time::sleep(self.delay).await;
+            let workers = self.runtime.store().list_workers(false).unwrap();
+            Ok(json!({ "workers": workers.len() }))
+        }
+    }
+    registry.register(Arc::new(DelayedListWorkersTool {
+        runtime: runtime.clone(),
+        delay: Duration::from_millis(80),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    let cases: Vec<(&str, Value, bool)> = vec![
+        ("read_worker_context", json!({ "worker": "Nav" }), true),
+        ("get_worker_diff", json!({ "worker": "Nav" }), true),
+        ("list_workers", json!({}), true),
+        ("list_projects", json!({}), true),
+        ("list_models", json!({}), true),
+        ("cancel_worker", json!({ "worker": "Nav" }), true),
+        (
+            "control_worker_cli",
+            json!({ "worker": "Nav", "action": "compact" }),
+            true,
+        ),
+        (
+            "reset_worker_branch",
+            json!({ "worker": "ResetMe", "baseBranch": "main" }),
+            true,
+        ),
+        ("archive_worker", json!({ "worker": "ArchiveMe" }), true),
+        ("drain_attention_queue", json!({}), true),
+        (
+            "read_worker_context",
+            json!({ "worker": "MissingWorker" }),
+            false,
+        ),
+        ("cancel_worker", json!({ "worker": "MissingWorker" }), false),
+    ];
+
+    for (idx, (tool_name, args, expect_ok)) in cases.into_iter().enumerate() {
+        model.emit(ModelEvent::UserTranscriptCompleted {
+            item_id: Some(format!("u-clr-{idx}")),
+            transcript: format!("Stale utterance before {tool_name} #{idx}"),
+        });
+        let call_id = format!("c-clr-{idx}");
+        model.emit(ModelEvent::ToolCallRequested {
+            call_id: call_id.clone(),
+            name: tool_name.to_string(),
+            arguments: args,
+        });
+        wait_for(&format!("{tool_name} #{idx} completed"), || {
+            state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == &call_id)
+        })
+        .await;
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == &call_id)
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(
+            out["ok"].as_bool().unwrap_or(false),
+            expect_ok,
+            "tool {tool_name} #{idx} output: {out}"
+        );
+
+        let dp_id = format!("c-after-clr-{idx}");
+        let msg = format!("clean dispatch #{idx}");
+        model.emit(ModelEvent::ToolCallRequested {
+            call_id: dp_id.clone(),
+            name: "dispatch_to_worker".into(),
+            arguments: json!({ "worker": "Nav", "message": msg }),
+        });
+        wait_for(&format!("after {tool_name} #{idx} dispatch"), || {
+            state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == &dp_id)
+        })
+        .await;
+        let delivered = backend
+            .dispatches
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .message
+            .clone();
+        assert_eq!(
+            delivered, msg,
+            "stale speech leaked after {tool_name} #{idx} (expect_ok={expect_ok})"
+        );
+        assert_eq!(
+            captured.lock().await.len(),
+            0,
+            "refiner unexpectedly called after {tool_name} #{idx}"
+        );
+    }
+
+    // Watermark check: speech arriving while list_workers is running survives into next Dispatch.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-wm-before".into()),
+        transcript: "Show me active workers.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-list-wm".into(),
+        name: "list_workers".into(),
+        arguments: json!({}),
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-wm-after".into()),
+        transcript: "Also refactor the parser loop.".into(),
+    });
+    wait_for("list_workers watermark done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-list-wm")
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-wm".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Nav", "message": "refactor parser" }),
+    });
+    wait_for("post-list dispatch done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-wm")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "Post list follow up task"
+    );
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 1);
+    let (_, body) = reqs[0].split_once("\r\n\r\n").unwrap();
+    let payload: Value = serde_json::from_str(body).unwrap();
+    let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(!user_prompt.contains("Show me active workers."), "{user_prompt}");
+    assert!(user_prompt.contains("Also refactor the parser loop."), "{user_prompt}");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffer() {
+    let (url, captured, _server) = spawn_refiner_mock(vec![]).await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-lifecycle".into());
+    env.insert("VOICE_PROVIDER".into(), "gemini".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let nav = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (gemini_model, gemini_state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let (openai_model, openai_state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+    let mut models: HashMap<VoiceProvider, Arc<dyn RealtimeModel>> = HashMap::new();
+    models.insert(VoiceProvider::Gemini, gemini_model.clone());
+    models.insert(VoiceProvider::Openai, openai_model.clone());
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        models,
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 150,
+            idle_check_interval: Duration::from_millis(30),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial gemini connect", || {
+        gemini_state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Idle sleep clears buffered speech.
+    gemini_model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-sleep".into()),
+        transcript: "Stale before idle sleep.".into(),
+    });
+    wait_for("idle sleep closed session", || {
+        gemini_state.lock().unwrap().close_count >= 1
+    })
+    .await;
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("reconnect after idle sleep", || {
+        gemini_state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    let _ = runtime.handle_request(CtlRequest::PttUp);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gemini_model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-sleep".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "clean after idle sleep" }),
+    });
+    wait_for("c-after-sleep done", || {
+        gemini_state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-sleep")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "clean after idle sleep"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // Disable idle timeout for remaining cases so only the explicit trigger closes each session.
+    let mut long_cfg = cfg.clone();
+    long_cfg.voice_idle_sleep_ms = 60_000;
+    store.save_settings(&long_cfg).unwrap();
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.handle_request(CtlRequest::PttUp);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 2. Voice disable clears buffered speech.
+    gemini_model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-disable".into()),
+        transcript: "Stale before voice disable.".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    wait_for("voice disabled", || {
+        gemini_state.lock().unwrap().close_count >= 2
+    })
+    .await;
+    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    wait_for("reconnect after voice enable", || {
+        gemini_state.lock().unwrap().connect_calls.len() == 3
+    })
+    .await;
+    gemini_model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-disable".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "clean after voice disable" }),
+    });
+    wait_for("c-after-disable done", || {
+        gemini_state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-disable")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "clean after voice disable"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. ModelEvent::Disconnected clears buffered speech.
+    let closes_before_disc = gemini_state.lock().unwrap().close_count;
+    gemini_model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-disc".into()),
+        transcript: "Stale before disconnect.".into(),
+    });
+    gemini_model.emit(ModelEvent::SpeechStopped);
+    wait_for("voice state listening before disconnect", || {
+        runtime.status().voice_state == VoiceState::Listening
+    })
+    .await;
+    gemini_model.emit(ModelEvent::Disconnected {
+        provider: VoiceProvider::Gemini,
+        reason: "network drop".into(),
+    });
+    wait_for("runtime enters standby on disconnect", || {
+        runtime.status().voice_state == VoiceState::Standby
+    })
+    .await;
+    assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_disc);
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("reconnect after disconnect", || {
+        gemini_state.lock().unwrap().connect_calls.len() == 4
+    })
+    .await;
+    let _ = runtime.handle_request(CtlRequest::PttUp);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gemini_model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-disc".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "clean after disconnect" }),
+    });
+    wait_for("c-after-disc done", || {
+        gemini_state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-disc")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "clean after disconnect"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 4. Stream EOF (Ok(None)) clears buffered speech.
+    let closes_before_eof = gemini_state.lock().unwrap().close_count;
+    gemini_model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-eof".into()),
+        transcript: "Stale before stream EOF.".into(),
+    });
+    gemini_model.emit(ModelEvent::SpeechStopped);
+    wait_for("voice state listening before EOF", || {
+        runtime.status().voice_state == VoiceState::Listening
+    })
+    .await;
+    gemini_model.close_stream();
+    wait_for("runtime enters standby on EOF", || {
+        runtime.status().voice_state == VoiceState::Standby
+    })
+    .await;
+    assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_eof);
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("reconnect after EOF", || {
+        gemini_state.lock().unwrap().connect_calls.len() == 5
+    })
+    .await;
+    let _ = runtime.handle_request(CtlRequest::PttUp);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gemini_model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-eof".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "clean after eof" }),
+    });
+    wait_for("c-after-eof done", || {
+        gemini_state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-eof")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "clean after eof"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 5. Provider switch clears buffered speech.
+    gemini_model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-switch".into()),
+        transcript: "Stale before provider switch.".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = runtime.handle_request(CtlRequest::SwitchProvider {
+        provider: Some(VoiceProvider::Openai),
+    });
+    wait_for("openai connected after switch", || {
+        openai_state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+    openai_model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-switch".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "clean after switch" }),
+    });
+    wait_for("c-after-switch done", || {
+        openai_state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-switch")
+    })
+    .await;
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "clean after switch"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
+    use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption};
+
+    let refined = "Interrupt the worker and switch the auth middleware to RS256.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-interrupt-opt".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    nav.pending_question = Some(PendingQuestion {
+        request_id: "q-1".into(),
+        question: "Which algorithm?".into(),
+        options: vec![
+            QuestionOption {
+                id: "1".into(),
+                label: "HS256".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "2".into(),
+                label: "RS256".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    });
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-int-opt".into()),
+        transcript: "Actually stop it and tell it to switch the auth middleware to RS256.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-int-opt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({
+            "message": "switch to RS256",
+            "mode": "interrupt",
+            "option": 1
+        }),
+    });
+
+    wait_for("interrupt+option dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-int-opt")
+    })
+    .await;
+
+    assert_eq!(backend.answers.lock().unwrap().len(), 0);
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].mode, DispatchMode::Interrupt);
+        assert_eq!(dispatches[0].message, refined);
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let nav = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    let release_create = Arc::new(tokio::sync::Notify::new());
+    struct GatedCreateWorkerTool {
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl Tool for GatedCreateWorkerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "create_worker".into(),
+                group: "workers.lifecycle".into(),
+                description: "Gated test stub for create_worker".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "focus": { "type": "boolean" }
+                    }
+                }),
+            }
+        }
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            self.release.notified().await;
+            Ok(json!({ "worker": { "id": "w-bg", "name": "Bg", "status": "idle" } }))
+        }
+    }
+    registry.register(Arc::new(GatedCreateWorkerTool {
+        release: release_create.clone(),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-create-bg".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "focus": false }),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dispatch-nav".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Nav", "message": "run checks" }),
+    });
+
+    let dispatch_done = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == "c-dispatch-nav")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    release_create.notify_waiters();
+    assert!(
+        dispatch_done.is_ok(),
+        "dispatch_to_worker must not wait for create_worker with focus: false"
+    );
+
+    wait_for("background create_worker completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-create-bg")
+    })
+    .await;
 
     handle.shutdown().await;
 }

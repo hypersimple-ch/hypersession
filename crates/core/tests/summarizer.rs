@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionReason, HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
-    OrchestratorMessage, OrchestratorRole, Store, SummaryInput, TranscriptExcerpt, TurnSummarizer,
-    VoiceProvider, deterministic_compact_history,
+    OrchestratorMessage, OrchestratorRole, PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole,
+    PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, Store, SummaryInput,
+    TranscriptExcerpt, TurnSummarizer, VoiceProvider, deterministic_compact_history,
+    deterministic_fallback_refined_prompt,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -401,4 +403,382 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
     let bounded =
         deterministic_compact_history(Some(&"p".repeat(600)), &huge, MAX_COMPACTED_HISTORY_CHARS);
     assert!(bounded.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
+}
+
+#[tokio::test]
+async fn summarizer_applies_config_and_settings_entries_live_across_clones() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let body_a = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "From endpoint A.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let body_b = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "From endpoint B.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let body_c = serde_json::json!({
+        "choices": [{ "message": { "content": "Compacted on C." } }]
+    })
+    .to_string();
+
+    let (url_a, cap_a, h_a) = spawn_http_server("200 OK", body_a).await;
+    let (url_b, cap_b, h_b) = spawn_http_server("200 OK", body_b).await;
+    let (url_c, cap_c, h_c) = spawn_http_server("200 OK", body_c).await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/s.db"), PathBuf::from("/tmp/s.sock"));
+    cfg.summarizer_api_url = url_a;
+    cfg.summarizer_api_key = Some("key-a".into());
+    cfg.summarizer_model = "model-a".into();
+
+    let summarizer = TurnSummarizer::from_config(&cfg);
+    let clone = summarizer.clone();
+
+    let input = SummaryInput {
+        worker_name: "Nav".into(),
+        reason: AttentionReason::Completed,
+        pending_question_text: None,
+        error_message: None,
+        transcript: vec![TranscriptExcerpt {
+            role: "assistant".into(),
+            text: "Done.".into(),
+        }],
+    };
+
+    let res_a = clone.summarize(&input).await;
+    h_a.await.unwrap();
+    assert!(!res_a.used_fallback);
+    assert_eq!(res_a.summary, "From endpoint A.");
+    let req_a = cap_a.lock().await.clone().unwrap();
+    assert!(req_a.to_ascii_lowercase().contains("authorization: bearer key-a"));
+    assert!(req_a.contains("\"model\":\"model-a\""));
+
+    // apply_config updates live endpoint, key, and model across clones.
+    cfg.summarizer_api_url = url_b;
+    cfg.summarizer_api_key = Some("key-b".into());
+    cfg.summarizer_model = "model-b".into();
+    summarizer.apply_config(&cfg);
+
+    let res_b = clone.summarize(&input).await;
+    h_b.await.unwrap();
+    assert!(!res_b.used_fallback);
+    assert_eq!(res_b.summary, "From endpoint B.");
+    let req_b = cap_b.lock().await.clone().unwrap();
+    assert!(req_b.to_ascii_lowercase().contains("authorization: bearer key-b"));
+    assert!(req_b.contains("\"model\":\"model-b\""));
+
+    // Empty settings entries are a no-op.
+    summarizer.apply_settings_entries(&HashMap::new());
+
+    // apply_settings_entries updates live config used by history compaction.
+    let mut entries: HashMap<String, Option<String>> = HashMap::new();
+    entries.insert("summarizer_api_url".into(), Some(url_c.clone()));
+    entries.insert("summarizer_api_key".into(), Some("key-c".into()));
+    entries.insert("summarizer_model".into(), Some("model-c".into()));
+    summarizer.apply_settings_entries(&entries);
+
+    let messages = vec![sample_msg("m1", OrchestratorRole::User, "Status?", None, None)];
+    let compacted = clone.compact_conversation_history(None, &messages).await;
+    h_c.await.unwrap();
+    assert_eq!(compacted, "Compacted on C.");
+    let req_c = cap_c.lock().await.clone().unwrap();
+    assert!(req_c.to_ascii_lowercase().contains("authorization: bearer key-c"));
+    assert!(req_c.contains("\"model\":\"model-c\""));
+
+    // Clearing summarizer_api_key on a custom endpoint falls back cleanly without leaking provider keys.
+    let mut cleared: HashMap<String, Option<String>> = HashMap::new();
+    cleared.insert("summarizer_api_url".into(), Some(url_c));
+    cleared.insert("summarizer_api_key".into(), None);
+    cleared.insert("gemini_api_key".into(), Some("gm-leak-check".into()));
+    cleared.insert("openai_api_key".into(), Some("oa-leak-check".into()));
+    summarizer.apply_settings_entries(&cleared);
+
+    let fb = clone.summarize(&input).await;
+    assert!(fb.used_fallback);
+}
+
+#[tokio::test]
+async fn summarizer_apply_settings_entries_ignores_invalid_unrelated_fields() {
+    use std::collections::HashMap;
+
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "Refreshed despite invalid voice_speed.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, cap, handle) = spawn_http_server("200 OK", body).await;
+
+    let summarizer = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "old-model".into(),
+    );
+    let mut entries: HashMap<String, Option<String>> = HashMap::new();
+    entries.insert("voice_speed".into(), Some("oops".into()));
+    entries.insert("voice_provider".into(), Some("invalid-provider".into()));
+    entries.insert("summarizer_api_url".into(), Some(url));
+    entries.insert("summarizer_api_key".into(), Some("key-fresh".into()));
+    entries.insert("summarizer_model".into(), Some("model-fresh".into()));
+    summarizer.apply_settings_entries(&entries);
+
+    let input = SummaryInput {
+        worker_name: "Nav".into(),
+        reason: AttentionReason::Completed,
+        pending_question_text: None,
+        error_message: None,
+        transcript: vec![TranscriptExcerpt {
+            role: "assistant".into(),
+            text: "Done.".into(),
+        }],
+    };
+    let res = summarizer.summarize(&input).await;
+    assert!(
+        !res.used_fallback,
+        "summarizer must refresh even when unrelated settings are invalid"
+    );
+    handle.await.unwrap();
+    assert_eq!(res.summary, "Refreshed despite invalid voice_speed.");
+    let req = cap.lock().await.clone().expect("request captured");
+    assert!(
+        req.to_ascii_lowercase()
+            .contains("authorization: bearer key-fresh")
+    );
+    assert!(req.contains("\"model\":\"model-fresh\""));
+}
+
+#[tokio::test]
+async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_output() {
+    let sys_lower = PROMPT_REFINEMENT_SYSTEM_PROMPT.to_ascii_lowercase();
+    for needle in [
+        "raw spoken",
+        "self-contained",
+        "original language",
+        "never translate",
+        "domain term",
+        "identifier",
+        "constraint",
+        "hint",
+        "filler",
+        "repetition",
+        "dis lui de",
+        "transmets au worker",
+        "tell the worker to",
+        "without inventing",
+        "dispatch",
+        "skill",
+        "project",
+        "model",
+        "provider",
+        "branch",
+        "worker naming",
+    ] {
+        assert!(
+            sys_lower.contains(needle),
+            "PROMPT_REFINEMENT_SYSTEM_PROMPT missing '{needle}': {PROMPT_REFINEMENT_SYSTEM_PROMPT}"
+        );
+    }
+
+    let long_refined = format!(
+        "Refactor `compute_backoff_ms` in `crates/voice/src/reconnect.rs` to keep jitter bounded at 250ms while preserving exponential growth. Constraints: keep `DEFAULT_IDLE_SLEEP_MS` untouched and add a regression test for zero retries. {}",
+        "Keep symbol names and domain hints intact. ".repeat(10)
+    );
+    assert!(
+        long_refined.chars().count() > 320,
+        "test output must exceed MAX_SUMMARY_CHARS (320)"
+    );
+
+    for (mode, expected_mode_hints) in [
+        (PromptRefinementMode::Dispatch, vec!["dispatch"]),
+        (
+            PromptRefinementMode::Skill {
+                skill_name: "grill-me".into(),
+            },
+            vec!["grill-me"],
+        ),
+        (
+            PromptRefinementMode::InlineWorkerCreate,
+            vec![
+                "inline worker creation",
+                "project",
+                "model",
+                "provider",
+                "branch",
+                "worker naming",
+            ],
+        ),
+    ] {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": { "content": long_refined }
+            }]
+        })
+        .to_string();
+        let (url, captured, handle) = spawn_http_server("200 OK", body).await;
+        let summarizer =
+            TurnSummarizer::new(url, Some("sk-refine".into()), "gemini-3.5-flash-lite".into());
+
+        let input = PromptRefinementInput {
+            mode,
+            dialogue: vec![
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: "Euh dis lui de refactorer compute_backoff_ms dans reconnect.rs".into(),
+                },
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::Orchestrator,
+                    text: "Tu veux garder le jitter borné à 250ms ?".into(),
+                },
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: "Oui, et ne touche pas à DEFAULT_IDLE_SLEEP_MS, ajoute un test pour zero retries.".into(),
+                },
+            ],
+        };
+
+        let result = summarizer.refine_prompt(&input).await;
+        handle.await.unwrap();
+
+        assert_eq!(result, long_refined.trim());
+        assert!(
+            result.chars().count() > 320,
+            "refined prompt must not be truncated to MAX_SUMMARY_CHARS"
+        );
+
+        let raw_req = captured.lock().await.clone().expect("request captured");
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-refine")
+        );
+        let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+        assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+        assert_eq!(
+            payload["messages"][0]["content"],
+            PROMPT_REFINEMENT_SYSTEM_PROMPT
+        );
+        let user_content = payload["messages"][1]["content"].as_str().unwrap();
+        let user_lower = user_content.to_ascii_lowercase();
+        for hint in expected_mode_hints {
+            assert!(
+                user_lower.contains(hint),
+                "expected mode hint '{hint}' in user prompt: {user_content}"
+            );
+        }
+        assert!(user_content.contains("compute_backoff_ms"));
+        assert!(user_content.contains("Tu veux garder le jitter borné à 250ms ?"));
+        assert!(user_content.contains("DEFAULT_IDLE_SLEEP_MS"));
+        assert!(
+            user_content.find("compute_backoff_ms").unwrap()
+                < user_content.find("Tu veux garder").unwrap()
+                && user_content.find("Tu veux garder").unwrap()
+                    < user_content.find("DEFAULT_IDLE_SLEEP_MS").unwrap(),
+            "dialogue turns must stay ordered: {user_content}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refine_prompt_falls_back_deterministically_to_user_turns_only_without_truncation() {
+    use std::time::Duration;
+
+    let long_user_tail = "preserve_this_constraint_".repeat(18);
+    let input = PromptRefinementInput {
+        mode: PromptRefinementMode::Dispatch,
+        dialogue: vec![
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: "  Fix   reconnect.rs\n\twith bounded jitter  ".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::Orchestrator,
+                text: "Should I keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: format!("Yes,   and keep {long_user_tail}"),
+            },
+        ],
+    };
+
+    let expected = format!("Fix reconnect.rs with bounded jitter Yes, and keep {long_user_tail}");
+    assert!(expected.chars().count() > 320);
+    assert_eq!(deterministic_fallback_refined_prompt(&input), expected);
+
+    // Missing API key.
+    let no_key = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gemini-3.5-flash-lite".into(),
+    );
+    assert_eq!(no_key.refine_prompt(&input).await, expected);
+
+    // HTTP 500.
+    let (err_url, _, h_err) = spawn_http_server("500 Internal Server Error", "{}".into()).await;
+    let http_err = TurnSummarizer::new(err_url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(http_err.refine_prompt(&input).await, expected);
+    h_err.await.unwrap();
+
+    // Empty content response.
+    let empty_body = serde_json::json!({
+        "choices": [{ "message": { "content": "   " } }]
+    })
+    .to_string();
+    let (empty_url, _, h_empty) = spawn_http_server("200 OK", empty_body).await;
+    let empty_resp =
+        TurnSummarizer::new(empty_url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(empty_resp.refine_prompt(&input).await, expected);
+    h_empty.await.unwrap();
+
+    // Timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let slow_server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let timed_out = TurnSummarizer::new(
+        format!("http://{addr}/v1/chat/completions"),
+        Some("sk-test".into()),
+        "gemini-3.5-flash-lite".into(),
+    )
+    .with_timeout(Duration::from_millis(50));
+    assert_eq!(timed_out.refine_prompt(&input).await, expected);
+    let _ = slow_server.await;
+
+    // Orchestrator-only or empty dialogue returns empty string without hitting HTTP.
+    let orch_only = PromptRefinementInput {
+        mode: PromptRefinementMode::Dispatch,
+        dialogue: vec![PromptDialogueTurn {
+            role: PromptDialogueRole::Orchestrator,
+            text: "Ready when you are.".into(),
+        }],
+    };
+    assert_eq!(deterministic_fallback_refined_prompt(&orch_only), "");
+    assert_eq!(no_key.refine_prompt(&orch_only).await, "");
 }

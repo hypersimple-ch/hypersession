@@ -569,9 +569,15 @@ impl SettingsState {
     }
 
     pub fn save_notice(&self) -> String {
+        let shared_key_changed = self.config.gemini_api_key != self.original.gemini_api_key
+            || self.config.openai_api_key != self.original.openai_api_key;
+
         let immediate_changed = self.config.default_worker_cli != self.original.default_worker_cli
             || self.config.default_worker_model != self.original.default_worker_model
-            || self.config.project_roots != self.original.project_roots;
+            || self.config.project_roots != self.original.project_roots
+            || self.config.summarizer_api_url != self.original.summarizer_api_url
+            || self.config.summarizer_api_key != self.original.summarizer_api_key
+            || self.config.summarizer_model != self.original.summarizer_model;
 
         let reconnect_changed = self.config.voice_provider != self.original.voice_provider
             || (self.config.voice_speed - self.original.voice_speed).abs() > f32::EPSILON
@@ -581,31 +587,29 @@ impl SettingsState {
             || self.config.elevenlabs_realtime_voice != self.original.elevenlabs_realtime_voice
             || self.config.elevenlabs_language != self.original.elevenlabs_language
             || self.config.elevenlabs_api_base_url != self.original.elevenlabs_api_base_url
-            || self.config.openai_api_key != self.original.openai_api_key
             || self.config.openai_realtime_model != self.original.openai_realtime_model
             || self.config.openai_realtime_voice != self.original.openai_realtime_voice
-            || self.config.gemini_api_key != self.original.gemini_api_key
             || self.config.gemini_live_model != self.original.gemini_live_model
             || self.config.gemini_live_voice != self.original.gemini_live_voice
             || self.config.gemini_language != self.original.gemini_language
             || self.config.gemini_thinking_level != self.original.gemini_thinking_level
             || self.config.gemini_custom_vocabulary != self.original.gemini_custom_vocabulary
-            || self.config.gemini_api_base_url != self.original.gemini_api_base_url
-            || self.config.summarizer_api_url != self.original.summarizer_api_url
-            || self.config.summarizer_api_key != self.original.summarizer_api_key
-            || self.config.summarizer_model != self.original.summarizer_model;
+            || self.config.gemini_api_base_url != self.original.gemini_api_base_url;
 
-        match (immediate_changed, reconnect_changed) {
-            (true, true) => {
-                "Settings saved. Worker defaults and project roots apply immediately; voice, summarizer, and API key changes apply on next voice reconnect or daemon restart.".to_string()
+        match (immediate_changed, reconnect_changed, shared_key_changed) {
+            (false, false, true) => {
+                "Settings saved. Summarizer key changes apply immediately; Realtime voice uses the new key on next reconnect.".to_string()
             }
-            (true, false) => {
-                "Settings saved. Worker defaults and project roots apply immediately.".to_string()
+            (true, true, _) | (true, false, true) | (false, true, true) => {
+                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately; voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
-            (false, true) => {
-                "Settings saved. Voice, summarizer, and API key changes apply on next voice reconnect or daemon restart.".to_string()
+            (true, false, false) => {
+                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately.".to_string()
             }
-            (false, false) => "Settings saved.".to_string(),
+            (false, true, false) => {
+                "Settings saved. Voice settings and voice API key changes apply on next voice reconnect.".to_string()
+            }
+            (false, false, false) => "Settings saved.".to_string(),
         }
     }
 }

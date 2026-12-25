@@ -1,13 +1,16 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::AttentionReason;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Worker names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
 pub const MAX_COMPACTED_HISTORY_CHARS: usize = 800;
+pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "You transform raw spoken transcripts (and optional intervening Orchestrator clarifying questions) into a clear, self-contained coding Worker prompt. Restructure hesitant or rambling speech into clear, coherent prose strictly in the user's original language: never translate. Preserve 100% of domain terms, technical identifiers, file and symbol names, constraints, nuances, examples, and loose hint keywords. Strip fillers, hesitations, verbal connectors, repetitions, Orchestrator addressing prefixes (such as \"dis lui de\", \"transmets au worker\", \"tell the worker to\"), meta Q&A framing, and target routing or project selection framing. Merge clarifying exchanges into one unified prompt without inventing requirements or summarizing away detail. Follow the target mode instructions: for Dispatch, strip addressing and routing framing; for Skill, strip skill invocation framing and keep only the prompt arguments; for InlineWorkerCreate, strip project, model, provider, branch, and Worker naming setup phrasing and keep only the task instructions. Output only the refined Worker prompt as plain text, with no preamble, quotes, or commentary.";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -38,6 +41,33 @@ pub struct SummaryResult {
     pub used_fallback: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDialogueRole {
+    User,
+    Orchestrator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDialogueTurn {
+    pub role: PromptDialogueRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptRefinementMode {
+    Dispatch,
+    Skill { skill_name: String },
+    InlineWorkerCreate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptRefinementInput {
+    pub mode: PromptRefinementMode,
+    pub dialogue: Vec<PromptDialogueTurn>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
@@ -60,12 +90,17 @@ struct RawSummaryPayload {
     needs_from_user: Option<String>,
 }
 
-#[derive(Clone)]
-pub struct TurnSummarizer {
-    client: Client,
+#[derive(Debug, Clone)]
+struct SummarizerRuntimeConfig {
     api_url: String,
     api_key: Option<String>,
     model: String,
+}
+
+#[derive(Clone)]
+pub struct TurnSummarizer {
+    client: Client,
+    config: Arc<RwLock<SummarizerRuntimeConfig>>,
 }
 
 impl TurnSummarizer {
@@ -76,20 +111,60 @@ impl TurnSummarizer {
             .unwrap_or_else(|_| Client::new());
         Self {
             client,
-            api_url,
-            api_key: api_key
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty()),
-            model,
+            config: Arc::new(RwLock::new(SummarizerRuntimeConfig {
+                api_url,
+                api_key: normalize_api_key(api_key),
+                model,
+            })),
         }
     }
 
     pub fn from_config(config: &crate::AppConfig) -> Self {
-        Self::new(
-            config.summarizer_api_url.clone(),
-            config.summarizer_api_key.clone(),
-            config.summarizer_model.clone(),
-        )
+        let (api_url, api_key, model) = config.effective_summarizer_config();
+        Self::new(api_url, api_key, model)
+    }
+
+    /// Updates the live endpoint URL, API key, and model across all clones using
+    /// safe key/endpoint pairing from `AppConfig::effective_summarizer_config`.
+    pub fn apply_config(&self, config: &crate::AppConfig) {
+        let (api_url, api_key, model) = config.effective_summarizer_config();
+        self.store_runtime_config(api_url, api_key, model);
+    }
+
+    /// Updates the live endpoint URL, API key, and model from persisted SQLite
+    /// `settings` entries. Reads only summarizer and provider API key entries
+    /// so unrelated invalid settings never block live refresh.
+    pub fn apply_settings_entries(&self, entries: &HashMap<String, Option<String>>) {
+        if entries.is_empty() {
+            return;
+        }
+        let opt = |key: &str| entries.get(key).and_then(|v| v.as_deref());
+        let (api_url, api_key, model) = crate::config::resolve_summarizer_config_fields(
+            opt("summarizer_api_url"),
+            opt("summarizer_model"),
+            None,
+            opt("summarizer_api_key"),
+            opt("gemini_api_key"),
+            opt("openai_api_key"),
+        );
+        self.store_runtime_config(api_url, api_key, model);
+    }
+
+    fn store_runtime_config(&self, api_url: String, api_key: Option<String>, model: String) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.api_url = api_url;
+        guard.api_key = normalize_api_key(api_key);
+        guard.model = model;
+    }
+
+    fn snapshot_config(&self) -> SummarizerRuntimeConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -101,19 +176,52 @@ impl TurnSummarizer {
     }
 
     pub async fn summarize(&self, input: &SummaryInput) -> SummaryResult {
-        let Some(api_key) = self.api_key.as_deref() else {
+        let cfg = self.snapshot_config();
+        if cfg.api_key.is_none() {
             return deterministic_fallback_summary(input);
-        };
+        }
 
-        match self.call_api(api_key, input).await {
+        match self.call_api(&cfg, input).await {
             Ok(res) => res,
             Err(_) => deterministic_fallback_summary(input),
         }
     }
 
-    async fn call_api(&self, api_key: &str, input: &SummaryInput) -> Result<SummaryResult, ()> {
+    async fn post_chat_completion_text(
+        &self,
+        cfg: &SummarizerRuntimeConfig,
+        body: &Value,
+    ) -> Result<String, ()> {
+        let api_key = cfg.api_key.as_deref().ok_or(())?;
+        let resp = self
+            .client
+            .post(&cfg.api_url)
+            .bearer_auth(api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or(())
+    }
+
+    async fn call_api(
+        &self,
+        cfg: &SummarizerRuntimeConfig,
+        input: &SummaryInput,
+    ) -> Result<SummaryResult, ()> {
         let body = json!({
-            "model": self.model,
+            "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 {
@@ -153,29 +261,8 @@ impl TurnSummarizer {
             }
         });
 
-        let resp = self
-            .client
-            .post(&self.api_url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-
-        if !resp.status().is_success() {
-            return Err(());
-        }
-
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(())?;
-
-        let raw: RawSummaryPayload = serde_json::from_str(content).map_err(|_| ())?;
+        let content = self.post_chat_completion_text(cfg, &body).await?;
+        let raw: RawSummaryPayload = serde_json::from_str(&content).map_err(|_| ())?;
         let status = AttentionReason::parse(&raw.status).unwrap_or(input.reason);
         let summary = compact_text(&raw.summary, MAX_SUMMARY_CHARS);
         if summary.is_empty() {
@@ -206,18 +293,16 @@ impl TurnSummarizer {
                 .unwrap_or_default();
         }
 
-        let Some(api_key) = self.api_key.as_deref() else {
+        let cfg = self.snapshot_config();
+        if cfg.api_key.is_none() {
             return deterministic_compact_history(
                 previous_summary,
                 messages,
                 MAX_COMPACTED_HISTORY_CHARS,
             );
-        };
+        }
 
-        match self
-            .call_compact_api(api_key, previous_summary, messages)
-            .await
-        {
+        match self.call_compact_api(&cfg, previous_summary, messages).await {
             Ok(summary) if !summary.is_empty() => summary,
             _ => deterministic_compact_history(
                 previous_summary,
@@ -229,7 +314,7 @@ impl TurnSummarizer {
 
     async fn call_compact_api(
         &self,
-        api_key: &str,
+        cfg: &SummarizerRuntimeConfig,
         previous_summary: Option<&str>,
         messages: &[crate::OrchestratorMessage],
     ) -> Result<String, ()> {
@@ -260,7 +345,7 @@ impl TurnSummarizer {
         user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
 
         let body = json!({
-            "model": self.model,
+            "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": HISTORY_COMPACTION_SYSTEM_PROMPT },
@@ -268,27 +353,88 @@ impl TurnSummarizer {
             ]
         });
 
-        let resp = self
-            .client
-            .post(&self.api_url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-        if !resp.status().is_success() {
-            return Err(());
-        }
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(())?;
-        Ok(compact_text(content, MAX_COMPACTED_HISTORY_CHARS))
+        let content = self.post_chat_completion_text(cfg, &body).await?;
+        Ok(compact_text(&content, MAX_COMPACTED_HISTORY_CHARS))
     }
+
+    pub async fn refine_prompt(&self, input: &PromptRefinementInput) -> String {
+        let fallback = deterministic_fallback_refined_prompt(input);
+        if fallback.is_empty() {
+            return String::new();
+        }
+
+        let cfg = self.snapshot_config();
+        if cfg.api_key.is_none() {
+            return fallback;
+        }
+
+        match self.call_refine_prompt_api(&cfg, input).await {
+            Ok(refined) if !refined.is_empty() => refined,
+            _ => fallback,
+        }
+    }
+
+    async fn call_refine_prompt_api(
+        &self,
+        cfg: &SummarizerRuntimeConfig,
+        input: &PromptRefinementInput,
+    ) -> Result<String, ()> {
+        let user_prompt = build_prompt_refinement_user_prompt(input)?;
+        let body = json!({
+            "model": cfg.model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": PROMPT_REFINEMENT_SYSTEM_PROMPT },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+
+        self.post_chat_completion_text(cfg, &body).await
+    }
+}
+
+fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, ()> {
+    let mode_line = match &input.mode {
+        PromptRefinementMode::Dispatch => {
+            "Target mode: Dispatch to the focused Worker. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
+        }
+        PromptRefinementMode::Skill { skill_name } => {
+            format!(
+                "Target mode: Skill prompt for '{skill_name}'. Strip skill invocation framing and keep only the prompt arguments for the skill."
+            )
+        }
+        PromptRefinementMode::InlineWorkerCreate => {
+            "Target mode: Inline Worker creation prompt. Strip project, model, provider, branch, and Worker naming setup phrasing and keep only the task instructions for the new Worker.".to_string()
+        }
+    };
+
+    let lines: Vec<String> = input
+        .dialogue
+        .iter()
+        .filter_map(|turn| {
+            let text = turn.text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                let label = match turn.role {
+                    PromptDialogueRole::User => "User",
+                    PromptDialogueRole::Orchestrator => "Orchestrator",
+                };
+                Some(format!("[{label}] {text}"))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return Err(());
+    }
+
+    Ok(format!("{mode_line}\n\nDialogue:\n{}", lines.join("\n")))
+}
+
+fn normalize_api_key(api_key: Option<String>) -> Option<String> {
+    api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 pub fn build_user_prompt(input: &SummaryInput) -> String {
@@ -407,6 +553,16 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
             }
         }
     }
+}
+
+pub fn deterministic_fallback_refined_prompt(input: &PromptRefinementInput) -> String {
+    input
+        .dialogue
+        .iter()
+        .filter(|turn| turn.role == PromptDialogueRole::User)
+        .flat_map(|turn| turn.text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn compact_text(input: &str, max_chars: usize) -> String {

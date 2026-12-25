@@ -75,6 +75,32 @@ impl DaemonRuntime {
             .ok_or(DaemonError::WorkerNotFound(target_id))
     }
 
+    /// Resolves a target Worker by optional exact ID, exact live name, unique
+    /// live substring, or current Focus when omitted/blank.
+    pub fn find_target_worker(&self, worker_id: Option<&str>) -> Option<Worker> {
+        let trimmed = worker_id.map(str::trim).filter(|s| !s.is_empty());
+        let Some(query) = trimmed else {
+            return self.resolve_target_worker(None).ok();
+        };
+        if let Ok(Some(exact)) = self.store().get_worker(query) {
+            return Some(exact);
+        }
+        let lower = query.to_lowercase();
+        let workers = self.store().list_workers(false).ok()?;
+        if let Some(w) = workers.iter().find(|w| w.name.to_lowercase() == lower) {
+            return Some(w.clone());
+        }
+        let mut matches = workers.into_iter().filter(|w| {
+            w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower)
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    }
+
     /// Dispatches a message to a Worker (defaults to focused Worker).
     /// Marks `last_turn_source = Voice` and status `Running`, then delegates to the backend.
     ///
