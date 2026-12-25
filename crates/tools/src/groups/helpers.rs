@@ -8,6 +8,9 @@ pub(crate) fn compact_agent_json(agent: &Agent) -> Value {
     obj.insert("name".to_string(), json!(agent.name));
     obj.insert("cli".to_string(), json!(agent.cli.as_str()));
     obj.insert("status".to_string(), json!(agent.status.as_str()));
+    if let Some(prev) = agent.previous_status {
+        obj.insert("previous_status".to_string(), json!(prev.as_str()));
+    }
     if let Some(branch) = agent.branch_name.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("branch_name".to_string(), json!(branch));
     }
