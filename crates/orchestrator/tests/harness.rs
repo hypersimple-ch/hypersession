@@ -504,19 +504,20 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
     })
     .await;
 
-    let st = state.lock().unwrap();
-    assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
-    assert!(
-        st.update_calls.is_empty(),
-        "must prefer tool-only update_tools over full update_session"
-    );
-    assert_eq!(st.update_tools_calls[0].len(), 14);
-    assert!(
-        !st.update_tools_calls[0]
-            .iter()
-            .any(|t| t.name == "list_projects")
-    );
-    drop(st);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
+        assert!(
+            st.update_calls.is_empty(),
+            "must prefer tool-only update_tools over full update_session"
+        );
+        assert_eq!(st.update_tools_calls[0].len(), 14);
+        assert!(
+            !st.update_tools_calls[0]
+                .iter()
+                .any(|t| t.name == "list_projects")
+        );
+    }
 
     handle.shutdown().await;
 }
@@ -570,17 +571,18 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
     })
     .await;
 
-    let st = state.lock().unwrap();
-    assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
-    let (cfg, resumed) = &st.connect_calls[1];
-    assert!(*resumed, "reconnect must mark resumed=true");
-    assert_eq!(cfg.tools.len(), 14);
-    assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
-    assert!(
-        cfg.instructions.contains("Remember the billing bug"),
-        "reconnect must preserve SQLite conversation context"
-    );
-    drop(st);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
+        let (cfg, resumed) = &st.connect_calls[1];
+        assert!(*resumed, "reconnect must mark resumed=true");
+        assert_eq!(cfg.tools.len(), 14);
+        assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
+        assert!(
+            cfg.instructions.contains("Remember the billing bug"),
+            "reconnect must preserve SQLite conversation context"
+        );
+    }
 
     handle.shutdown().await;
 }
@@ -1266,14 +1268,15 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     .await;
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let st = state.lock().unwrap();
-    assert!(st.connect_calls[1].1, "second connect must be resumed=true");
-    assert_eq!(
-        st.sent_silent.len(),
-        1,
-        "standby pending_silent_syncs must be cleared on resumed wake instead of re-injected"
-    );
-    drop(st);
+    {
+        let st = state.lock().unwrap();
+        assert!(st.connect_calls[1].1, "second connect must be resumed=true");
+        assert_eq!(
+            st.sent_silent.len(),
+            1,
+            "standby pending_silent_syncs must be cleared on resumed wake instead of re-injected"
+        );
+    }
 
     handle.shutdown().await;
 }

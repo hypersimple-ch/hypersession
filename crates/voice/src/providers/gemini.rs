@@ -539,6 +539,17 @@ impl GeminiLiveSession {
     }
 }
 
+impl GeminiLiveSession {
+    fn check_tool_update_supported(&self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        if !self.started_with_tools && self.non_minimal_thinking && !tools.is_empty() {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                VoiceProvider::Gemini.as_str(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RealtimeSession for GeminiLiveSession {
     fn provider(&self) -> VoiceProvider {
@@ -619,11 +630,7 @@ impl RealtimeSession for GeminiLiveSession {
     }
 
     async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
-        if !self.started_with_tools && self.non_minimal_thinking && !config.tools.is_empty() {
-            return Err(VoiceError::UnsupportedSessionUpdate(
-                VoiceProvider::Gemini.as_str(),
-            ));
-        }
+        self.check_tool_update_supported(&config.tools)?;
         let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
         let tools = serialize_gemini_tools(&config.tools);
         ws.send_json(&json!({
@@ -638,11 +645,7 @@ impl RealtimeSession for GeminiLiveSession {
     }
 
     async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
-        if !self.started_with_tools && self.non_minimal_thinking && !tools.is_empty() {
-            return Err(VoiceError::UnsupportedSessionUpdate(
-                VoiceProvider::Gemini.as_str(),
-            ));
-        }
+        self.check_tool_update_supported(tools)?;
         let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
         let serialized = serialize_gemini_tools(tools);
         ws.send_json(&json!({

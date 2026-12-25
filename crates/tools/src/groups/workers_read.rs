@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hypersession_core::{ToolSpec, compact_text};
+use hypersession_core::ToolSpec;
 use hypersession_daemon::{DaemonError, DaemonRuntime, WorkerContext};
 use serde_json::{Value, json};
 
@@ -184,17 +184,18 @@ impl Tool for ReadWorkerContextTool {
                 let mut truncated = false;
                 let mut kept_rev = Vec::new();
                 for entry in entries.into_iter().rev() {
-                    let collapsed_len = entry
-                        .text
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .count();
-                    let text = compact_text(&entry.text, MAX_CONTEXT_ENTRY_CHARS);
-                    if collapsed_len > MAX_CONTEXT_ENTRY_CHARS {
+                    let collapsed = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let text = if collapsed.chars().count() > MAX_CONTEXT_ENTRY_CHARS {
                         truncated = true;
-                    }
+                        let mut out: String = collapsed
+                            .chars()
+                            .take(MAX_CONTEXT_ENTRY_CHARS.saturating_sub(1))
+                            .collect();
+                        out.push('…');
+                        out
+                    } else {
+                        collapsed
+                    };
                     let len = text.chars().count();
                     if !kept_rev.is_empty() && total_chars + len > MAX_CONTEXT_TOTAL_CHARS {
                         truncated = true;
@@ -217,13 +218,16 @@ impl Tool for ReadWorkerContextTool {
                 Ok(out)
             }
             WorkerContext::ScreenText { text } => {
+                const TRUNCATION_PREFIX: &str = "… [truncated]\n";
                 let char_count = text.chars().count();
                 if char_count > MAX_CONTEXT_TOTAL_CHARS {
-                    let skip = char_count - MAX_CONTEXT_TOTAL_CHARS;
+                    let keep = MAX_CONTEXT_TOTAL_CHARS
+                        .saturating_sub(TRUNCATION_PREFIX.chars().count());
+                    let skip = char_count.saturating_sub(keep);
                     let tail: String = text.chars().skip(skip).collect();
                     Ok(json!({
                         "kind": "screen_text",
-                        "text": format!("… [truncated]\n{tail}"),
+                        "text": format!("{TRUNCATION_PREFIX}{tail}"),
                         "truncated": true,
                     }))
                 } else {

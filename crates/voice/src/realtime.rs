@@ -180,15 +180,27 @@ impl ProviderEndpointConfig {
                         .map(hypersession_core::config::parse_custom_vocabulary)
                         .unwrap_or_default();
                 }
-                if let Some(raw) = get("gemini_compression_trigger_tokens")
-                    && let Ok(tokens) = raw.parse::<u64>()
-                {
-                    self.compression_trigger_tokens = tokens;
+                if let Some(raw) = get("gemini_compression_trigger_tokens") {
+                    match raw.parse::<u64>() {
+                        Ok(tokens) => self.compression_trigger_tokens = tokens,
+                        Err(err) => tracing::warn!(
+                            key = "gemini_compression_trigger_tokens",
+                            value = %raw,
+                            %err,
+                            "ignoring invalid compression threshold setting"
+                        ),
+                    }
                 }
-                if let Some(raw) = get("gemini_compression_target_tokens")
-                    && let Ok(tokens) = raw.parse::<u64>()
-                {
-                    self.compression_target_tokens = tokens;
+                if let Some(raw) = get("gemini_compression_target_tokens") {
+                    match raw.parse::<u64>() {
+                        Ok(tokens) => self.compression_target_tokens = tokens,
+                        Err(err) => tracing::warn!(
+                            key = "gemini_compression_target_tokens",
+                            value = %raw,
+                            %err,
+                            "ignoring invalid compression threshold setting"
+                        ),
+                    }
                 }
                 if let Some(v) = get("gemini_api_base_url") {
                     self.api_base_url = v;

@@ -490,8 +490,8 @@ impl OrchestratorHarness {
             }
         }
 
-        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
         self.refresh_voice_config_from_store();
+        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
         self.cancel_all_in_flight_tools();
         if let Some(mut old) = self.session.take() {
             let _ = old.close().await;
