@@ -315,15 +315,6 @@ impl DaemonRuntime {
         }
     }
 
-    /// Removes the Attention Queue item for `agent_id` and notifies subscribers if removed.
-    pub fn acknowledge_attention(&self, agent_id: &str) -> Result<bool, DaemonError> {
-        let removed = self.store.remove_attention_for_agent(agent_id)?;
-        if removed {
-            self.notify_changed();
-        }
-        Ok(removed)
-    }
-
     pub fn record_orchestrator_message(&self, msg: &OrchestratorMessage) -> Result<(), DaemonError> {
         self.store.append_orchestrator_message(msg)?;
         self.notify_changed();

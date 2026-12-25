@@ -122,16 +122,6 @@ impl RuntimeFrontend for FakeFrontend {
                 self.bump();
                 Ok(FrontendOutcome::Ack)
             }
-            FrontendCommand::AcknowledgeAttention { agent_id } => {
-                let mut snap = self.snapshot.lock().unwrap();
-                let before = snap.attention.len();
-                snap.attention.retain(|a| a.agent_id != agent_id);
-                snap.status.attention_count = snap.attention.len();
-                let acknowledged = snap.attention.len() < before;
-                drop(snap);
-                self.bump();
-                Ok(FrontendOutcome::AttentionAcknowledged { acknowledged })
-            }
             FrontendCommand::LoadSettings => Ok(FrontendOutcome::SettingsLoaded {
                 config: self.settings.lock().unwrap().clone(),
             }),
@@ -300,7 +290,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
 }
 
 #[tokio::test]
-async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
+async fn tui_supports_quick_spawn_modal_space_ptt_and_voice_toggle() {
     let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
     snap.status.attention_count = 1;
     snap.attention.push(AttentionItem {
@@ -402,23 +392,15 @@ async fn tui_supports_quick_spawn_modal_ack_space_ptt_and_voice_toggle() {
         .unwrap();
     let txt = buffer_text(&terminal);
     assert!(txt.contains("MIC:PTT"), "{txt}");
+    assert!(!txt.contains("a:ack"), "footer should not contain a:ack:\n{txt}");
 
     let _ = rev_rx.borrow_and_update();
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
-        KeyAction::AcknowledgeAttention
+        KeyAction::None
     );
-    let wid = frontend.snapshot().attention[0].agent_id.clone();
-    let outcome = frontend
-        .execute(FrontendCommand::AcknowledgeAttention { agent_id: wid })
-        .await
-        .unwrap();
-    assert_eq!(
-        outcome,
-        FrontendOutcome::AttentionAcknowledged { acknowledged: true }
-    );
-    assert!(frontend.snapshot().attention.is_empty());
-    assert!(rev_rx.has_changed().unwrap());
+    assert_eq!(frontend.snapshot().attention.len(), 1);
+    assert!(!rev_rx.has_changed().unwrap());
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),

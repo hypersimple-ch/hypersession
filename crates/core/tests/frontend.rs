@@ -162,9 +162,6 @@ fn frontend_types_roundtrip_json() {
         FrontendCommand::SwitchFocus {
             agent_id: "w-1".into(),
         },
-        FrontendCommand::AcknowledgeAttention {
-            agent_id: "w-1".into(),
-        },
         FrontendCommand::SpawnAgent {
             project: "api".into(),
             name: Some("api-fix".into()),
@@ -269,7 +266,6 @@ fn frontend_types_roundtrip_json() {
         FrontendOutcome::AgentArchived {
             agent: snap.agents[0].clone(),
         },
-        FrontendOutcome::AttentionAcknowledged { acknowledged: true },
         FrontendOutcome::SettingsLoaded {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
         },
