@@ -8,8 +8,9 @@ pub mod summarizer;
 pub mod types;
 
 pub use attention::{
-    evaluate_turn_boundary, format_silent_context_sync, format_turn_boundary_prompt,
-    format_turn_boundary_prompt_with_questions, preview_turn_boundary,
+    agent_priority_rank, attention_reason_for_status, cmp_agents_by_attention_priority,
+    default_attention_summary, evaluate_turn_boundary, format_silent_context_sync,
+    format_turn_boundary_prompt, format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
 pub use config::{
     AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
@@ -25,7 +26,7 @@ pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     project_name, resolve_project, resolve_recent_project_names,
 };
-pub use store::{Store, StoreError};
+pub use store::{Store, StoreError, StoreSnapshot};
 pub use summarizer::{
     HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
     PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole, PromptDialogueTurn,

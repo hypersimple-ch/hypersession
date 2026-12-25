@@ -189,6 +189,7 @@ impl DaemonRuntime {
                         model: None,
                         status: AgentStatus::Idle,
                         previous_status: None,
+                        attention_since: None,
                         last_summary: None,
                         needs_from_user: None,
                         pending_question: None,
@@ -219,7 +220,6 @@ impl DaemonRuntime {
                 }
                 agent.updated_at = now;
                 self.store.upsert_agent(&agent)?;
-                sync_attention_for_agent_status(&self.store, &agent)?;
                 self.notify_changed();
                 Ok(None)
             }
@@ -236,7 +236,6 @@ impl DaemonRuntime {
                 }
                 agent.updated_at = now;
                 self.store.upsert_agent(&agent)?;
-                let _ = self.store.remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
                 Ok(None)
             }
@@ -258,7 +257,13 @@ impl DaemonRuntime {
                 agent.updated_at = Utc::now().to_rfc3339();
                 self.store.upsert_agent(&agent)?;
 
-                let item = enqueue_attention(&self.store, &agent, AttentionReason::NeedsInput, &summary.summary, summary.needs_from_user.clone())?;
+                let item = build_attention_item(
+                    &self.store,
+                    &agent,
+                    AttentionReason::NeedsInput,
+                    &summary.summary,
+                    summary.needs_from_user.clone(),
+                );
                 info!(
                     agent = %agent.name,
                     agent_id = %agent.id,
@@ -287,7 +292,6 @@ impl DaemonRuntime {
                 }
                 agent.updated_at = now;
                 self.store.upsert_agent(&agent)?;
-                let _ = self.store.remove_attention_for_agent(&agent.id)?;
                 self.notify_changed();
                 Ok(None)
             }
@@ -344,13 +348,13 @@ impl DaemonRuntime {
                     && resolved_kitty_focused == Some(true)
                     && summary.status == AttentionReason::Completed;
 
-                let item = enqueue_attention(
+                let item = build_attention_item(
                     &self.store,
                     &agent,
                     summary.status,
                     &summary.summary,
                     summary.needs_from_user.clone(),
-                )?;
+                );
 
                 let ev = if is_silent_keyboard_completion {
                     let text = format_silent_context_sync(
@@ -537,6 +541,7 @@ fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &
         model: None,
         status,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -547,70 +552,33 @@ fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &
     }
 }
 
-pub(crate) fn enqueue_attention(
+fn build_attention_item(
     store: &hypersession_core::Store,
     agent: &Agent,
     reason: AttentionReason,
     summary: &str,
     needs_from_user: Option<String>,
-) -> Result<AttentionItem, DaemonError> {
-    let now = Utc::now().to_rfc3339();
-    let item = AttentionItem {
-        id: format!("att-{}", Uuid::new_v4().simple()),
+) -> AttentionItem {
+    let created_at = store
+        .get_agent(&agent.id)
+        .ok()
+        .flatten()
+        .and_then(|a| a.attention_since)
+        .unwrap_or_else(|| agent.updated_at.clone());
+    AttentionItem {
+        id: format!("att-{}", agent.id),
         agent_id: agent.id.clone(),
         agent_name: agent.name.clone(),
         reason,
         summary: summary.to_string(),
         needs_from_user,
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    store.upsert_attention(&item)?;
-    Ok(item)
+        created_at,
+        updated_at: agent.updated_at.clone(),
+    }
 }
 
-/// Ensures Attention Queue membership strictly matches `agent.status`:
-/// - `Running` / `Archived`: removes any existing queue item.
-/// - `NeedsInput` / `Failed` / `Interrupted` / `Completed` / `Idle`: ensures a queue item exists
-///   with the matching urgency reason (preserving `created_at` when staying in the same tier).
-pub(crate) fn sync_attention_for_agent_status(
-    store: &hypersession_core::Store,
-    agent: &Agent,
-) -> Result<Option<AttentionItem>, DaemonError> {
-    let reason = match agent.status {
-        AgentStatus::Running | AgentStatus::Archived => {
-            let _ = store.remove_attention_for_agent(&agent.id)?;
-            return Ok(None);
-        }
-        AgentStatus::NeedsInput => AttentionReason::NeedsInput,
-        AgentStatus::Failed => AttentionReason::Failed,
-        AgentStatus::Interrupted => AttentionReason::Interrupted,
-        AgentStatus::Completed => AttentionReason::Completed,
-        AgentStatus::Idle => AttentionReason::Idle,
-    };
-    let summary = agent
-        .last_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| match reason {
-            AttentionReason::NeedsInput => {
-                format!("{} needs input to proceed.", agent.name)
-            }
-            AttentionReason::Failed => format!("{} failed its turn.", agent.name),
-            AttentionReason::Interrupted => format!("{} stopped unexpectedly.", agent.name),
-            AttentionReason::Completed => format!("{} completed its turn.", agent.name),
-            AttentionReason::Idle => {
-                format!("{} is idle and ready for instructions.", agent.name)
-            }
-        });
-    let item = enqueue_attention(store, agent, reason, &summary, agent.needs_from_user.clone())?;
-    Ok(Some(item))
-}
-
-/// Archives an Agent, clears its pending question and previous status, removes any
-/// Attention Queue entry, and clears logical Focus if this Agent was focused.
+/// Archives an Agent, clears its pending question and previous status, and clears
+/// logical Focus if this Agent was focused.
 /// Live handle fields are preserved so reconciliation does not re-adopt it.
 pub(crate) fn mark_agent_archived(
     store: &hypersession_core::Store,
@@ -619,18 +587,18 @@ pub(crate) fn mark_agent_archived(
 ) -> Result<(), DaemonError> {
     agent.status = AgentStatus::Archived;
     agent.previous_status = None;
+    agent.attention_since = None;
     agent.pending_question = None;
     agent.updated_at = now.to_string();
     store.upsert_agent(agent)?;
-    let _ = store.remove_attention_for_agent(&agent.id)?;
     if store.get_focus()?.as_deref() == Some(agent.id.as_str()) {
         store.set_focus(None)?;
     }
     Ok(())
 }
 
-/// Transitions an Agent to `Interrupted`, preserving its prior status, clearing
-/// pending question and live terminal handles, and syncing the Attention Queue.
+/// Transitions an Agent to `Interrupted`, preserving its prior status and clearing
+/// pending question and live terminal handles.
 pub(crate) fn mark_agent_interrupted(
     store: &hypersession_core::Store,
     agent: &mut Agent,
@@ -644,7 +612,6 @@ pub(crate) fn mark_agent_interrupted(
     agent.proc_start_time = None;
     agent.updated_at = now.to_string();
     store.upsert_agent(agent)?;
-    sync_attention_for_agent_status(store, agent)?;
     Ok(())
 }
 

@@ -308,6 +308,7 @@ pub fn sample_agent(id: &str, cli: hypersession_core::AgentCli, pid: u32) -> Age
         model: None,
         status: hypersession_core::AgentStatus::Idle,
         previous_status: None,
+        attention_since: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

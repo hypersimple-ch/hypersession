@@ -636,7 +636,6 @@ impl DaemonRuntime {
                 if dirty {
                     next.updated_at = now.clone();
                     self.store.upsert_agent(&next)?;
-                    events::sync_attention_for_agent_status(&self.store, &next)?;
                     report.updated.push(next.id);
                 }
             } else if let Some(idx) = find_matching_interrupted_agent(&interrupted_agents, item) {
@@ -656,7 +655,6 @@ impl DaemonRuntime {
                 next.pending_question = None;
                 next.updated_at = now.clone();
                 self.store.upsert_agent(&next)?;
-                events::sync_attention_for_agent_status(&self.store, &next)?;
                 report.reattached.push(next.id);
             } else if matches_archived_agent(&archived_agents, item) {
                 continue;
@@ -684,6 +682,7 @@ impl DaemonRuntime {
                     model: None,
                     status: item.status,
                     previous_status: None,
+                    attention_since: None,
                     last_summary: None,
                     needs_from_user: None,
                     pending_question: None,
@@ -693,7 +692,6 @@ impl DaemonRuntime {
                     updated_at: now.clone(),
                 };
                 self.store.upsert_agent(&agent)?;
-                events::sync_attention_for_agent_status(&self.store, &agent)?;
                 report.adopted.push(id);
             }
         }
@@ -809,10 +807,12 @@ impl DaemonRuntime {
     }
 
     pub fn status(&self) -> DaemonStatus {
+        let snap = self.store.snapshot(0).ok();
         let st = self.state.lock().expect("runtime state mutex poisoned");
-        let focused_agent_id = self.store.get_focus().unwrap_or(None);
-        let agent_count = self.store.list_agents(false).map(|w| w.len()).unwrap_or(0);
-        let attention_count = self.store.list_attention().map(|a| a.len()).unwrap_or(0);
+        let (focused_agent_id, agent_count, attention_count) = match snap {
+            Some(s) => (s.focused_agent_id, s.agents.len(), s.attention.len()),
+            None => (None, 0, 0),
+        };
 
         DaemonStatus {
             pid: std::process::id(),
@@ -832,19 +832,32 @@ impl DaemonRuntime {
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
-        let status = self.status();
-        let streaming_messages = self
-            .state
-            .lock()
-            .expect("runtime state mutex poisoned")
-            .streaming_messages
-            .clone();
-        let agents = self.store.list_agents(false).unwrap_or_default();
-        let attention = self.store.list_attention().unwrap_or_default();
-        let messages = self
-            .store
-            .list_orchestrator_messages(LOG_HISTORY_LIMIT)
-            .unwrap_or_default();
+        let store_snap = self.store.snapshot(LOG_HISTORY_LIMIT).ok();
+        let (focused_agent_id, agents, attention, messages) = match store_snap {
+            Some(s) => (s.focused_agent_id, s.agents, s.attention, s.messages),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
+        };
+        let (status, streaming_messages) = {
+            let st = self.state.lock().expect("runtime state mutex poisoned");
+            (
+                DaemonStatus {
+                    pid: std::process::id(),
+                    socket_path: self.socket_path.clone(),
+                    voice_state: st.voice_state,
+                    voice_enabled: st.voice_enabled,
+                    provider: st.provider,
+                    muted: st.muted,
+                    ptt_active: st.ptt_active,
+                    aec_enabled: st.aec_enabled,
+                    summarizer_state: self.events.summarizer().state(),
+                    focused_agent_id,
+                    agent_count: agents.len(),
+                    attention_count: attention.len(),
+                    context_usage: st.context_usage.clone(),
+                },
+                st.streaming_messages.clone(),
+            )
+        };
         RuntimeSnapshot {
             status,
             agents,
