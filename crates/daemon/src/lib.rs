@@ -619,6 +619,19 @@ impl DaemonRuntime {
         Ok(agent)
     }
 
+    /// Visual-only presentation: switches the terminal view to the target Agent
+    /// without modifying logical Focus, the Attention Queue, or notifying subscribers.
+    pub async fn present_agent_visual(&self, agent_id: &str) -> Result<Agent, DaemonError> {
+        let agent = self
+            .store
+            .get_agent(agent_id)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
+
+        self.backend.present_agent(&agent).await?;
+
+        Ok(agent)
+    }
+
     pub fn spawn_reconcile_loop(self: &Arc<Self>, interval: Duration) -> ReconcileHandle {
         let runtime = Arc::clone(self);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

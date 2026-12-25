@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -511,6 +511,185 @@ impl TranscriptBuffer {
     }
 }
 
+/// Scans streaming assistant transcript deltas across chunk boundaries for
+/// active (non-`Archived`) Agent names using case-insensitive word-boundary matching,
+/// deduplicating consecutive mentions of the same Agent.
+#[derive(Debug, Default)]
+struct VisualFocusFollower {
+    rolling: String,
+    prev_was_word_char: bool,
+    last_agent_id: Option<String>,
+}
+
+impl VisualFocusFollower {
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn push_delta(&mut self, delta: &str, active_agents: &[(String, String)]) -> Vec<String> {
+        self.rolling.push_str(delta);
+        self.scan(active_agents, false)
+    }
+
+    fn flush(&mut self, active_agents: &[(String, String)]) -> Vec<String> {
+        let matched = self.scan(active_agents, true);
+        self.rolling.clear();
+        self.prev_was_word_char = false;
+        matched
+    }
+
+    fn reset(&mut self) {
+        self.rolling.clear();
+        self.prev_was_word_char = false;
+        self.last_agent_id = None;
+    }
+
+    fn scan(&mut self, active_agents: &[(String, String)], flush: bool) -> Vec<String> {
+        if self.rolling.is_empty() {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<(&str, Vec<char>)> = active_agents
+            .iter()
+            .filter_map(|(id, name)| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let chars: Vec<char> = trimmed.to_lowercase().chars().collect();
+                if chars.is_empty() {
+                    None
+                } else {
+                    Some((id.as_str(), chars))
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            if flush {
+                self.rolling.clear();
+                self.prev_was_word_char = false;
+            }
+            return Vec::new();
+        }
+        // Longest name first so e.g. "alpha-api" beats "alpha" at the same offset.
+        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        let max_pat_chars = candidates[0].1.len();
+
+        let mut lower: Vec<(char, usize, usize)> = Vec::with_capacity(self.rolling.len());
+        for (orig_start, c) in self.rolling.char_indices() {
+            let orig_end = orig_start + c.len_utf8();
+            for lc in c.to_lowercase() {
+                lower.push((lc, orig_start, orig_end));
+            }
+        }
+
+        let mut emitted = Vec::new();
+        let mut consumed_byte = 0usize;
+        let mut i = 0usize;
+        let mut pending_end_match_start: Option<usize> = None;
+
+        while i < lower.len() {
+            let start_ok = if i == 0 {
+                !self.prev_was_word_char
+            } else {
+                !Self::is_word_char(lower[i - 1].0)
+            };
+
+            if start_ok {
+                let mut matched_len = None;
+                let mut matched_id = None;
+                for (id, pat) in &candidates {
+                    let plen = pat.len();
+                    if i + plen <= lower.len()
+                        && pat
+                            .iter()
+                            .enumerate()
+                            .all(|(k, &pc)| lower[i + k].0 == pc)
+                    {
+                        if i + plen < lower.len() {
+                            if !Self::is_word_char(lower[i + plen].0) {
+                                matched_len = Some(plen);
+                                matched_id = Some(*id);
+                                break;
+                            }
+                        } else if flush {
+                            matched_len = Some(plen);
+                            matched_id = Some(*id);
+                            break;
+                        } else {
+                            // Touching end of current delta without trailing delimiter;
+                            // retain from here until more text or completion arrives.
+                            pending_end_match_start = Some(lower[i].1);
+                            break;
+                        }
+                    }
+                }
+
+                if let (Some(plen), Some(id)) = (matched_len, matched_id) {
+                    if self.last_agent_id.as_deref() != Some(id) {
+                        self.last_agent_id = Some(id.to_string());
+                        emitted.push(id.to_string());
+                    }
+                    consumed_byte = lower[i + plen - 1].2;
+                    i += plen;
+                    continue;
+                }
+                if pending_end_match_start.is_some() {
+                    break;
+                }
+            }
+            i += 1;
+        }
+
+        if flush {
+            self.rolling.clear();
+            self.prev_was_word_char = false;
+            return emitted;
+        }
+
+        let mut trim_to = consumed_byte;
+        if let Some(pending_start) = pending_end_match_start {
+            trim_to = trim_to.max(pending_start);
+        } else if self.rolling.len().saturating_sub(trim_to) > max_pat_chars.saturating_mul(4) + 64
+        {
+            // Bound rolling buffer while keeping enough suffix for any cross-chunk Agent name.
+            let keep_min = max_pat_chars.saturating_mul(4) + 8;
+            let raw_target = self.rolling.len().saturating_sub(keep_min);
+            if raw_target > trim_to {
+                let safe_target = self
+                    .rolling
+                    .char_indices()
+                    .map(|(idx, _)| idx)
+                    .find(|&idx| idx >= raw_target)
+                    .unwrap_or(self.rolling.len());
+                trim_to = safe_target;
+            }
+        }
+
+        if trim_to > 0 {
+            if let Some(last_trimmed) = self.rolling[..trim_to].chars().next_back() {
+                self.prev_was_word_char = Self::is_word_char(last_trimmed);
+            }
+            self.rolling.drain(..trim_to);
+        }
+
+        emitted
+    }
+}
+
+struct PendingVisualSwitch {
+    due_at: tokio::time::Instant,
+    agent_id: String,
+}
+
+async fn sleep_until_next_visual_switch(queue: &VecDeque<PendingVisualSwitch>) {
+    if let Some(front) = queue.front() {
+        tokio::time::sleep_until(front.due_at).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Consolidated Orchestrator agent loop composing `DaemonRuntime`, `ToolRegistry`,
 /// `RealtimeModel` adapters, `PromptProfile`, and `AudioIo`.
 pub struct OrchestratorHarness {
@@ -541,6 +720,8 @@ pub struct OrchestratorHarness {
     compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
     transcript_buffer: TranscriptBuffer,
+    visual_focus_follower: VisualFocusFollower,
+    pending_visual_switches: VecDeque<PendingVisualSwitch>,
 }
 
 impl OrchestratorHarness {
@@ -586,6 +767,8 @@ impl OrchestratorHarness {
             compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
             transcript_buffer: TranscriptBuffer::default(),
+            visual_focus_follower: VisualFocusFollower::default(),
+            pending_visual_switches: VecDeque::new(),
         }
     }
 
@@ -791,8 +974,63 @@ impl OrchestratorHarness {
         }
     }
 
+    fn cancel_pending_visual_switches(&mut self) {
+        self.pending_visual_switches.clear();
+        self.visual_focus_follower.reset();
+    }
+
+    fn active_agents_for_visual_focus(&self) -> Vec<(String, String)> {
+        self.runtime
+            .store()
+            .list_agents(false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.status != AgentStatus::Archived)
+            .map(|a| (a.id, a.name))
+            .collect()
+    }
+
+    async fn schedule_visual_switches(&mut self, agent_ids: Vec<String>) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.sync_playback_ends_at(now_ms);
+        let delay_ms = self.activity.playback_ends_at_ms.saturating_sub(now_ms);
+        let base_due = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        for agent_id in agent_ids {
+            let due_at = self
+                .pending_visual_switches
+                .back()
+                .map_or(base_due, |prev| prev.due_at.max(base_due));
+            self.pending_visual_switches
+                .push_back(PendingVisualSwitch { due_at, agent_id });
+        }
+        self.flush_due_visual_switches().await;
+    }
+
+    async fn flush_due_visual_switches(&mut self) {
+        let now = tokio::time::Instant::now();
+        while self
+            .pending_visual_switches
+            .front()
+            .is_some_and(|item| item.due_at <= now)
+        {
+            if let Some(item) = self.pending_visual_switches.pop_front()
+                && let Err(err) = self.runtime.present_agent_visual(&item.agent_id).await
+            {
+                debug!(
+                    agent_id = %item.agent_id,
+                    %err,
+                    "visual-only agent presentation failed"
+                );
+            }
+        }
+    }
+
     async fn sleep(&mut self) {
         self.cancel_all_in_flight_tools();
+        self.cancel_pending_visual_switches();
         if let Some(mut session) = self.session.take() {
             let _ = session.close().await;
         }
@@ -1183,6 +1421,9 @@ impl OrchestratorHarness {
                 Some(pcm16) = mic_rx.recv() => {
                     self.handle_mic_frame(pcm16).await;
                 }
+                _ = sleep_until_next_visual_switch(&self.pending_visual_switches), if !self.pending_visual_switches.is_empty() => {
+                    self.flush_due_visual_switches().await;
+                }
                 _ = idle_tick.tick() => {
                     self.maybe_flush_pending_tools_sync().await;
                     self.maybe_flush_pending_instructions_sync().await;
@@ -1195,6 +1436,7 @@ impl OrchestratorHarness {
                         }
                         Ok(None) => {
                             self.session = None;
+                            self.cancel_pending_visual_switches();
                             self.transcript_buffer.clear();
                             self.runtime.clear_all_streaming_messages();
                             self.sync_voice_state_to_runtime();
@@ -1325,6 +1567,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.cancel_all_in_flight_tools();
+                self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
                 self.runtime.clear_all_streaming_messages();
                 self.sync_voice_state_to_runtime();
@@ -1332,6 +1575,7 @@ impl OrchestratorHarness {
             ModelEvent::SpeechStarted => {
                 // Barge-in playback flush.
                 self.playback_ring.flush();
+                self.cancel_pending_visual_switches();
                 self.activity.user_speaking = true;
                 self.activity.output_audio_playing = false;
                 self.activity.playback_ends_at_ms = 0;
@@ -1402,12 +1646,20 @@ impl OrchestratorHarness {
                 self.mark_active();
                 self.runtime
                     .append_streaming_delta(OrchestratorRole::Assistant, None, &delta);
+                let active_agents = self.active_agents_for_visual_focus();
+                let matched = self
+                    .visual_focus_follower
+                    .push_delta(&delta, &active_agents);
+                self.schedule_visual_switches(matched).await;
             }
             ModelEvent::AssistantTranscriptCompleted { transcript } => {
                 self.mark_active();
                 self.transcript_buffer.complete_assistant_turn(&transcript);
                 self.runtime
                     .finish_streaming_message(OrchestratorRole::Assistant, None);
+                let active_agents = self.active_agents_for_visual_focus();
+                let matched = self.visual_focus_follower.flush(&active_agents);
+                self.schedule_visual_switches(matched).await;
                 if !transcript.trim().is_empty() {
                     self.persist_message(OrchestratorRole::Assistant, &transcript, None, None);
                 }
@@ -1612,6 +1864,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::Error { message } => {
                 warn!(%message, "RealtimeSession reported error");
+                self.cancel_pending_visual_switches();
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Error);
             }
