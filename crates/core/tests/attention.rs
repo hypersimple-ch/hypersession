@@ -164,7 +164,7 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_agents() {
     assert!(prompt1.contains("Pick PKCE or implicit"));
     assert!(prompt1.contains("Pick OAuth mode"));
 
-    // Clear Focus -> now both w1 (NeedsInput) and w2 (Completed) are candidates -> Briefing ordered by urgency.
+    // Clear Focus -> now both w1 (Completed) and w2 (Failed) are candidates -> FocusNext picks highest-priority (Failed).
     store.set_focus(None).unwrap();
     store
         .upsert_attention(&attention_item(
@@ -190,22 +190,20 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_agents() {
         .unwrap();
     let d2 = evaluate_turn_boundary(&store).unwrap();
     match &d2 {
-        TurnBoundaryDecision::Briefing { candidates } => {
-            assert_eq!(candidates.len(), 2);
+        TurnBoundaryDecision::FocusNext { candidate } => {
             // Urgency ordering: Failed (w2) before Completed (w1).
-            assert_eq!(candidates[0].agent_id, "w2");
-            assert_eq!(candidates[1].agent_id, "w1");
+            assert_eq!(candidate.agent_id, "w2");
+            assert_eq!(candidate.reason, AttentionReason::Failed);
         }
-        other => panic!("expected Briefing, got {other:?}"),
+        other => panic!("expected FocusNext, got {other:?}"),
     }
     assert_eq!(store.list_attention().unwrap().len(), 2);
     let prompt2 = format_turn_boundary_prompt(&d2).unwrap();
-    assert!(prompt2.contains("[PULL_BRIEFING]"));
+    assert!(prompt2.contains("[PULL_FOCUS_NEXT]"));
+    assert!(!prompt2.contains("[PULL_BRIEFING]"));
     assert!(prompt2.contains("Nav"));
     assert!(prompt2.contains("CSS build failed"));
     assert!(prompt2.contains("Retry build?"));
-    assert!(prompt2.contains("Auth"));
-    assert!(prompt2.contains("OAuth flow done"));
 
     let sync = format_silent_context_sync("Nav", "Fixed padding", None);
     assert!(sync.contains("Nav"));

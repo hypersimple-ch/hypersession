@@ -17,7 +17,7 @@ An external coding agent, either adopted from an already-running session or spaw
 _Avoid_: worker, subagent, session, tab
 
 **Focus**:
-The logical Agent currently targeted by the Orchestrator as the active subject of conversation. Logical Focus updates when the user asks to switch Focus, moves on to a single waiting Agent, or targets a specific Agent with a query or tool call, and clears to none during a multi-Agent Briefing. Visual presentation can follow an Agent being spoken about aloud (via audio-synchronized terminal switching) without changing logical Focus; browsing other Agents directly does not shift logical Focus.
+The logical Agent currently targeted by the Orchestrator as the active subject of conversation. Logical Focus updates when the user asks to switch Focus, moves on to the next waiting Agent, or targets a specific Agent with a query or tool call. Visual presentation can follow an Agent being spoken about aloud (via audio-synchronized terminal switching) without changing logical Focus; browsing other Agents directly does not shift logical Focus.
 _Avoid_: active chat, selected window, active tab
 
 ## Coordination
@@ -33,7 +33,3 @@ _Avoid_: notification queue, inbox, event buffer
 **Turn Boundary**:
 A user-initiated pull point (such as asking to move on or check waiting work) where the Orchestrator explicitly evaluates the Attention Queue, excluding the currently focused Agent while keeping it queued. Automatic spoken-reply draining is no longer used.
 _Avoid_: pause, idle window, automatic drain
-
-**Briefing**:
-A concise, urgency-ordered spoken summary of every waiting Agent returned by an on-demand pull evaluation when multiple other Agents wait in the Attention Queue. Logical Focus clears to none while visual presentation follows each Agent as it is named aloud so the user can pick the next Focus.
-_Avoid_: digest, status dump

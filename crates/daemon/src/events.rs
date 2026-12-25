@@ -416,8 +416,7 @@ impl DaemonRuntime {
     /// Pull-based Attention Queue evaluation:
     /// - Excludes the currently focused Agent from "next" candidates while keeping it queued.
     /// - 0 other candidates -> `TurnBoundaryDecision::None` with running Agent summaries and whether the focused Agent is still open and waiting.
-    /// - 1 other candidate -> shifts both logical Focus and visual presentation immediately, returning `TurnBoundaryDecision::FocusNext`.
-    /// - >1 other candidates -> clears logical Focus to `None` without shifting terminal tabs, returning urgency-ordered `TurnBoundaryDecision::Briefing`.
+    /// - 1 or more other candidates -> shifts both logical Focus and visual presentation immediately to the highest-priority (first) waiting Agent, returning `TurnBoundaryDecision::FocusNext`.
     pub async fn drain_attention_queue(
         &self,
     ) -> Result<(TurnBoundaryDecision, Option<String>), DaemonError> {
@@ -438,12 +437,6 @@ impl DaemonRuntime {
             TurnBoundaryDecision::FocusNext { candidate } => {
                 collect_pending(&candidate.agent_id, candidate.reason, &mut pending_by_agent);
                 self.switch_focus(&candidate.agent_id).await?;
-            }
-            TurnBoundaryDecision::Briefing { candidates } => {
-                for candidate in candidates {
-                    collect_pending(&candidate.agent_id, candidate.reason, &mut pending_by_agent);
-                }
-                self.store.set_focus(None)?;
             }
         }
         let prompt = format_turn_boundary_prompt_with_questions(&decision, &pending_by_agent);

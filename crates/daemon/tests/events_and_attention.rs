@@ -196,7 +196,7 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
 }
 
 #[tokio::test]
-async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
+async fn drain_attention_queue_handles_zero_one_and_many_autofocus() {
     let (runtime, transport, store) = make_runtime();
 
     // Register two agents
@@ -301,7 +301,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         vec![w1_id.clone()]
     );
 
-    // >1 other waiting (Focus cleared to none first, both w1 and w2 queued) -> Briefing clears Focus, no tab switch
+    // >1 other waiting (Focus cleared to none first, both w1 and w2 queued) -> FocusNext picks highest-priority (Failed: w2).
     transport.presented_agent_ids.lock().unwrap().clear();
     store.set_focus(None).unwrap();
     runtime
@@ -326,25 +326,24 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         })
         .await
         .unwrap();
-    // Set focus back to w2 temporarily to verify Briefing clears it to None?
-    // Wait: if w2 is focused, only w1 is another candidate (FocusNext).
-    // With Focus None, both w1 and w2 are candidates -> Briefing, Focus stays None, no present_agent.
     let (d2, p2) = runtime.drain_attention_queue().await.unwrap();
     match d2 {
-        TurnBoundaryDecision::Briefing { candidates } => {
-            assert_eq!(candidates.len(), 2);
+        TurnBoundaryDecision::FocusNext { candidate } => {
             // Urgency ordering: Failed (w2) before Completed (w1).
-            assert_eq!(candidates[0].agent_id, w2_id);
-            assert_eq!(candidates[1].agent_id, w1_id);
+            assert_eq!(candidate.agent_id, w2_id);
         }
-        other => panic!("expected Briefing, got {other:?}"),
+        other => panic!("expected FocusNext, got {other:?}"),
     }
-    assert!(p2.unwrap().starts_with("[PULL_BRIEFING]"));
-    assert!(store.get_focus().unwrap().is_none());
+    assert!(p2.unwrap().starts_with("[PULL_FOCUS_NEXT]"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 2);
-    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
+    assert_eq!(
+        *transport.presented_agent_ids.lock().unwrap(),
+        vec![w2_id.clone()]
+    );
 
-    // Register a 3rd waiting agent while w2 is focused -> 2 other candidates (w1, w3) -> Briefing clears Focus to None!
+    // Register a 3rd waiting agent (Idle) while w2 is focused -> 2 other candidates (w1 Completed, w3 Idle) -> FocusNext picks w1!
+    transport.presented_agent_ids.lock().unwrap().clear();
     runtime
         .process_agent_event(AgentEvent::Registered {
             cli: AgentCli::Omp,
@@ -364,20 +363,22 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     let rev_before = *rev_rx.borrow();
     let (d3, p3) = runtime.drain_attention_queue().await.unwrap();
     match d3 {
-        TurnBoundaryDecision::Briefing { candidates } => {
-            assert_eq!(candidates.len(), 2);
-            assert!(candidates.iter().all(|c| c.agent_id != w2_id));
+        TurnBoundaryDecision::FocusNext { candidate } => {
+            assert_eq!(candidate.agent_id, w1_id);
         }
-        other => panic!("expected Briefing, got {other:?}"),
+        other => panic!("expected FocusNext, got {other:?}"),
     }
-    assert!(p3.unwrap().starts_with("[PULL_BRIEFING]"));
-    assert!(store.get_focus().unwrap().is_none());
+    assert!(p3.unwrap().starts_with("[PULL_FOCUS_NEXT]"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert!(
         *rev_rx.borrow() > rev_before,
-        "Briefing clearing Focus must notify subscribe() watchers"
+        "FocusNext shifting Focus must notify subscribe() watchers"
     );
     assert_eq!(store.list_attention().unwrap().len(), 3);
-    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
+    assert_eq!(
+        *transport.presented_agent_ids.lock().unwrap(),
+        vec![w1_id.clone()]
+    );
 }
 
 #[tokio::test]

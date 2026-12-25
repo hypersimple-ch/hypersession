@@ -518,9 +518,6 @@ pub enum TurnBoundaryDecision {
     FocusNext {
         candidate: AttentionCandidate,
     },
-    Briefing {
-        candidates: Vec<AttentionCandidate>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

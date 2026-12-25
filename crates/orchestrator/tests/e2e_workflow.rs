@@ -7,7 +7,7 @@
 //! - `DaemonRuntime` + `AgentBackend` seam
 //! - `OrchestratorHarness` + `RealtimeModel` adapters + `UltraBriefBilingualProfile`
 //! - `AudioIo` seam (10ms AEC3 + resampler loop)
-//! - Turn Boundary auto-drain (1 waiting -> CONFIRM_NEXT without Focus shift; >1 -> BRIEFING)
+//! - Turn Boundary auto-drain is disabled (no proactive speech on response.done)
 //! - Focused keyboard-initiated completion -> silent context injection (NO response.create)
 //! - Hands-free speech wake from standby without PTT
 //! - Live streaming user and assistant transcript deltas
@@ -557,7 +557,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         true
     );
 
-    // Add a second agent directly to test switch_focus & Turn Boundary Briefing.
+    // Add a second agent directly to test switch_focus & Turn Boundary behavior.
     let w2 = Agent {
         id: "w-two".into(),
         cli: AgentCli::Agy,
@@ -707,7 +707,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         "Agent lifecycle completion must NOT inject synthetic [TURN_BOUNDARY:*] prompt"
     );
 
-    // Multiple waiting Agents on response.done must NOT trigger proactive Briefing speech either.
+    // Multiple waiting Agents on response.done must NOT trigger proactive speech either.
     store
         .upsert_attention(&hypersession_core::AttentionItem {
             id: "att-a".into(),
@@ -733,7 +733,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
         .unwrap();
     let before_tb = backend.capture.lock().unwrap().ws_messages.len();
-    let focus_before_briefing = store.get_focus().unwrap();
+    let focus_before_update = store.get_focus().unwrap();
     backend.send_ws_event(json!({
         "type": "response.done",
         "response": { "id": "resp-tb", "output": [{ "type": "message" }] }
@@ -747,12 +747,12 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
     })
     .await;
-    assert_eq!(store.get_focus().unwrap(), focus_before_briefing);
+    assert_eq!(store.get_focus().unwrap(), focus_before_update);
     assert!(
         !backend.capture.lock().unwrap().ws_messages[before_tb..]
             .iter()
             .any(|m| m["type"] == "response.create"),
-        "response.done must NOT trigger proactive briefing response.create"
+        "response.done must NOT trigger proactive response.create"
     );
 
     // 13th tool: archive_agent

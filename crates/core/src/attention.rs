@@ -44,8 +44,8 @@ fn build_running_summary(agent: &Agent) -> RunningAgentSummary {
 /// Agent from the "next" candidates (keeping it queued if unarchived and not `Running`):
 /// - 0 other candidates -> `TurnBoundaryDecision::None` with running Agent summaries
 ///   and whether the currently focused Agent is still open and waiting
-/// - 1 other candidate -> `TurnBoundaryDecision::FocusNext` with enriched Agent context
-/// - >1 other candidates -> `TurnBoundaryDecision::Briefing` ordered by urgency
+/// - 1 or more other candidates -> `TurnBoundaryDecision::FocusNext` with the
+///   highest-priority (first) waiting Agent ordered by urgency
 pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, StoreError> {
     let items = store.list_attention()?;
     let focused_id = store.get_focus()?;
@@ -63,8 +63,8 @@ pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, Sto
         }
     }
 
-    match candidates.len() {
-        0 => {
+    match candidates.into_iter().next() {
+        None => {
             let running_agents = agents
                 .iter()
                 .filter(|a| a.status == AgentStatus::Running)
@@ -76,11 +76,7 @@ pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, Sto
                 focused_agent: focused_candidate,
             })
         }
-        1 => {
-            let candidate = candidates.into_iter().next().expect("len == 1");
-            Ok(TurnBoundaryDecision::FocusNext { candidate })
-        }
-        _ => Ok(TurnBoundaryDecision::Briefing { candidates }),
+        Some(candidate) => Ok(TurnBoundaryDecision::FocusNext { candidate }),
     }
 }
 
@@ -116,13 +112,6 @@ enum ResolvedQuestion<'a> {
 }
 
 impl ResolvedQuestion<'_> {
-    fn total_questions(&self) -> usize {
-        match self {
-            Self::Full(pq) => pq.total_questions(),
-            Self::Summary(pq) => pq.total_questions,
-        }
-    }
-
     fn format_detail(&self) -> String {
         match self {
             Self::Full(pq) => pq.format_remaining_for_context(),
@@ -231,36 +220,6 @@ pub fn format_turn_boundary_prompt_with_questions(
             }
             Some(text)
         }
-        TurnBoundaryDecision::Briefing { candidates } => {
-            let mut lines = Vec::with_capacity(candidates.len() + 1);
-            lines.push(
-                "[PULL_BRIEFING] Focus logique remis à none (aucun onglet basculé). Résume brièvement chaque Agent en attente par ordre de priorité (nom + contexte + état + besoin), puis attends le choix de l'utilisateur :"
-                    .to_string(),
-            );
-            for candidate in candidates {
-                let needs = candidate
-                    .needs_from_user
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" — besoin : {s}"))
-                    .unwrap_or_default();
-                let count_note = resolve_pending_question(candidate, pending_by_agent)
-                    .filter(|pq| pq.total_questions() > 1)
-                    .map(|pq| format!(" ({} questions)", pq.total_questions()))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "- {} [{}] ({}){}: {}{}",
-                    candidate.agent_name,
-                    candidate.reason.as_str(),
-                    format_candidate_context(candidate),
-                    count_note,
-                    candidate.summary,
-                    needs,
-                ));
-            }
-            Some(lines.join("\n"))
-        }
     }
 }
 
@@ -281,17 +240,14 @@ pub fn format_silent_context_sync(
 
 /// Convenience helper for converting an `AttentionItem` slice without mutating DB.
 pub fn preview_turn_boundary(items: &[AttentionItem]) -> TurnBoundaryDecision {
-    match items.len() {
-        0 => TurnBoundaryDecision::None {
+    match items.first() {
+        None => TurnBoundaryDecision::None {
             running_agents: Vec::new(),
             focused_agent_waiting: false,
             focused_agent: None,
         },
-        1 => TurnBoundaryDecision::FocusNext {
-            candidate: build_candidate(&items[0], None),
-        },
-        _ => TurnBoundaryDecision::Briefing {
-            candidates: items.iter().map(|item| build_candidate(item, None)).collect(),
+        Some(item) => TurnBoundaryDecision::FocusNext {
+            candidate: build_candidate(item, None),
         },
     }
 }
