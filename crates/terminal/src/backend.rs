@@ -84,6 +84,30 @@ pub struct AgentLivenessReport {
     pub cleanly_exited_agent_ids: Vec<String>,
 }
 
+/// Outcome of invoking `AgentBackend::focus_tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTuiOutcome {
+    TuiFocused,
+    PreviousWindowFocused,
+    TuiAlreadyFocused,
+}
+
+impl FocusTuiOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TuiFocused => "tui_focused",
+            Self::PreviousWindowFocused => "previous_window_focused",
+            Self::TuiAlreadyFocused => "tui_already_focused",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviousFocusTarget {
+    socket: String,
+    window_id: u64,
+}
+
 /// Target metadata identifying the Kitty window hosting the Hypersession TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TuiWindowTarget {
@@ -257,14 +281,18 @@ pub trait AgentBackend: Send + Sync {
     async fn is_agent_focused(&self, agent: &Agent) -> Option<bool>;
 
     /// Focuses the Kitty tab/window hosting the Hypersession TUI (and raises the OS window
-    /// on supported compositors like Hyprland).
+    /// on supported compositors like Hyprland), or toggles back to the remembered previous
+    /// window when the TUI is already focused.
     async fn focus_tui(
         &self,
         _target: &TuiWindowTarget,
         _process_pid: u32,
-    ) -> Result<(), TransportError> {
-        Ok(())
+    ) -> Result<FocusTuiOutcome, TransportError> {
+        Ok(FocusTuiOutcome::TuiFocused)
     }
+
+    /// Clears any remembered previous focus target (e.g., when the TUI loses focus).
+    fn clear_previous_focus_target(&self) {}
 }
 
 fn agent_target(agent: &Agent) -> AgentTarget<'_> {
@@ -410,6 +438,7 @@ pub struct KittyAgentBackend {
     skill_paths: SkillSearchPaths,
     question_settle_delay: Duration,
     raise_hyprland_window: bool,
+    previous_focus_target: std::sync::Mutex<Option<PreviousFocusTarget>>,
 }
 
 impl KittyAgentBackend {
@@ -424,6 +453,7 @@ impl KittyAgentBackend {
             skill_paths: SkillSearchPaths::default_paths(),
             question_settle_delay: DEFAULT_QUESTION_SETTLE_DELAY,
             raise_hyprland_window: true,
+            previous_focus_target: std::sync::Mutex::new(None),
         }
     }
 
@@ -862,12 +892,16 @@ impl AgentBackend for KittyAgentBackend {
         &self,
         target: &TuiWindowTarget,
         process_pid: u32,
-    ) -> Result<(), TransportError> {
-        let (socket, window_id) = match (&target.kitty_socket, target.kitty_window_id) {
-            (Some(sock), Some(wid)) => (sock.clone(), wid),
+    ) -> Result<FocusTuiOutcome, TransportError> {
+        let (socket, window_id, cached_windows) = match (&target.kitty_socket, target.kitty_window_id)
+        {
+            (Some(sock), Some(wid)) => {
+                let wins = self.transport.list_windows(sock).await.ok();
+                (sock.clone(), wid, wins)
+            }
             _ => {
                 let sockets = self.transport.discover_sockets().await?;
-                let mut found: Option<(String, u64)> = None;
+                let mut found: Option<(String, u64, Vec<crate::transport::KittyWindowInfo>)> = None;
                 for sock in &sockets {
                     let Ok(windows) = self.transport.list_windows(sock).await else {
                         continue;
@@ -875,21 +909,55 @@ impl AgentBackend for KittyAgentBackend {
                     if let Some(wid) = target.kitty_window_id
                         && let Some(win) = windows.iter().find(|w| w.window_id == wid)
                     {
-                        found = Some((win.socket.clone(), win.window_id));
+                        found = Some((win.socket.clone(), win.window_id, windows));
                         break;
                     }
                     if let Some(win) = windows.iter().find(|w| w.contains_pid(process_pid)) {
-                        found = Some((win.socket.clone(), win.window_id));
+                        found = Some((win.socket.clone(), win.window_id, windows));
                         break;
                     }
                 }
-                found.ok_or_else(|| {
+                let (sock, wid, wins) = found.ok_or_else(|| {
                     TransportError::SocketUnavailable(
                         "hypersession TUI Kitty window not found".to_string(),
                     )
-                })?
+                })?;
+                (sock, wid, Some(wins))
             }
         };
+
+        let tui_is_focused = cached_windows
+            .as_ref()
+            .and_then(|wins| wins.iter().find(|w| w.window_id == window_id))
+            .is_some_and(|w| w.is_focused);
+
+        if tui_is_focused {
+            let prev = self
+                .previous_focus_target
+                .lock()
+                .expect("previous_focus_target mutex poisoned")
+                .take();
+            let Some(prev) = prev else {
+                return Ok(FocusTuiOutcome::TuiAlreadyFocused);
+            };
+            return match self
+                .transport
+                .focus_window(&prev.socket, prev.window_id)
+                .await
+            {
+                Ok(()) => Ok(FocusTuiOutcome::PreviousWindowFocused),
+                Err(_) => Ok(FocusTuiOutcome::TuiAlreadyFocused),
+            };
+        }
+
+        let previous = cached_windows.as_ref().and_then(|wins| {
+            wins.iter()
+                .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
+                .map(|w| PreviousFocusTarget {
+                    socket: w.socket.clone(),
+                    window_id: w.window_id,
+                })
+        });
 
         self.transport.focus_window(&socket, window_id).await?;
 
@@ -911,6 +979,18 @@ impl AgentBackend for KittyAgentBackend {
             }
         }
 
-        Ok(())
+        *self
+            .previous_focus_target
+            .lock()
+            .expect("previous_focus_target mutex poisoned") = previous;
+
+        Ok(FocusTuiOutcome::TuiFocused)
+    }
+
+    fn clear_previous_focus_target(&self) {
+        *self
+            .previous_focus_target
+            .lock()
+            .expect("previous_focus_target mutex poisoned") = None;
     }
 }
