@@ -12,7 +12,36 @@ use tracing::{debug, info, warn};
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Agent turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Agent names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
 pub const MAX_COMPACTED_HISTORY_CHARS: usize = 800;
-pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "You transform raw spoken transcripts (and optional intervening Orchestrator clarifying questions) into a clear, self-contained coding Agent prompt. Restructure hesitant or rambling speech into clear, coherent prose strictly in the user's original language: never translate. Preserve 100% of domain terms, technical identifiers, file and symbol names, constraints, nuances, examples, and loose hint keywords. Strip fillers, hesitations, verbal connectors, repetitions, Orchestrator addressing prefixes, meta Q&A framing, and target routing or project selection framing. Merge clarifying exchanges into one unified prompt without inventing requirements or summarizing away detail. Follow the target mode instructions: for Dispatch, strip addressing and routing framing; for Skill, strip skill invocation framing and keep only the prompt arguments; for InlineAgentCreate, strip project, model, provider, branch, and Agent naming setup phrasing and keep only the task instructions. Output only the refined Agent prompt as plain text, with no preamble, quotes, or commentary.";
+pub const PROMPT_REFINEMENT_SYSTEM_PROMPT: &str = "\
+Rewrite a spoken dialogue between a User and an Orchestrator into one clear, self-contained coding Agent prompt addressed directly to the Agent.
+
+Rules:
+- Keep only the coding task for the Agent, written strictly in the user's original language (never translate).
+- Preserve all technical details from the user's words: domain terms, identifiers, file and symbol names, constraints, nuances, examples, and hint keywords. Merge clarifying exchanges into coherent prose without inventing requirements or dropping detail.
+- Discard spoken fillers, hesitations, repetitions, and all Orchestrator chatter: addressing or routing prefixes, meta Q&A framing, and Agent lifecycle or setup commands (creating or spawning an Agent/worker, choosing project, model, provider, branch, name, or focus). When an earlier turn precedes an Orchestrator confirmation (such as creating the Agent), keep only the task portion if one exists, and discard setup-only turns completely.
+- When `Target skill` is provided, keep only the prompt arguments for that skill and discard the skill invocation phrasing.
+- Output only the refined Agent prompt as plain text, with no labels, preamble, quotes, or commentary.
+
+Example 1:
+Input:
+Dialogue:
+[User] Crée un nouveau worker sur hypersession.
+[Orchestrator] Milou est créé sur main.
+[User] Demande-lui de regarder les logs parce que ton contexte du voice orchestrator était à 20k sur 12k.
+
+Output:
+Regarde les logs parce que le contexte du voice orchestrator était à 20k sur 12k.
+
+Example 2:
+Input:
+Dialogue:
+[User] Spawn an agent on alpha using main to refactor compute_backoff_ms in reconnect.rs.
+[Orchestrator] Keep jitter capped at 250ms?
+[User] Yeah, and leave DEFAULT_IDLE_SLEEP_MS alone.
+
+Output:
+Refactor compute_backoff_ms in reconnect.rs, keep jitter capped at 250ms, and leave DEFAULT_IDLE_SLEEP_MS alone.";
+const PROMPT_REFINEMENT_REASONING_EFFORT: &str = "low";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -665,7 +694,7 @@ impl TurnSummarizer {
         input: &PromptRefinementInput,
     ) -> Result<String, String> {
         let user_prompt = build_prompt_refinement_user_prompt(input)?;
-        let body = json!({
+        let mut body = json!({
             "model": cfg.model,
             "temperature": 0.1,
             "messages": [
@@ -673,9 +702,21 @@ impl TurnSummarizer {
                 { "role": "user", "content": user_prompt }
             ]
         });
+        if supports_reasoning_effort(&cfg.model) {
+            body["reasoning_effort"] = json!(PROMPT_REFINEMENT_REASONING_EFFORT);
+        }
 
         self.post_chat_completion_text(cfg, &body).await
     }
+}
+
+fn supports_reasoning_effort(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gemini-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("gpt-5")
 }
 
 fn refinement_mode_label(mode: &PromptRefinementMode) -> &'static str {
@@ -719,20 +760,6 @@ fn build_compact_history_user_prompt(
 }
 
 fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, String> {
-    let mode_line = match &input.mode {
-        PromptRefinementMode::Dispatch => {
-            "Target mode: Dispatch to the focused Agent. Strip Orchestrator addressing prefixes and target routing framing.".to_string()
-        }
-        PromptRefinementMode::Skill { skill_name } => {
-            format!(
-                "Target mode: Skill prompt for '{skill_name}'. Strip skill invocation framing and keep only the prompt arguments for the skill."
-            )
-        }
-        PromptRefinementMode::InlineAgentCreate => {
-            "Target mode: Inline Agent creation prompt. Strip project, model, provider, branch, and Agent naming setup phrasing and keep only the task instructions for the new Agent.".to_string()
-        }
-    };
-
     let lines: Vec<String> = input
         .dialogue
         .iter()
@@ -753,7 +780,19 @@ fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<
         return Err("empty dialogue".to_string());
     }
 
-    Ok(format!("{mode_line}\n\nDialogue:\n{}", lines.join("\n")))
+    match &input.mode {
+        PromptRefinementMode::Skill { skill_name } => {
+            let trimmed = skill_name.trim();
+            if trimmed.is_empty() {
+                Ok(format!("Dialogue:\n{}", lines.join("\n")))
+            } else {
+                Ok(format!("Target skill: {trimmed}\n\nDialogue:\n{}", lines.join("\n")))
+            }
+        }
+        PromptRefinementMode::Dispatch | PromptRefinementMode::InlineAgentCreate => {
+            Ok(format!("Dialogue:\n{}", lines.join("\n")))
+        }
+    }
 }
 
 fn normalize_api_key(api_key: Option<String>) -> Option<String> {

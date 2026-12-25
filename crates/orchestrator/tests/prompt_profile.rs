@@ -113,9 +113,10 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("no Agent has Focus"));
     assert!(instructions.contains("without asking the user to repeat the task"));
     assert!(instructions.contains("mid-thought pauses"));
-    assert!(instructions.contains("Do NOT dispatch or launch prematurely"));
-    assert!(instructions.contains("genuine ambiguity or incoherence"));
-    assert!(instructions.contains("high-level clarifying question"));
+    assert!(instructions.contains("dispatching prematurely"));
+    assert!(instructions.contains("high-level clarifying questions"));
+    assert!(instructions.contains("underspecified or ambiguous"));
+    assert!(instructions.contains("clearly finished explaining"));
     assert!(!instructions.to_lowercase().contains("head-start"));
     assert!(!instructions.to_lowercase().contains("head start"));
     assert!(!instructions.contains("without editing code yet"));

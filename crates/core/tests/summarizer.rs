@@ -574,25 +574,24 @@ async fn summarizer_apply_settings_entries_ignores_invalid_unrelated_fields() {
 async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_output() {
     let sys_lower = PROMPT_REFINEMENT_SYSTEM_PROMPT.to_ascii_lowercase();
     for needle in [
-        "raw spoken",
         "self-contained",
         "original language",
         "never translate",
-        "domain term",
-        "identifier",
-        "constraint",
+        "domain terms",
+        "identifiers",
+        "constraints",
         "hint",
-        "filler",
-        "repetition",
-        "orchestrator addressing prefixes",
+        "fillers",
+        "repetitions",
         "without inventing",
-        "dispatch",
-        "skill",
+        "orchestrator chatter",
         "project",
         "model",
         "provider",
         "branch",
-        "agent naming",
+        "target skill",
+        "example 1:",
+        "example 2:",
     ] {
         assert!(
             sys_lower.contains(needle),
@@ -609,26 +608,33 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         "test output must exceed MAX_SUMMARY_CHARS (320)"
     );
 
-    for (mode, expected_mode_hints) in [
-        (PromptRefinementMode::Dispatch, vec!["dispatch"]),
+    let dialogue = vec![
+        PromptDialogueTurn {
+            role: PromptDialogueRole::User,
+            text: "Euh dis lui de refactorer compute_backoff_ms dans reconnect.rs".into(),
+        },
+        PromptDialogueTurn {
+            role: PromptDialogueRole::Orchestrator,
+            text: "Tu veux garder le jitter borné à 250ms ?".into(),
+        },
+        PromptDialogueTurn {
+            role: PromptDialogueRole::User,
+            text: "Oui, et ne touche pas à DEFAULT_IDLE_SLEEP_MS, ajoute un test pour zero retries.".into(),
+        },
+    ];
+
+    let mut non_skill_user_prompts = Vec::new();
+    for (mode, expected_prefix) in [
+        (PromptRefinementMode::Dispatch, "Dialogue:\n"),
         (
             PromptRefinementMode::Skill {
                 skill_name: "grill-me".into(),
             },
-            vec!["grill-me"],
+            "Target skill: grill-me\n\nDialogue:\n",
         ),
-        (
-            PromptRefinementMode::InlineAgentCreate,
-            vec![
-                "inline agent creation",
-                "project",
-                "model",
-                "provider",
-                "branch",
-                "agent naming",
-            ],
-        ),
+        (PromptRefinementMode::InlineAgentCreate, "Dialogue:\n"),
     ] {
+        let is_skill = matches!(mode, PromptRefinementMode::Skill { .. });
         let body = serde_json::json!({
             "choices": [{
                 "message": { "content": long_refined }
@@ -641,20 +647,7 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
 
         let input = PromptRefinementInput {
             mode,
-            dialogue: vec![
-                PromptDialogueTurn {
-                    role: PromptDialogueRole::User,
-                    text: "Euh dis lui de refactorer compute_backoff_ms dans reconnect.rs".into(),
-                },
-                PromptDialogueTurn {
-                    role: PromptDialogueRole::Orchestrator,
-                    text: "Tu veux garder le jitter borné à 250ms ?".into(),
-                },
-                PromptDialogueTurn {
-                    role: PromptDialogueRole::User,
-                    text: "Oui, et ne touche pas à DEFAULT_IDLE_SLEEP_MS, ajoute un test pour zero retries.".into(),
-                },
-            ],
+            dialogue: dialogue.clone(),
         };
 
         let result = summarizer.refine_prompt(&input).await;
@@ -675,18 +668,16 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
         let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
         let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
         assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+        assert_eq!(payload["reasoning_effort"], "low");
         assert_eq!(
             payload["messages"][0]["content"],
             PROMPT_REFINEMENT_SYSTEM_PROMPT
         );
         let user_content = payload["messages"][1]["content"].as_str().unwrap();
-        let user_lower = user_content.to_ascii_lowercase();
-        for hint in expected_mode_hints {
-            assert!(
-                user_lower.contains(hint),
-                "expected mode hint '{hint}' in user prompt: {user_content}"
-            );
-        }
+        assert!(
+            user_content.starts_with(expected_prefix),
+            "expected user prompt to start with '{expected_prefix}': {user_content}"
+        );
         assert!(user_content.contains("compute_backoff_ms"));
         assert!(user_content.contains("Tu veux garder le jitter borné à 250ms ?"));
         assert!(user_content.contains("DEFAULT_IDLE_SLEEP_MS"));
@@ -697,7 +688,39 @@ async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_out
                     < user_content.find("DEFAULT_IDLE_SLEEP_MS").unwrap(),
             "dialogue turns must stay ordered: {user_content}"
         );
+        if !is_skill {
+            non_skill_user_prompts.push(user_content.to_string());
+        }
     }
+
+    assert_eq!(non_skill_user_prompts.len(), 2);
+    assert_eq!(
+        non_skill_user_prompts[0], non_skill_user_prompts[1],
+        "Dispatch and InlineAgentCreate must send the exact same user prompt"
+    );
+
+    // Non-reasoning OpenAI fallback models must omit reasoning_effort.
+    let body = serde_json::json!({
+        "choices": [{ "message": { "content": "Fix reconnect.rs." } }]
+    })
+    .to_string();
+    let (url, captured, handle) = spawn_http_server("200 OK", body).await;
+    let openai_summarizer =
+        TurnSummarizer::new(url, Some("sk-openai".into()), "gpt-4.1-mini".into());
+    let _ = openai_summarizer
+        .refine_prompt(&PromptRefinementInput {
+            mode: PromptRefinementMode::Dispatch,
+            dialogue,
+        })
+        .await;
+    handle.await.unwrap();
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+    assert!(
+        payload.get("reasoning_effort").is_none(),
+        "gpt-4.1-mini must omit reasoning_effort: {payload}"
+    );
 }
 
 #[tokio::test]

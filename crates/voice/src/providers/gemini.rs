@@ -16,6 +16,8 @@ use crate::realtime::{ProviderEndpointConfig, VoiceError};
 
 const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+const GEMINI_VAD_END_OF_SPEECH_SENSITIVITY: &str = "END_SENSITIVITY_LOW";
+const GEMINI_VAD_SILENCE_DURATION_MS: u32 = 1_100;
 
 /// Structured token usage breakdown parsed from Gemini Live `usageMetadata` frames.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -190,7 +192,12 @@ pub fn build_gemini_setup_event(
         "inputAudioTranscription": input_audio_transcription,
         "outputAudioTranscription": {},
         "realtimeInputConfig": {
-            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
+            "automaticActivityDetection": {
+                "disabled": false,
+                "endOfSpeechSensitivity": GEMINI_VAD_END_OF_SPEECH_SENSITIVITY,
+                "silenceDurationMs": GEMINI_VAD_SILENCE_DURATION_MS
+            }
         }
     });
     if cfg.compression_trigger_tokens > 0 {

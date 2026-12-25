@@ -899,6 +899,36 @@ fn provider_models_apply_settings_entries_live() {
 }
 
 #[test]
+fn gemini_setup_configures_relaxed_automatic_activity_detection() {
+    use hypersession_voice::providers::gemini::build_gemini_setup_event;
+
+    let cfg = make_cfg(
+        VoiceProvider::Gemini,
+        "https://generativelanguage.googleapis.com".into(),
+        "ws://127.0.0.1:1/ws".into(),
+        false,
+    );
+    let session_cfg = SessionConfig {
+        instructions: "Test".into(),
+        tools: Vec::new(),
+    };
+
+    let setup = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(
+        setup["setup"]["realtimeInputConfig"]["activityHandling"],
+        "START_OF_ACTIVITY_INTERRUPTS"
+    );
+    assert_eq!(
+        setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"],
+        json!({
+            "disabled": false,
+            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+            "silenceDurationMs": 1_100
+        })
+    );
+}
+
+#[test]
 fn gemini_setup_includes_custom_vocabulary_only_when_non_empty() {
     use hypersession_voice::providers::gemini::build_gemini_setup_event;
 

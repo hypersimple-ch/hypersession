@@ -2776,13 +2776,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
         let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
-        let lower = user_prompt.to_ascii_lowercase();
-        assert!(lower.contains("inline agent creation"), "{user_prompt}");
-        assert!(lower.contains("project"), "{user_prompt}");
-        assert!(lower.contains("model"), "{user_prompt}");
-        assert!(lower.contains("provider"), "{user_prompt}");
-        assert!(lower.contains("branch"), "{user_prompt}");
-        assert!(lower.contains("agent naming"), "{user_prompt}");
+        assert!(user_prompt.starts_with("Dialogue:\n"), "{user_prompt}");
         assert!(user_prompt.contains("DEFAULT_IDLE_SLEEP_MS"), "{user_prompt}");
     }
 
@@ -2895,7 +2889,10 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
         let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
-        assert!(user_prompt.contains("Skill prompt for 'grill-me'"), "{user_prompt}");
+        assert!(
+            user_prompt.starts_with("Target skill: grill-me\n\nDialogue:\n"),
+            "{user_prompt}"
+        );
     }
 
     // 3. Buffer was cleared by prompted call_skill: next dispatch bypasses refiner.
