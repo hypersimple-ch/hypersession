@@ -39,16 +39,16 @@ impl Tool for DispatchToWorkerTool {
         ToolSpec {
             name: "dispatch_to_worker".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Send a directive or follow-up to a Worker autonomously without cancelling its active turn.".to_string(),
+            description: "Send a complete directive, early read-only lookup, or immediate mid-turn follow-up clarification to a Worker without cancelling its active turn (delivers mid-turn on both omp and agy).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Directive or question for the Worker." },
+                    "message": { "type": "string", "description": "Full, faithful directive, read-only lookup, or follow-up clarification for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
                     "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
-                        "description": "Delivery mode: steer/followUp for omp, queue default for agy, interrupt only on explicit request."
+                        "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy without waiting for task end or cancelling). Use 'queue' only to defer after current turn on omp, and 'interrupt' only on explicit user stop/override request."
                     }
                 },
                 "required": ["message"]
@@ -160,7 +160,7 @@ impl Tool for AnswerWorkerQuestionTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "answer": { "type": "string", "description": "Answer text or selected option." },
+                    "answer": { "type": "string", "description": "Answer text or selected option, preserving any additional details or constraints the user added." },
                     "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
                     "approve": { "type": "boolean", "description": "Whether to approve confirmation requests (default true)." }
                 },
