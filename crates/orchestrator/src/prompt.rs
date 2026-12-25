@@ -1,6 +1,6 @@
 use hypersession_core::{
-    AttentionItem, OrchestratorMessage, OrchestratorRole, Store, StoreError, ToolSpec,
-    TurnSummarizer, Agent, AgentStatus, resolve_recent_project_names,
+    Agent, AgentStatus, AttentionItem, OrchestratorMessage, OrchestratorRole, Store, StoreError,
+    ToolSpec, TurnSummarizer, cmp_agents_by_attention_priority, resolve_recent_project_names,
 };
 use hypersession_voice::SessionConfig;
 
@@ -108,10 +108,11 @@ Match the user's spoken language (French or English)."
             .to_string(),
     );
 
-    let active_agents: Vec<&Agent> = agents
+    let mut active_agents: Vec<&Agent> = agents
         .iter()
         .filter(|w| w.status != AgentStatus::Archived)
         .collect();
+    active_agents.sort_by(|a, b| cmp_agents_by_attention_priority(a, b));
 
     let focused = focused_agent_id.and_then(|id| active_agents.iter().find(|w| w.id == id));
     match focused {
@@ -208,26 +209,6 @@ Match the user's spoken language (French or English)."
             context.recent_projects.len(),
             context.recent_projects.join(", "),
         ));
-    }
-
-    if !context.attention_queue.is_empty() {
-        let mut lines = vec!["Pending Attention Queue:".to_string()];
-        for item in &context.attention_queue {
-            let needs = item
-                .needs_from_user
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" (needs: {s})"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "- {} [{}]: {}{}",
-                item.agent_name,
-                item.reason.as_str(),
-                item.summary,
-                needs,
-            ));
-        }
-        parts.push(lines.join("\n"));
     }
 
     let history_summary = context
