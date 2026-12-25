@@ -79,6 +79,7 @@ pub struct InstallReport {
     pub hypr_keybinds_path: Option<PathBuf>,
     pub kitty_snippets: String,
     pub compositor_snippets: String,
+    pub shell_wrapper_snippet: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -511,6 +512,18 @@ bind = SUPER SHIFT, P, exec, {bin} ctl switch-provider
     )
 }
 
+/// Optional shell function snippet wrapping manually launched `agy` sessions
+/// with `hypersession run-agent` so voluntary exits are distinguished from crashes.
+pub fn agy_shell_wrapper_snippet(hypersession_bin: &str) -> String {
+    let bin = quote_command_if_needed(hypersession_bin);
+    format!(
+        r#"# Optional shell wrapper for manually launched agy sessions (bash/zsh)
+agy() {{
+  {bin} run-agent --cli agy -- command agy "$@"
+}}"#
+    )
+}
+
 pub fn install(options: &InstallOptions) -> Result<InstallReport, InstallError> {
     merge_agy_hooks(&options.hooks_path, &options.hypersession_bin)?;
     let omp_extension_path = install_omp_extension(&options.omp_extensions_dir)?;
@@ -542,5 +555,6 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport, InstallError> 
             &options.hypersession_bin,
             &options.tui_focus_shortcut,
         ),
+        shell_wrapper_snippet: agy_shell_wrapper_snippet(&options.hypersession_bin),
     })
 }

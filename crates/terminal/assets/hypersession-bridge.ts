@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -124,7 +124,7 @@ async function awaitDispatchStart(
 
 function readProcStartTime(pid: number): number | undefined {
   try {
-    const stat = require("node:fs").readFileSync(`/proc/${pid}/stat`, "utf8") as string;
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const closeParen = stat.lastIndexOf(")");
     if (closeParen === -1) return undefined;
     const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
@@ -187,22 +187,65 @@ function removeSocket(path: string): void {
   }
 }
 
-function emitAgentEvent(event: Record<string, unknown>): void {
+function writeCleanExitMarker(cli: AgentCli, pid: number, procStartTime?: number): void {
+  try {
+    const dir = join(hypersessionStateDir(), "clean-exits");
+    mkdirSync(dir, { recursive: true });
+    const st = procStartTime !== undefined ? String(procStartTime) : "unknown";
+    const target = join(dir, `${cli}-${pid}-${st}.json`);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const payload = {
+      cli,
+      pid,
+      proc_start_time: procStartTime,
+      exited_at: new Date().toISOString(),
+    };
+    writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    renameSync(tmp, target);
+  } catch {
+    // Never disrupt host omp session.
+  }
+}
+
+function emitAgentEvent(
+  event: Record<string, unknown>,
+  callbacks?: { onDelivered?: () => void; onFailure?: () => void },
+): void {
   const sockPath = hypersessionControlSocket();
   const payload = JSON.stringify({ type: "agent_event", event }) + "\n";
+  let settled = false;
+  const failOnce = (): void => {
+    if (settled) return;
+    settled = true;
+    callbacks?.onFailure?.();
+  };
   try {
     const client: Socket = createConnection(sockPath);
     client.setTimeout(500);
     client.on("connect", () => {
-      client.write(payload);
-      client.end();
+      client.write(payload, (err) => {
+        if (err) {
+          failOnce();
+          return;
+        }
+        if (!settled) {
+          settled = true;
+          callbacks?.onDelivered?.();
+        }
+        client.end();
+      });
     });
-    client.on("timeout", () => client.destroy());
+    client.on("timeout", () => {
+      failOnce();
+      client.destroy();
+    });
     client.on("error", () => {
       // Daemon offline is expected when Hypersession is not running.
+      failOnce();
     });
   } catch {
     // Never disrupt host omp session.
+    failOnce();
   }
 }
 
@@ -546,10 +589,48 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     }
   };
 
-  const cleanup = (): void => {
+  let fatalSignal: NodeJS.Signals | null = null;
+  let fatalError = false;
+  let lastExitCode: number | undefined;
+  let shutdownClean = false;
+  let shutdownDelivered = false;
+  let markerWritten = false;
+
+  const ensureCleanExitMarker = (): void => {
+    if (markerWritten) return;
+    markerWritten = true;
+    writeCleanExitMarker("omp", pid, procStartTime);
+  };
+
+  const cleanup = (forceUnclean = false, inExitHandler = false): void => {
     if (cleanedUp) return;
     cleanedUp = true;
-    emitAgentEvent({ type: "shutdown", cli: "omp", pid });
+    const effectiveCode =
+      lastExitCode ?? (typeof process.exitCode === "number" ? process.exitCode : 0);
+    const clean =
+      !forceUnclean &&
+      fatalSignal === null &&
+      !fatalError &&
+      effectiveCode === 0;
+    shutdownClean = clean;
+    if (clean && inExitHandler) {
+      ensureCleanExitMarker();
+      shutdownDelivered = true;
+    } else if (clean) {
+      emitAgentEvent(
+        { type: "shutdown", cli: "omp", pid, clean: true },
+        {
+          onDelivered: () => {
+            shutdownDelivered = true;
+          },
+          onFailure: () => {
+            ensureCleanExitMarker();
+          },
+        },
+      );
+    } else {
+      emitAgentEvent({ type: "shutdown", cli: "omp", pid, clean: false });
+    }
     if (ipcServer) {
       try {
         ipcServer.close();
@@ -640,10 +721,53 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
-    cleanup();
+    cleanup(false, false);
   });
 
-  process.on("exit", cleanup);
+  const onSigterm = (): void => {
+    fatalSignal = "SIGTERM";
+    cleanup(true, false);
+    if (process.listenerCount("SIGTERM") <= 1) {
+      process.removeListener("SIGTERM", onSigterm);
+      process.kill(process.pid, "SIGTERM");
+    }
+  };
+
+  const onSighup = (): void => {
+    fatalSignal = "SIGHUP";
+    cleanup(true, false);
+    if (process.listenerCount("SIGHUP") <= 1) {
+      process.removeListener("SIGHUP", onSighup);
+      process.kill(process.pid, "SIGHUP");
+    }
+  };
+
+  const onUncaughtException = (err: unknown): void => {
+    fatalError = true;
+    cleanup(true, false);
+    if (process.listenerCount("uncaughtException") <= 1) {
+      process.removeListener("uncaughtException", onUncaughtException);
+      throw err;
+    }
+  };
+
+  const onUnhandledRejection = (): void => {
+    fatalError = true;
+  };
+
+  process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
+  process.on("uncaughtException", onUncaughtException);
+  process.on("unhandledRejection", onUnhandledRejection);
+
+  process.on("exit", (code) => {
+    lastExitCode = code;
+    if (!cleanedUp) {
+      cleanup(false, true);
+    } else if (shutdownClean && !shutdownDelivered) {
+      ensureCleanExitMarker();
+    }
+  });
 }
 
 export default function hypersessionBridgeExtension(pi: ExtensionAPI): void {

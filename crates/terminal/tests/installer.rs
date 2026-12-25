@@ -231,3 +231,29 @@ fn sync_hyprland_lua_keybind_inserts_updates_and_is_idempotent() {
     assert!(!after2.contains("bind(\"SUPER\", \"section\""));
     assert_eq!(after2.matches("BEGIN HYPERSESSION MANAGED KEYBINDS").count(), 1);
 }
+
+#[test]
+fn install_outputs_optional_agy_shell_wrapper_snippet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = InstallOptions {
+        hooks_path: tmp.path().join("hooks.json"),
+        omp_extensions_dir: tmp.path().join("omp_ext"),
+        hypersession_bin: "/opt/hs/hypersession".to_string(),
+        kitty_config_dir: None,
+        hypr_user_keybinds_path: None,
+        tui_focus_shortcut: "super+h".to_string(),
+    };
+    let report = install(&opts).unwrap();
+    assert!(
+        report.shell_wrapper_snippet.contains("agy()"),
+        "expected agy() function in snippet: {}",
+        report.shell_wrapper_snippet
+    );
+    assert!(
+        report
+            .shell_wrapper_snippet
+            .contains("/opt/hs/hypersession run-agent --cli agy -- command agy \"$@\""),
+        "expected run-agent command agy wrapping in snippet: {}",
+        report.shell_wrapper_snippet
+    );
+}
