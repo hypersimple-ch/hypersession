@@ -198,6 +198,25 @@ pub async fn control_agy(
     }
 }
 
+/// Dispatches a slash command (such as `/grill-me ...` for `agy` or `/skill:grill-me ...` for `omp`)
+/// directly through Kitty so the host CLI's interactive slash-command parser expands it.
+/// Sends `Escape` first ONLY on `DispatchMode::Interrupt`.
+pub async fn dispatch_slash_command(
+    transport: &dyn TerminalTransport,
+    target: WorkerTarget<'_>,
+    command_text: &str,
+    mode: DispatchMode,
+) -> Result<(), TransportError> {
+    let (sock, wid) = target.require_kitty()?;
+    if mode == DispatchMode::Interrupt {
+        transport.send_key(sock, wid, &["Escape"]).await?;
+    }
+    let bracketed = command_text.contains('\n') || command_text.contains('\r');
+    transport.send_text(sock, wid, command_text, bracketed).await?;
+    transport.send_key(sock, wid, &["Enter"]).await?;
+    Ok(())
+}
+
 async fn send_slash_command(
     transport: &dyn TerminalTransport,
     socket: &str,

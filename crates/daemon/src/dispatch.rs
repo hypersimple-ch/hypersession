@@ -1,10 +1,57 @@
 use chrono::Utc;
-use hypersession_core::{DispatchMode, TurnSource, Worker, WorkerStatus};
-use hypersession_terminal::CliControlAction;
+use hypersession_core::{DispatchMode, TurnSource, Worker, WorkerCli, WorkerStatus};
+use hypersession_terminal::{
+    CliControlAction, SkillEntry, SkillMatchOutcome, format_skill_invocation, match_skill,
+};
+use serde::{Deserialize, Serialize};
 
 pub use hypersession_terminal::WorkerContext;
 
 use crate::{DaemonError, DaemonRuntime};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSuggestion {
+    pub name: String,
+    pub slash_command: String,
+}
+
+impl From<SkillEntry> for SkillSuggestion {
+    fn from(entry: SkillEntry) -> Self {
+        Self {
+            name: entry.name,
+            slash_command: entry.slash_command,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CallSkillResult {
+    Dispatched {
+        worker: Box<Worker>,
+        skill: String,
+        #[serde(rename = "slashCommand")]
+        slash_command: String,
+        #[serde(rename = "dispatchedText")]
+        dispatched_text: String,
+        mode: DispatchMode,
+    },
+    Ambiguous {
+        #[serde(rename = "workerId")]
+        worker_id: String,
+        cli: WorkerCli,
+        query: String,
+        suggestions: Vec<SkillSuggestion>,
+    },
+    NotFound {
+        #[serde(rename = "workerId")]
+        worker_id: String,
+        cli: WorkerCli,
+        query: String,
+        suggestions: Vec<SkillSuggestion>,
+    },
+}
 
 impl DaemonRuntime {
     pub(crate) fn resolve_target_worker(&self, worker_id: Option<&str>) -> Result<Worker, DaemonError> {
@@ -37,6 +84,55 @@ impl DaemonRuntime {
         self.store().upsert_worker(&worker)?;
         self.notify_changed();
         Ok(worker)
+    }
+
+    /// Resolves a CLI skill or custom slash command by name for a Worker (defaults to Focus)
+    /// and dispatches it via slash-command delivery when uniquely matched.
+    /// Returns close suggestions without dispatching when ambiguous or not found.
+    pub async fn call_skill(
+        &self,
+        worker_id: Option<&str>,
+        skill_query: &str,
+        prompt: Option<&str>,
+        mode: DispatchMode,
+    ) -> Result<CallSkillResult, DaemonError> {
+        let mut worker = self.resolve_target_worker(worker_id)?;
+        let skills = self.backend().list_skills(&worker).await?;
+
+        match match_skill(skill_query, &skills) {
+            SkillMatchOutcome::Matched { entry, .. } => {
+                let dispatched_text = format_skill_invocation(&entry, prompt);
+                self.backend()
+                    .dispatch_slash_command(&worker, &dispatched_text, mode)
+                    .await?;
+
+                worker.last_turn_source = Some(TurnSource::Voice);
+                worker.status = WorkerStatus::Running;
+                worker.updated_at = Utc::now().to_rfc3339();
+                self.store().upsert_worker(&worker)?;
+                self.notify_changed();
+
+                Ok(CallSkillResult::Dispatched {
+                    worker: Box::new(worker),
+                    skill: entry.name,
+                    slash_command: entry.slash_command,
+                    dispatched_text,
+                    mode,
+                })
+            }
+            SkillMatchOutcome::Ambiguous { suggestions } => Ok(CallSkillResult::Ambiguous {
+                worker_id: worker.id,
+                cli: worker.cli,
+                query: skill_query.to_string(),
+                suggestions: suggestions.into_iter().map(SkillSuggestion::from).collect(),
+            }),
+            SkillMatchOutcome::NotFound { suggestions } => Ok(CallSkillResult::NotFound {
+                worker_id: worker.id,
+                cli: worker.cli,
+                query: skill_query.to_string(),
+                suggestions: suggestions.into_iter().map(SkillSuggestion::from).collect(),
+            }),
+        }
     }
 
     /// Cancels a running Worker turn (defaults to focused Worker).

@@ -482,7 +482,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
         state.lock().unwrap().connect_calls.len() == 1
     })
     .await;
-    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 14);
+    assert_eq!(state.lock().unwrap().connect_calls[0].0.tools.len(), 15);
 
     registry.set_tool_enabled("list_projects", false).unwrap();
 
@@ -493,7 +493,7 @@ async fn harness_propagates_live_tool_registry_changes_in_place() {
 
     let st = state.lock().unwrap();
     assert_eq!(st.connect_calls.len(), 1, "must not reconnect for InPlace");
-    assert_eq!(st.update_calls[0].tools.len(), 13);
+    assert_eq!(st.update_calls[0].tools.len(), 14);
     assert!(
         !st.update_calls[0]
             .tools
@@ -558,7 +558,7 @@ async fn harness_reconnects_with_preserved_history_for_reconnect_required_provid
     assert_eq!(st.close_count, 1, "old session must be closed on reconnect");
     let (cfg, resumed) = &st.connect_calls[1];
     assert!(*resumed, "reconnect must mark resumed=true");
-    assert_eq!(cfg.tools.len(), 13);
+    assert_eq!(cfg.tools.len(), 14);
     assert!(!cfg.tools.iter().any(|t| t.name == "archive_worker"));
     assert!(
         cfg.instructions.contains("Remember the billing bug"),

@@ -7,8 +7,11 @@ use std::sync::Arc;
 use hypersession_core::{
     AppConfig, DispatchMode, Store, TurnSource, Worker, WorkerCli, WorkerStatus,
 };
-use hypersession_daemon::{DaemonRuntime, WorkerContext};
-use hypersession_terminal::{CliControlAction, TranscriptRole};
+use hypersession_daemon::{CallSkillResult, DaemonRuntime, WorkerContext};
+use hypersession_terminal::{
+    CliControlAction, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, SkillSearchPaths,
+    TerminalTransport, TransportError, TranscriptRole,
+};
 use support::{ControlCall, DispatchCall, FakeWorkerBackend};
 
 fn make_worker(
@@ -135,5 +138,236 @@ async fn read_worker_context_reads_transcript_and_falls_back_to_screen_text() {
     match runtime.read_worker_context(Some("agy-s"), 10).await.unwrap() {
         WorkerContext::ScreenText { text } => assert_eq!(text, "fallback terminal output"),
         other => panic!("expected ScreenText context, got {other:?}"),
+    }
+}
+
+#[derive(Default)]
+struct RecordingTerminalTransport {
+    sent_texts: std::sync::Mutex<Vec<(String, u64, String, bool)>>,
+    sent_keys: std::sync::Mutex<Vec<(String, u64, Vec<String>)>>,
+    ipc_calls: std::sync::Mutex<Vec<(u32, OmpIpcRequest)>>,
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for RecordingTerminalTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+        Ok(vec![])
+    }
+    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+        Ok(vec![])
+    }
+    async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn close_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn get_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _lines: usize,
+    ) -> Result<String, TransportError> {
+        Ok(String::new())
+    }
+    async fn send_text(
+        &self,
+        socket: &str,
+        window_id: u64,
+        text: &str,
+        bracketed_paste: bool,
+    ) -> Result<(), TransportError> {
+        self.sent_texts.lock().unwrap().push((
+            socket.to_string(),
+            window_id,
+            text.to_string(),
+            bracketed_paste,
+        ));
+        Ok(())
+    }
+    async fn send_key(
+        &self,
+        socket: &str,
+        window_id: u64,
+        keys: &[&str],
+    ) -> Result<(), TransportError> {
+        self.sent_keys.lock().unwrap().push((
+            socket.to_string(),
+            window_id,
+            keys.iter().map(|k| (*k).to_string()).collect(),
+        ));
+        Ok(())
+    }
+    async fn launch_tab(
+        &self,
+        _socket: &str,
+        _cwd: &Path,
+        _title: Option<&str>,
+        _cmd: &[String],
+    ) -> Result<u64, TransportError> {
+        Ok(1)
+    }
+    async fn omp_ipc_request(
+        &self,
+        pid: u32,
+        request: &OmpIpcRequest,
+    ) -> Result<OmpIpcResponse, TransportError> {
+        self.ipc_calls.lock().unwrap().push((pid, request.clone()));
+        Ok(OmpIpcResponse {
+            ok: true,
+            message: None,
+            models: None,
+            error: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let skill_paths = SkillSearchPaths {
+        agy_global_config_dir: dir.path().join("agy-config"),
+        agy_builtin_dir: dir.path().join("agy-builtin"),
+        omp_agent_dir: dir.path().join("omp-agent"),
+        omp_plugins_dir: dir.path().join("omp-plugins"),
+        omp_skillshare_dir: dir.path().join("omp-skillshare"),
+        user_home_dir: dir.path().join("home"),
+    };
+    for (p, body) in [
+        (
+            skill_paths.agy_global_config_dir.join("skills/grill-me/SKILL.md"),
+            "---\nname: grill-me\ndisable-model-invocation: true\n---\nok",
+        ),
+        (
+            skill_paths.agy_global_config_dir.join("skills/grilling/SKILL.md"),
+            "---\nname: grilling\n---\nok",
+        ),
+        (
+            skill_paths.omp_agent_dir.join("skills/grill-me/SKILL.md"),
+            "---\nname: grill-me\n---\nok",
+        ),
+        (
+            skill_paths.omp_agent_dir.join("commands/mergeit.md"),
+            "---\ndescription: merge\n---\nmerge",
+        ),
+    ] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    let transport = Arc::new(RecordingTerminalTransport::default());
+    let backend = Arc::new(
+        hypersession_terminal::KittyWorkerBackend::new(
+            Arc::clone(&transport) as Arc<dyn TerminalTransport>,
+            hypersession_terminal::DiscoveryPaths::default_paths(),
+        )
+        .with_skill_paths(skill_paths),
+    );
+    let store = Arc::new(Store::open(dir.path().join("daemon.db")).unwrap());
+    let cfg = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
+    let runtime = DaemonRuntime::with_backend(&cfg, Arc::clone(&store), backend);
+
+    let mut agy = make_worker("agy-1", WorkerCli::Agy, 701, None);
+    agy.repo_path = repo.clone();
+    agy.kitty_socket = Some("unix:/tmp/k".into());
+    agy.kitty_window_id = Some(1);
+    agy.status = WorkerStatus::Idle;
+
+    let mut omp = make_worker("omp-1", WorkerCli::Omp, 702, None);
+    omp.repo_path = repo;
+    omp.kitty_socket = Some("unix:/tmp/k".into());
+    omp.kitty_window_id = Some(2);
+    omp.status = WorkerStatus::Idle;
+
+    store.upsert_worker(&agy).unwrap();
+    store.upsert_worker(&omp).unwrap();
+    store.set_focus(Some("agy-1")).unwrap();
+
+    // Ambiguous query must NOT dispatch or change Worker status.
+    match runtime
+        .call_skill(None, "grill", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Ambiguous { suggestions, .. } => {
+            assert_eq!(suggestions.len(), 2);
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+    assert!(transport.sent_texts.lock().unwrap().is_empty());
+    assert_eq!(
+        store.get_worker("agy-1").unwrap().unwrap().status,
+        WorkerStatus::Idle
+    );
+
+    // Exact normalized match on agy dispatches /grill-me <prompt>.
+    match runtime
+        .call_skill(None, "Grill Me", Some("expose idea"), DispatchMode::Queue)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched {
+            slash_command,
+            dispatched_text,
+            worker,
+            ..
+        } => {
+            assert_eq!(slash_command, "/grill-me");
+            assert_eq!(dispatched_text, "/grill-me expose idea");
+            assert_eq!(worker.status, WorkerStatus::Running);
+            assert_eq!(worker.last_turn_source, Some(TurnSource::Voice));
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+
+    // Exact match on omp skill dispatches /skill:grill-me via Kitty (NOT IPC).
+    match runtime
+        .call_skill(Some("omp-1"), "grill-me", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched {
+            slash_command,
+            dispatched_text,
+            ..
+        } => {
+            assert_eq!(slash_command, "/skill:grill-me");
+            assert_eq!(dispatched_text, "/skill:grill-me");
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+    assert!(
+        transport.ipc_calls.lock().unwrap().is_empty(),
+        "omp slash invocation must bypass IPC sendUserMessage"
+    );
+
+    // Exact match on omp custom command dispatches /mergeit.
+    match runtime
+        .call_skill(Some("omp-1"), "mergeit", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::Dispatched {
+            slash_command,
+            dispatched_text,
+            ..
+        } => {
+            assert_eq!(slash_command, "/mergeit");
+            assert_eq!(dispatched_text, "/mergeit");
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+
+    // Missing query returns NotFound with empty suggestions.
+    match runtime
+        .call_skill(Some("omp-1"), "nonexistent-xyz", None, DispatchMode::Steer)
+        .await
+        .unwrap()
+    {
+        CallSkillResult::NotFound { suggestions, .. } => assert!(suggestions.is_empty()),
+        other => panic!("expected NotFound, got {other:?}"),
     }
 }

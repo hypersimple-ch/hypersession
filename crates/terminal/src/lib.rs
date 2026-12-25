@@ -7,12 +7,13 @@ pub mod installer;
 pub mod kitty;
 pub mod proc;
 pub mod questions;
+pub mod skills;
 pub mod transcripts;
 pub mod transport;
 
 pub use adapters::{
     CliControlAction, WorkerTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp, list_omp_models,
+    dispatch_omp, dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
     KittyWorkerBackend, SpawnWorkerRequest, SpawnedWorkerHandle, WorkerBackend, WorkerContext,
@@ -52,6 +53,11 @@ pub use questions::{
     AnswerDeliveryMethod, AnswerQuestionResult, MatchedOption, answer_agy_question,
     answer_omp_question, answer_worker_question_with_cli, is_other_option, match_question_option,
     screen_shows_question,
+};
+pub use skills::{
+    SkillEntry, SkillKind, SkillMatchOutcome, SkillSearchPaths, SkillSource, discover_agy_skills,
+    discover_omp_skills, discover_skills, format_skill_invocation, match_skill,
+    normalize_skill_key,
 };
 pub use transcripts::{
     DEFAULT_TAIL_BYTES, TranscriptEntry, TranscriptRole, default_agy_summaries_db_path,
