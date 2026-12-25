@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, PendingQuestion, QuestionOption, Store, TurnSource, Agent, AgentCli, AgentStatus,
+    AppConfig, DispatchMode, PendingQuestion, QuestionOption, Store, TurnSource, Agent, AgentCli,
+    AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::AnswerDeliveryMethod;
@@ -73,11 +74,15 @@ async fn answers_question_clears_state_acknowledges_attention_and_notifies_subsc
     store.upsert_agent(&blocked).unwrap();
     store.set_focus(Some("w-focused")).unwrap();
 
-    // Passing None defaults to the sole needs_input Agent when focused Agent is not waiting.
-    let (updated, result) = rt
-        .answer_agent_question(None, "yes")
+    // Answering a pending question via dispatch_to_agent_detailed clears pending state.
+    let dispatch = rt
+        .dispatch_to_agent_detailed(Some("w-blocked"), "yes", DispatchMode::Steer, None)
         .await
-        .expect("should resolve sole needs_input agent");
+        .expect("should answer pending question");
+    let updated = dispatch.agent;
+    let result = dispatch
+        .answer_delivery
+        .expect("should include answer delivery result");
 
     assert_eq!(updated.id, "w-blocked");
     assert_eq!(updated.status, AgentStatus::Running);
@@ -112,18 +117,21 @@ async fn rejects_when_agent_not_awaiting_input_and_records_fallback() {
     store.upsert_agent(&running).unwrap();
     store.set_focus(Some("w-running")).unwrap();
 
-    let err = rt
-        .answer_agent_question(Some("w-running"), "yes")
-        .await
-        .expect_err("running agent without pending question must error");
-    assert!(err.to_string().contains("not awaiting input"));
-
     let blocked = make_agent("w-omp", AgentCli::Omp, 300, Some(sample_question()));
     store.upsert_agent(&blocked).unwrap();
-    let (updated, result) = rt
-        .answer_agent_question(Some("w-omp"), "Skip migration and log warning")
+    let dispatch = rt
+        .dispatch_to_agent_detailed(
+            Some("w-omp"),
+            "Skip migration and log warning",
+            DispatchMode::Steer,
+            None,
+        )
         .await
         .expect("fallback should still succeed and acknowledge");
+    let updated = dispatch.agent;
+    let result = dispatch
+        .answer_delivery
+        .expect("should include answer delivery result");
 
     assert!(result.used_fallback);
     assert_eq!(

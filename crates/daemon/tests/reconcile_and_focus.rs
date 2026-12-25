@@ -716,10 +716,6 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
         Err(DaemonError::AgentInterrupted(_))
     ));
     assert!(matches!(
-        runtime.answer_agent_question(Some(&a.id), "yes").await,
-        Err(DaemonError::AgentInterrupted(_))
-    ));
-    assert!(matches!(
         runtime
             .control_agent_cli(Some(&a.id), CliControlAction::Clear)
             .await,

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use hypersession_core::{Agent, AgentStatus, PendingQuestion, ResolveMode};
+use hypersession_core::{Agent, AgentStatus, PendingQuestion};
 use hypersession_terminal::{
     AnswerQuestionResult, QuestionAnswerInput, is_other_option, match_item_multi_options,
     match_item_option,
@@ -99,60 +99,4 @@ pub(crate) async fn apply_question_answers(
     runtime.notify_changed();
 
     Ok(result)
-}
-
-impl DaemonRuntime {
-    /// Answers a structured clarifying question (`agy` `ask_question` or `omp` `ask`)
-    /// on a `needs_input` Agent.
-    ///
-    /// When `agent_id` is `None`, prefers the focused Agent if it has a pending question,
-    /// otherwise falls back to the sole `needs_input` Agent.
-    pub async fn answer_agent_question(
-        &self,
-        agent_id: Option<&str>,
-        answer: &str,
-    ) -> Result<(Agent, AnswerQuestionResult), DaemonError> {
-        let mut agent = if agent_id.is_some() {
-            let found = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
-            crate::dispatch::ensure_agent_live(&found)?;
-            if found.status != AgentStatus::NeedsInput || found.pending_question.is_none() {
-                return Err(DaemonError::AgentNotAwaitingInput(found.id));
-            }
-            found
-        } else if let Ok(focused) = self.store().resolve_agent(None, ResolveMode::Default)
-            && focused.status == AgentStatus::NeedsInput
-            && focused.pending_question.is_some()
-        {
-            focused
-        } else {
-            let waiting: Vec<Agent> = self
-                .store()
-                .list_agents(false)?
-                .into_iter()
-                .filter(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
-                .collect();
-            if waiting.len() == 1 {
-                waiting.into_iter().next().expect("checked len == 1")
-            } else if waiting.is_empty() {
-                let label = self
-                    .store()
-                    .get_focus()?
-                    .unwrap_or_else(|| "<none>".to_string());
-                return Err(DaemonError::AgentNotAwaitingInput(label));
-            } else {
-                return Err(DaemonError::AgentNotAwaitingInput(
-                    "multiple agents are awaiting input; specify agent_id".to_string(),
-                ));
-            }
-        };
-        crate::dispatch::ensure_agent_live(&agent)?;
-        let question = agent
-            .pending_question
-            .clone()
-            .ok_or_else(|| DaemonError::AgentNotAwaitingInput(agent.id.clone()))?;
-
-        let input = [QuestionAnswerInput::text(answer)];
-        let result = apply_question_answers(self, &mut agent, question, &input).await?;
-        Ok((agent, result))
-    }
 }

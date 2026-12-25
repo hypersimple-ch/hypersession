@@ -828,7 +828,7 @@ async fn harness_never_announces_or_wakes_on_agent_lifecycle_events() {
 
     // Wake manually via PTT -> connected session must receive ZERO synthetic prompts
     // and live instructions already contain Alpha.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("manual wake connect", || {
         state.lock().unwrap().connect_calls.len() == 1
     })
@@ -917,7 +917,7 @@ async fn harness_wakes_on_local_speech_flushes_preroll_and_sleeps_when_idle() {
     assert_eq!(runtime.status().voice_state, VoiceState::Standby);
 
     // Wake via PTT.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("wake on PTT", || {
         state.lock().unwrap().connect_calls.len() >= 2
     })
@@ -1394,7 +1394,7 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     );
 
     // Wake via PTT -> resumed session must NOT inject any synthetic silent context messages.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("resumed reconnect", || {
         state.lock().unwrap().connect_calls.len() == 2
     })
@@ -1766,7 +1766,7 @@ async fn harness_compacts_orchestrator_history_asynchronously_on_sleep() {
     assert_eq!(cursor, "hm-08");
 
     // Waking again sends the rolling summary and only post-cursor recent messages.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after sleep", || {
         state.lock().unwrap().connect_calls.len() >= 2
     })
@@ -4304,12 +4304,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         gemini_state.lock().unwrap().close_count >= 1
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after idle sleep", || {
         gemini_state.lock().unwrap().connect_calls.len() == 2
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-sleep".into(),
@@ -4335,8 +4335,8 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     let mut long_cfg = cfg.clone();
     long_cfg.voice_idle_sleep_ms = 60_000;
     store.save_settings(&long_cfg).unwrap();
-    let _ = runtime.handle_request(CtlRequest::PttDown);
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // 2. Voice disable clears buffered speech.
@@ -4345,12 +4345,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         transcript: "Stale before voice disable.".into(),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
     wait_for("voice disabled", || {
         gemini_state.lock().unwrap().close_count >= 2
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
     wait_for("reconnect after voice enable", || {
         gemini_state.lock().unwrap().connect_calls.len() == 3
     })
@@ -4395,12 +4395,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     })
     .await;
     assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_disc);
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after disconnect", || {
         gemini_state.lock().unwrap().connect_calls.len() == 4
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-disc".into(),
@@ -4439,12 +4439,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     })
     .await;
     assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_eof);
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after EOF", || {
         gemini_state.lock().unwrap().connect_calls.len() == 5
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-eof".into(),
@@ -4472,9 +4472,11 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         transcript: "Stale before provider switch.".into(),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = runtime.handle_request(CtlRequest::SwitchProvider {
-        provider: Some(VoiceProvider::Openai),
-    });
+    let _ = runtime
+        .execute_ctl(CtlRequest::SwitchProvider {
+            provider: Some(VoiceProvider::Openai),
+        })
+        .await;
     wait_for("openai connected after switch", || {
         openai_state.lock().unwrap().connect_calls.len() == 1
     })
@@ -5127,7 +5129,7 @@ async fn harness_cancels_pending_visual_focus_on_barge_in_disconnect_and_sleep()
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         // Disabling voice enters standby via `sleep()`, which must cancel pending visual switches.
-        let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+        let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
         wait_for("entered standby sleep", || {
             matches!(
                 events.try_recv(),
@@ -5178,7 +5180,7 @@ async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
     ring.push(&vec![0.1_f32; 48_000 / 10]);
     assert!(ring.buffered_ms() > 0);
 
-    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
     wait_for("paused close and mute", || {
         state.lock().unwrap().close_count >= 1 && gates.is_muted()
     })
@@ -5191,7 +5193,7 @@ async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
     // Drain events prior to resume.
     while events.try_recv().is_ok() {}
 
-    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
     wait_for("resumed reconnect and unmute", || {
         state.lock().unwrap().connect_calls.len() == 2 && !gates.is_muted()
     })

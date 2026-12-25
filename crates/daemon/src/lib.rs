@@ -16,8 +16,8 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 use chrono::Utc;
 use hypersession_core::{
     AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse, DaemonStatus,
-    OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer,
-    VoiceProvider, VoiceState, Agent, AgentStatus,
+    OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer, VoiceState,
+    Agent, AgentStatus,
 };
 use hypersession_terminal::{
     DiscoveredAgent, DiscoveryPaths, FocusTuiOutcome, GitError, KittyOmpTransport,
@@ -35,6 +35,9 @@ use uuid::Uuid;
 pub mod dispatch;
 mod identity;
 pub mod questions;
+mod voice_ui;
+
+use voice_ui::VoiceUiState;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
 pub use hypersession_terminal::AgentContext;
@@ -99,17 +102,6 @@ pub struct ReconcileReport {
     pub reattached: Vec<String>,
 }
 
-struct RuntimeState {
-    voice_enabled: bool,
-    provider: VoiceProvider,
-    muted: bool,
-    ptt_active: bool,
-    aec_enabled: bool,
-    voice_state: VoiceState,
-    context_usage: Option<ContextUsage>,
-    streaming_messages: Vec<StreamingMessage>,
-}
-
 pub type ShortcutSyncHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub struct DaemonRuntime {
@@ -119,7 +111,7 @@ pub struct DaemonRuntime {
     backend: Arc<dyn AgentBackend>,
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
-    state: Mutex<RuntimeState>,
+    voice_ui: Mutex<VoiceUiState>,
     tui_window: Mutex<Option<TuiWindowTarget>>,
     tui_focus: Mutex<Option<Arc<TuiFocusController>>>,
     shortcut_sync: Mutex<Option<ShortcutSyncHook>>,
@@ -172,16 +164,7 @@ impl DaemonRuntime {
             backend,
             events: EventProcessor::new(summarizer),
             event_tx,
-            state: Mutex::new(RuntimeState {
-                voice_enabled: true,
-                provider: config.voice_provider,
-                muted: false,
-                ptt_active: false,
-                aec_enabled: true,
-                voice_state: VoiceState::Standby,
-                context_usage: None,
-                streaming_messages: Vec::new(),
-            }),
+            voice_ui: Mutex::new(VoiceUiState::new(config.voice_provider)),
             tui_window: Mutex::new(None),
             tui_focus: Mutex::new(None),
             shortcut_sync: Mutex::new(None),
@@ -311,31 +294,23 @@ impl DaemonRuntime {
     }
 
     pub fn set_voice_state(&self, voice_state: VoiceState) {
-        let changed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if st.voice_state == voice_state {
-                false
-            } else {
-                st.voice_state = voice_state;
-                true
-            }
-        };
-        if changed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .set_voice_state(voice_state)
+        {
             self.notify_changed();
         }
     }
 
     pub fn set_aec_enabled(&self, enabled: bool) {
-        let changed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if st.aec_enabled == enabled {
-                false
-            } else {
-                st.aec_enabled = enabled;
-                true
-            }
-        };
-        if changed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .set_aec_enabled(enabled)
+        {
             self.notify_changed();
         }
     }
@@ -347,28 +322,12 @@ impl DaemonRuntime {
     }
 
     pub fn begin_streaming_message(&self, role: OrchestratorRole, item_id: Option<&str>) {
-        let changed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if let Some(existing) = st.streaming_messages.iter_mut().find(|m| m.role == role) {
-                if existing.text.is_empty() && existing.item_id.as_deref() == item_id {
-                    false
-                } else {
-                    existing.item_id = item_id.map(str::to_string);
-                    existing.text.clear();
-                    existing.started_at = Utc::now().to_rfc3339();
-                    true
-                }
-            } else {
-                st.streaming_messages.push(StreamingMessage {
-                    role,
-                    item_id: item_id.map(str::to_string),
-                    text: String::new(),
-                    started_at: Utc::now().to_rfc3339(),
-                });
-                true
-            }
-        };
-        if changed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .begin_streaming_message(role, item_id)
+        {
             self.notify_changed();
         }
     }
@@ -379,90 +338,53 @@ impl DaemonRuntime {
         item_id: Option<&str>,
         delta: &str,
     ) {
-        if delta.is_empty() {
-            return;
-        }
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .append_streaming_delta(role, item_id, delta)
         {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if let Some(existing) = st.streaming_messages.iter_mut().find(|m| m.role == role) {
-                if let (Some(existing_id), Some(incoming_id)) =
-                    (existing.item_id.as_deref(), item_id)
-                    && existing_id != incoming_id
-                {
-                    existing.item_id = Some(incoming_id.to_string());
-                    existing.text.clear();
-                    existing.started_at = Utc::now().to_rfc3339();
-                } else if existing.item_id.is_none() && item_id.is_some() {
-                    existing.item_id = item_id.map(str::to_string);
-                }
-                existing.text.push_str(delta);
-            } else {
-                st.streaming_messages.push(StreamingMessage {
-                    role,
-                    item_id: item_id.map(str::to_string),
-                    text: delta.to_string(),
-                    started_at: Utc::now().to_rfc3339(),
-                });
-            }
+            self.notify_changed();
         }
-        self.notify_changed();
     }
 
     pub fn finish_streaming_message(&self, role: OrchestratorRole, item_id: Option<&str>) {
-        {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            st.streaming_messages.retain(|m| {
-                if m.role != role {
-                    return true;
-                }
-                if let (Some(existing_id), Some(finished_id)) =
-                    (m.item_id.as_deref(), item_id)
-                    && existing_id != finished_id
-                {
-                    return true;
-                }
-                false
-            });
-        }
+        self.voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .finish_streaming_message(role, item_id);
         self.notify_changed();
     }
 
     pub fn clear_streaming_message(&self, role: OrchestratorRole) {
-        let removed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            let before = st.streaming_messages.len();
-            st.streaming_messages.retain(|m| m.role != role);
-            st.streaming_messages.len() != before
-        };
-        if removed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .clear_streaming_message(role)
+        {
             self.notify_changed();
         }
     }
 
     pub fn clear_empty_streaming_message(&self, role: OrchestratorRole) {
-        let removed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            let before = st.streaming_messages.len();
-            st.streaming_messages
-                .retain(|m| !(m.role == role && m.text.is_empty()));
-            st.streaming_messages.len() != before
-        };
-        if removed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .clear_empty_streaming_message(role)
+        {
             self.notify_changed();
         }
     }
 
     pub fn clear_all_streaming_messages(&self) {
-        let had_any = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if st.streaming_messages.is_empty() {
-                false
-            } else {
-                st.streaming_messages.clear();
-                true
-            }
-        };
-        if had_any {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .clear_all_streaming_messages()
+        {
             self.notify_changed();
         }
     }
@@ -471,132 +393,135 @@ impl DaemonRuntime {
         self.revision_tx.send_modify(|rev| *rev += 1);
     }
 
-    pub fn handle_request(&self, req: CtlRequest) -> CtlResponse {
-        let mut changed = false;
-        let message = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            match req {
-                CtlRequest::Status => Some("ok".to_string()),
-                CtlRequest::Mute => {
-                    st.muted = true;
-                    changed = true;
-                    Some("muted".to_string())
-                }
-                CtlRequest::Unmute => {
-                    st.muted = false;
-                    changed = true;
-                    Some("unmuted".to_string())
-                }
-                CtlRequest::ToggleMute => {
-                    st.muted = !st.muted;
-                    changed = true;
-                    Some(if st.muted { "muted" } else { "unmuted" }.to_string())
-                }
-                CtlRequest::PttDown => {
-                    st.ptt_active = true;
-                    if st.voice_enabled {
-                        st.voice_state = VoiceState::Listening;
-                    }
-                    changed = true;
-                    Some("ptt_down".to_string())
-                }
-                CtlRequest::PttUp => {
-                    st.ptt_active = false;
-                    if st.voice_enabled && st.voice_state == VoiceState::Listening {
-                        st.voice_state = VoiceState::Standby;
-                    }
-                    changed = true;
-                    Some("ptt_up".to_string())
-                }
-                CtlRequest::PttToggle => {
-                    st.ptt_active = !st.ptt_active;
-                    if st.voice_enabled {
-                        st.voice_state = if st.ptt_active {
-                            VoiceState::Listening
-                        } else {
-                            VoiceState::Standby
-                        };
-                    }
-                    changed = true;
-                    Some(if st.ptt_active { "ptt_down" } else { "ptt_up" }.to_string())
-                }
-                CtlRequest::ToggleVoice => {
-                    st.voice_enabled = !st.voice_enabled;
-                    if st.voice_enabled {
-                        st.voice_state = VoiceState::Standby;
-                    } else {
-                        st.ptt_active = false;
-                        st.voice_state = VoiceState::Off;
-                    }
-                    changed = true;
-                    Some(
-                        if st.voice_enabled {
-                            "voice_on"
-                        } else {
-                            "voice_off"
+    /// Unified async control dispatcher for every `CtlRequest` variant.
+    ///
+    /// Used identically by both the Unix control socket server and
+    /// `OrchestratorController` (`RuntimeFrontend`).
+    pub async fn execute_ctl(&self, req: CtlRequest) -> CtlResponse {
+        match req {
+            CtlRequest::FocusTui => match self.focus_tui().await {
+                Ok(outcome) => CtlResponse::Ok {
+                    message: Some(outcome.as_str().to_string()),
+                    status: Some(self.status()),
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("focus_tui error: {err}"),
+                },
+            },
+            CtlRequest::ListStopped => match self.list_stopped_agents() {
+                Ok(stopped) => CtlResponse::Ok {
+                    message: Some(format!("{} stopped agent(s)", stopped.len())),
+                    status: Some(self.status()),
+                    stopped_agents: Some(stopped),
+                    restored_agents: None,
+                    failed_restores: None,
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("list_stopped error: {err}"),
+                },
+            },
+            CtlRequest::Restore {
+                agent,
+                all,
+                resume_turn,
+                prompt,
+                focus,
+            } => {
+                if all {
+                    if agent.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                        CtlResponse::Err {
+                            error: "restore error: cannot combine 'all' with a specific 'agent'"
+                                .to_string(),
                         }
-                        .to_string(),
-                    )
-                }
-                CtlRequest::TogglePause => {
-                    if st.voice_enabled {
-                        st.voice_enabled = false;
-                        st.muted = true;
-                        st.ptt_active = false;
-                        st.voice_state = VoiceState::Off;
-                        changed = true;
-                        Some("paused".to_string())
                     } else {
-                        st.voice_enabled = true;
-                        st.muted = false;
-                        st.voice_state = VoiceState::Standby;
-                        changed = true;
-                        Some("resumed".to_string())
+                        match self
+                            .restore_all_interrupted(resume_turn, prompt.as_deref())
+                            .await
+                        {
+                            Ok(batch) => {
+                                let message = if batch.failed.is_empty() {
+                                    format!("restored {} agent(s)", batch.restored.len())
+                                } else {
+                                    format!(
+                                        "restored {} agent(s), {} failed",
+                                        batch.restored.len(),
+                                        batch.failed.len()
+                                    )
+                                };
+                                let failed = if batch.failed.is_empty() {
+                                    None
+                                } else {
+                                    Some(batch.failed)
+                                };
+                                CtlResponse::Ok {
+                                    message: Some(message),
+                                    status: Some(self.status()),
+                                    stopped_agents: None,
+                                    restored_agents: Some(batch.restored),
+                                    failed_restores: failed,
+                                }
+                            }
+                            Err(err) => CtlResponse::Err {
+                                error: format!("restore error: {err}"),
+                            },
+                        }
                     }
-                }
-                CtlRequest::SwitchProvider { provider } => {
-                    let next = provider.unwrap_or_else(|| st.provider.other());
-                    st.provider = next;
-                    changed = true;
-                    Some(format!("provider={}", next.as_str()))
-                }
-                CtlRequest::FocusTui => {
-                    return CtlResponse::Err {
-                        error: "focus_tui must be dispatched asynchronously via focus_tui"
-                            .to_string(),
-                    };
-                }
-                CtlRequest::ListStopped => {
-                    return CtlResponse::Err {
-                        error: "list_stopped must be dispatched via the control server"
-                            .to_string(),
-                    };
-                }
-                CtlRequest::Restore { .. } => {
-                    return CtlResponse::Err {
-                        error: "restore must be dispatched asynchronously via restore_agent"
-                            .to_string(),
-                    };
-                }
-                CtlRequest::AgentEvent { .. } => {
-                    return CtlResponse::Err {
-                        error: "agent_event must be dispatched asynchronously via process_agent_event"
-                            .to_string(),
-                    };
+                } else {
+                    match self
+                        .restore_agent(RestoreAgentParams {
+                            agent,
+                            resume_turn,
+                            prompt,
+                            focus: focus.unwrap_or(true),
+                        })
+                        .await
+                    {
+                        Ok(restored) => CtlResponse::Ok {
+                            message: Some(format!("restored '{}'", restored.name)),
+                            status: Some(self.status()),
+                            stopped_agents: None,
+                            restored_agents: Some(vec![restored]),
+                            failed_restores: None,
+                        },
+                        Err(err) => CtlResponse::Err {
+                            error: format!("restore error: {err}"),
+                        },
+                    }
                 }
             }
-        };
-
-        if changed {
-            self.notify_changed();
-        }
-
-        CtlResponse::Ok {
-            message,
-            status: Some(self.status()),
-            stopped_agents: None,
-            restored_agents: None,
-            failed_restores: None,
+            CtlRequest::AgentEvent { event } => match self.process_agent_event(event).await {
+                Ok(_) => CtlResponse::Ok {
+                    message: Some("agent_event_processed".to_string()),
+                    status: Some(self.status()),
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("agent_event error: {err}"),
+                },
+            },
+            other => {
+                let (changed, message) = self
+                    .voice_ui
+                    .lock()
+                    .expect("voice_ui mutex poisoned")
+                    .apply_ctl(&other)
+                    .expect("all non-voice CtlRequest variants handled above");
+                if changed {
+                    self.notify_changed();
+                }
+                CtlResponse::Ok {
+                    message,
+                    status: Some(self.status()),
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
+                }
+            }
         }
     }
 
@@ -852,52 +777,32 @@ impl DaemonRuntime {
     }
 
     pub fn set_context_usage(&self, usage: Option<ContextUsage>) {
-        let changed = {
-            let mut st = self.state.lock().expect("runtime state mutex poisoned");
-            if st.context_usage == usage {
-                false
-            } else {
-                st.context_usage = usage;
-                true
-            }
-        };
-        if changed {
+        if self
+            .voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .set_context_usage(usage)
+        {
             self.notify_changed();
-        }
-    }
-
-    fn build_status(
-        &self,
-        st: &RuntimeState,
-        focused_agent_id: Option<String>,
-        agent_count: usize,
-        attention_count: usize,
-    ) -> DaemonStatus {
-        DaemonStatus {
-            pid: std::process::id(),
-            socket_path: self.socket_path.clone(),
-            voice_state: st.voice_state,
-            voice_enabled: st.voice_enabled,
-            provider: st.provider,
-            muted: st.muted,
-            ptt_active: st.ptt_active,
-            aec_enabled: st.aec_enabled,
-            summarizer_state: self.events.summarizer().state(),
-            focused_agent_id,
-            agent_count,
-            attention_count,
-            context_usage: st.context_usage.clone(),
         }
     }
 
     pub fn status(&self) -> DaemonStatus {
         let snap = self.store.snapshot(0).ok();
-        let st = self.state.lock().expect("runtime state mutex poisoned");
         let (focused_agent_id, agent_count, attention_count) = match snap {
             Some(s) => (s.focused_agent_id, s.agents.len(), s.attention.len()),
             None => (None, 0, 0),
         };
-        self.build_status(&st, focused_agent_id, agent_count, attention_count)
+        self.voice_ui
+            .lock()
+            .expect("voice_ui mutex poisoned")
+            .build_status(
+                &self.socket_path,
+                self.events.summarizer().state(),
+                focused_agent_id,
+                agent_count,
+                attention_count,
+            )
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -907,10 +812,16 @@ impl DaemonRuntime {
             None => (None, Vec::new(), Vec::new(), Vec::new()),
         };
         let (status, streaming_messages) = {
-            let st = self.state.lock().expect("runtime state mutex poisoned");
+            let ui = self.voice_ui.lock().expect("voice_ui mutex poisoned");
             (
-                self.build_status(&st, focused_agent_id, agents.len(), attention.len()),
-                st.streaming_messages.clone(),
+                ui.build_status(
+                    &self.socket_path,
+                    self.events.summarizer().state(),
+                    focused_agent_id,
+                    agents.len(),
+                    attention.len(),
+                ),
+                ui.streaming_messages(),
             )
         };
         RuntimeSnapshot {
@@ -1100,113 +1011,7 @@ async fn handle_connection(
             continue;
         }
         let response = match serde_json::from_str::<CtlRequest>(trimmed) {
-            Ok(CtlRequest::FocusTui) => match runtime.focus_tui().await {
-                Ok(outcome) => CtlResponse::Ok {
-                    message: Some(outcome.as_str().to_string()),
-                    status: Some(runtime.status()),
-                    stopped_agents: None,
-                    restored_agents: None,
-                    failed_restores: None,
-                },
-                Err(err) => CtlResponse::Err {
-                    error: format!("focus_tui error: {err}"),
-                },
-            },
-            Ok(CtlRequest::ListStopped) => match runtime.list_stopped_agents() {
-                Ok(stopped) => CtlResponse::Ok {
-                    message: Some(format!("{} stopped agent(s)", stopped.len())),
-                    status: Some(runtime.status()),
-                    stopped_agents: Some(stopped),
-                    restored_agents: None,
-                    failed_restores: None,
-                },
-                Err(err) => CtlResponse::Err {
-                    error: format!("list_stopped error: {err}"),
-                },
-            },
-            Ok(CtlRequest::Restore {
-                agent,
-                all,
-                resume_turn,
-                prompt,
-                focus,
-            }) => {
-                if all {
-                    if agent.as_deref().is_some_and(|a| !a.trim().is_empty()) {
-                        CtlResponse::Err {
-                            error: "restore error: cannot combine 'all' with a specific 'agent'"
-                                .to_string(),
-                        }
-                    } else {
-                        match runtime
-                            .restore_all_interrupted(resume_turn, prompt.as_deref())
-                            .await
-                        {
-                            Ok(batch) => {
-                                let message = if batch.failed.is_empty() {
-                                    format!("restored {} agent(s)", batch.restored.len())
-                                } else {
-                                    format!(
-                                        "restored {} agent(s), {} failed",
-                                        batch.restored.len(),
-                                        batch.failed.len()
-                                    )
-                                };
-                                let failed = if batch.failed.is_empty() {
-                                    None
-                                } else {
-                                    Some(batch.failed)
-                                };
-                                CtlResponse::Ok {
-                                    message: Some(message),
-                                    status: Some(runtime.status()),
-                                    stopped_agents: None,
-                                    restored_agents: Some(batch.restored),
-                                    failed_restores: failed,
-                                }
-                            }
-                            Err(err) => CtlResponse::Err {
-                                error: format!("restore error: {err}"),
-                            },
-                        }
-                    }
-                } else {
-                    match runtime
-                        .restore_agent(RestoreAgentParams {
-                            agent,
-                            resume_turn,
-                            prompt,
-                            focus: focus.unwrap_or(true),
-                        })
-                        .await
-                    {
-                        Ok(restored) => CtlResponse::Ok {
-                            message: Some(format!("restored '{}'", restored.name)),
-                            status: Some(runtime.status()),
-                            stopped_agents: None,
-                            restored_agents: Some(vec![restored]),
-                            failed_restores: None,
-                        },
-                        Err(err) => CtlResponse::Err {
-                            error: format!("restore error: {err}"),
-                        },
-                    }
-                }
-            }
-            Ok(CtlRequest::AgentEvent { event }) => match runtime.process_agent_event(event).await
-            {
-                Ok(_) => CtlResponse::Ok {
-                    message: Some("agent_event_processed".to_string()),
-                    status: Some(runtime.status()),
-                    stopped_agents: None,
-                    restored_agents: None,
-                    failed_restores: None,
-                },
-                Err(err) => CtlResponse::Err {
-                    error: format!("agent_event error: {err}"),
-                },
-            },
-            Ok(req) => runtime.handle_request(req),
+            Ok(req) => runtime.execute_ctl(req).await,
             Err(err) => CtlResponse::Err {
                 error: format!("invalid request: {err}"),
             },
