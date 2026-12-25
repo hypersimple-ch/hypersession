@@ -813,14 +813,13 @@ impl DaemonRuntime {
         }
     }
 
-    pub fn status(&self) -> DaemonStatus {
-        let snap = self.store.snapshot(0).ok();
-        let st = self.state.lock().expect("runtime state mutex poisoned");
-        let (focused_agent_id, agent_count, attention_count) = match snap {
-            Some(s) => (s.focused_agent_id, s.agents.len(), s.attention.len()),
-            None => (None, 0, 0),
-        };
-
+    fn build_status(
+        &self,
+        st: &RuntimeState,
+        focused_agent_id: Option<String>,
+        agent_count: usize,
+        attention_count: usize,
+    ) -> DaemonStatus {
         DaemonStatus {
             pid: std::process::id(),
             socket_path: self.socket_path.clone(),
@@ -838,6 +837,16 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn status(&self) -> DaemonStatus {
+        let snap = self.store.snapshot(0).ok();
+        let st = self.state.lock().expect("runtime state mutex poisoned");
+        let (focused_agent_id, agent_count, attention_count) = match snap {
+            Some(s) => (s.focused_agent_id, s.agents.len(), s.attention.len()),
+            None => (None, 0, 0),
+        };
+        self.build_status(&st, focused_agent_id, agent_count, attention_count)
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let store_snap = self.store.snapshot(LOG_HISTORY_LIMIT).ok();
         let (focused_agent_id, agents, attention, messages) = match store_snap {
@@ -847,21 +856,7 @@ impl DaemonRuntime {
         let (status, streaming_messages) = {
             let st = self.state.lock().expect("runtime state mutex poisoned");
             (
-                DaemonStatus {
-                    pid: std::process::id(),
-                    socket_path: self.socket_path.clone(),
-                    voice_state: st.voice_state,
-                    voice_enabled: st.voice_enabled,
-                    provider: st.provider,
-                    muted: st.muted,
-                    ptt_active: st.ptt_active,
-                    aec_enabled: st.aec_enabled,
-                    summarizer_state: self.events.summarizer().state(),
-                    focused_agent_id,
-                    agent_count: agents.len(),
-                    attention_count: attention.len(),
-                    context_usage: st.context_usage.clone(),
-                },
+                self.build_status(&st, focused_agent_id, agents.len(), attention.len()),
                 st.streaming_messages.clone(),
             )
         };

@@ -17,6 +17,8 @@ pub const COMPACT_MIN_UNCOMPACTED_CHARS: usize = 2_000;
 pub struct PromptContext {
     pub agents: Vec<Agent>,
     pub focused_agent_id: Option<String>,
+    /// Retained for `PromptProfile` trait compatibility; `UltraBriefBilingualProfile`
+    /// derives attention priority directly from `agents` rather than reading this field.
     pub attention_queue: Vec<AttentionItem>,
     pub history_summary: Option<String>,
     pub history_text: Option<String>,
@@ -381,7 +383,7 @@ pub fn build_session_config(
 ) -> SessionConfig {
     let agents = store.list_agents(false).unwrap_or_default();
     let focused_agent_id = store.get_focus().unwrap_or(None);
-    let attention_queue = store.list_attention().unwrap_or_default();
+    let attention_queue = Vec::new();
     let (history_summary, cursor) = match store.get_orchestrator_history_summary().unwrap_or(None) {
         Some((summary, cursor)) => (Some(summary), Some(cursor)),
         None => (None, None),
