@@ -648,7 +648,7 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             force_register = true;
         }
         "PreInvocation" => {
-            if payload.invocation_num == Some(0) {
+            if payload.invocation_num == Some(0) || state != "working" {
                 state = "working".to_string();
                 events_to_send.push(AgentEvent::TurnStarted {
                     cli: AgentCli::Agy,
@@ -683,6 +683,11 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
             let term_reason = payload.termination_reason.as_deref().unwrap_or("");
             if !fully_idle || term_reason == "TERMINAL_STEP_TYPE" {
                 state = "working".to_string();
+                events_to_send.push(AgentEvent::TurnStarted {
+                    cli: AgentCli::Agy,
+                    pid,
+                    source: None,
+                });
             } else {
                 state = "idle".to_string();
                 let kitty_focused = match (&kitty_socket, kitty_window_id) {

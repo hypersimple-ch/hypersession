@@ -559,13 +559,19 @@ impl DaemonRuntime {
                     dirty = true;
                 }
                 if next.status != item.status && next.status != AgentStatus::Archived {
-                    let preserve_waiting = item.status == AgentStatus::Idle
+                    let preserve_waiting = (item.status == AgentStatus::Idle
                         && matches!(
                             next.status,
                             AgentStatus::Completed | AgentStatus::Failed | AgentStatus::NeedsInput
-                        );
+                        ))
+                        || (item.status == AgentStatus::Completed
+                            && matches!(next.status, AgentStatus::Failed | AgentStatus::NeedsInput));
                     if !preserve_waiting {
                         next.status = item.status;
+                        if item.status == AgentStatus::Running {
+                            next.pending_question = None;
+                            next.needs_from_user = None;
+                        }
                         dirty = true;
                     }
                 }

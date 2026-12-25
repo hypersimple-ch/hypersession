@@ -576,3 +576,100 @@ fn hook_pre_invocation_zero_marks_working_emits_registered_and_turn_started_and_
         }
     ));
 }
+
+#[test]
+fn hook_stop_not_fully_idle_and_pre_invocation_from_idle_emit_turn_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agents_dir = tmp.path().join("agents");
+    let proc_root = tmp.path().join("proc");
+    let sock_path = tmp.path().join("hs.sock");
+
+    write_proc(&proc_root, 1100, 1, "agy", 'S', 94321);
+    write_proc(&proc_root, 1101, 1100, "hypersession", 'R', 94325);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+
+    let env = HookEnv {
+        agents_dir: agents_dir.clone(),
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: Some("unix:/tmp/kitty-6".into()),
+        kitty_window_id: Some(44),
+        kitty_bin: "/nonexistent/kitty".into(),
+        start_pid: 1101,
+        socket_timeout: Duration::from_millis(200),
+        kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
+    };
+
+    // Seed descriptor in "idle" state.
+    let seed = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "conv-bg",
+        "cwd": "/tmp/bg-repo"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&seed, &env), "{}");
+
+    // Stop with fullyIdle: false keeps state "working" and emits TurnStarted.
+    let stop_bg = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg",
+        "cwd": "/tmp/bg-repo",
+        "fullyIdle": false,
+        "terminationReason": "NO_TOOL_CALL"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&stop_bg, &env), "{}");
+
+    let desc_after_stop: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("1100.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc_after_stop["state"], "working");
+
+    // PreInvocation with invocationNum: 1 while already "working" does NOT emit TurnStarted.
+    let pre_inv_working = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "conversationId": "conv-bg",
+        "cwd": "/tmp/bg-repo"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&pre_inv_working, &env), "{}");
+
+    // Transition back to "idle" via a normal Stop, then verify PreInvocation(invocationNum: 1)
+    // while "idle" transitions to "working" and emits TurnStarted.
+    let stop_idle = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg",
+        "cwd": "/tmp/bg-repo",
+        "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&stop_idle, &env), "{}");
+
+    let pre_inv_from_idle = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "conversationId": "conv-bg",
+        "cwd": "/tmp/bg-repo"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&pre_inv_from_idle, &env), "{}");
+
+    let desc_after_inv: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("1100.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc_after_inv["state"], "working");
+
+    let events = received.lock().unwrap();
+    let turn_started_count = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::TurnStarted { pid: 1100, .. }))
+        .count();
+    assert_eq!(
+        turn_started_count, 2,
+        "expected TurnStarted from Stop(fullyIdle=false) and PreInvocation(1) from idle, got {events:?}"
+    );
+}

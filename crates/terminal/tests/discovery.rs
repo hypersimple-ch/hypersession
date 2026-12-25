@@ -229,3 +229,253 @@ fn discovery_populates_agy_session_name_from_summaries_db() {
         Some("TUI Agent Row Polish")
     );
 }
+
+#[test]
+fn discovery_merges_newer_session_bridge_status_without_downgrading_working_to_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs_dir = dir.path().join("hypersession-agents");
+    let sb_dir = dir.path().join("session-bridge");
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(&hs_dir).unwrap();
+    std::fs::create_dir_all(&sb_dir).unwrap();
+    std::fs::create_dir_all(&proc_root).unwrap();
+
+    // PID 3001: stale hypersession "idle" overridden by newer session-bridge "working"
+    write_proc_entry(&proc_root, 3001, "agy", 'S', 1111);
+    std::fs::write(
+        hs_dir.join("3001.json"),
+        r#"{
+            "cli": "agy",
+            "pid": 3001,
+            "proc_start_time": 1111,
+            "cwd": "/tmp/app-a",
+            "state": "idle",
+            "updated_at": "2026-12-25T21:50:00Z"
+        }"#,
+    )
+    .unwrap();
+    let sb_3001 = r#"{
+        "pid": 3001,
+        "sessionName": "✦ Working Session",
+        "conversationTitle": "Working Session",
+        "agyConversationId": "conv-3001",
+        "state": "working",
+        "cwd": "/tmp/app-a",
+        "startTime": 1111,
+        "updatedAt": "2026-12-25T21:58:00Z"
+    }"#;
+    std::fs::write(sb_dir.join("3001.json"), sb_3001).unwrap();
+
+    // PID 3002: hypersession "working" must NOT be downgraded by newer session-bridge "idle"
+    write_proc_entry(&proc_root, 3002, "agy", 'S', 2222);
+    std::fs::write(
+        hs_dir.join("3002.json"),
+        r#"{
+            "cli": "agy",
+            "pid": 3002,
+            "proc_start_time": 2222,
+            "cwd": "/tmp/app-b",
+            "state": "working",
+            "updated_at": "2026-12-25T21:50:00Z"
+        }"#,
+    )
+    .unwrap();
+    let sb_3002 = r#"{
+        "pid": 3002,
+        "state": "idle",
+        "cwd": "/tmp/app-b",
+        "startTime": 2222,
+        "updatedAt": "2026-12-25T21:59:00Z"
+    }"#;
+    std::fs::write(sb_dir.join("3002.json"), sb_3002).unwrap();
+
+    // PID 3003: session-bridge-only "waiting" with agyWaitReason="completion" -> Completed
+    write_proc_entry(&proc_root, 3003, "agy", 'S', 3333);
+    let sb_3003 = r#"{
+        "pid": 3003,
+        "sessionName": "✦ Done Session",
+        "agyConversationId": "conv-3003",
+        "state": "waiting",
+        "agyWaitReason": "completion",
+        "cwd": "/tmp/app-c",
+        "startTime": 3333,
+        "updatedAt": "2026-12-25T21:59:00Z"
+    }"#;
+    std::fs::write(sb_dir.join("3003.json"), sb_3003).unwrap();
+
+    // PID 3004: session-bridge-only "waiting" with agyWaitReason="input" -> NeedsInput
+    write_proc_entry(&proc_root, 3004, "agy", 'S', 4444);
+    let sb_3004 = r#"{
+        "pid": 3004,
+        "sessionName": "✦ Input Session",
+        "agyConversationId": "conv-3004",
+        "state": "waiting",
+        "agyWaitReason": "input",
+        "cwd": "/tmp/app-d",
+        "startTime": 4444,
+        "updatedAt": "2026-12-25T21:59:00Z"
+    }"#;
+    std::fs::write(sb_dir.join("3004.json"), sb_3004).unwrap();
+
+    // PID 3005: session-bridge-only "waiting" with agyWaitReason="ask_question" -> NeedsInput
+    write_proc_entry(&proc_root, 3005, "agy", 'S', 5555);
+    let sb_3005 = r#"{
+        "pid": 3005,
+        "sessionName": "✦ Ask Session",
+        "agyConversationId": "conv-3005",
+        "state": "waiting",
+        "agyWaitReason": "ask_question",
+        "cwd": "/tmp/app-e",
+        "startTime": 5555,
+        "updatedAt": "2026-12-25T21:59:00Z"
+    }"#;
+    std::fs::write(sb_dir.join("3005.json"), sb_3005).unwrap();
+
+    let paths = DiscoveryPaths {
+        hypersession_agents_dir: hs_dir,
+        session_bridge_dir: sb_dir.clone(),
+        proc_root,
+        agy_summaries_db_path: None,
+    };
+
+    let discovered = discover_agents(&paths, &[]);
+    assert_eq!(discovered.len(), 5);
+
+    let a1 = discovered.iter().find(|d| d.pid == 3001).unwrap();
+    assert_eq!(a1.source, DescriptorSource::Hypersession);
+    assert_eq!(a1.status, AgentStatus::Running);
+    assert_eq!(a1.session_id.as_deref(), Some("conv-3001"));
+    assert_eq!(a1.session_name.as_deref(), Some("Working Session"));
+
+    let a2 = discovered.iter().find(|d| d.pid == 3002).unwrap();
+    assert_eq!(a2.source, DescriptorSource::Hypersession);
+    assert_eq!(a2.status, AgentStatus::Running);
+
+    let a3 = discovered.iter().find(|d| d.pid == 3003).unwrap();
+    assert_eq!(a3.source, DescriptorSource::SessionBridge);
+    assert_eq!(a3.status, AgentStatus::Completed);
+
+    let a4 = discovered.iter().find(|d| d.pid == 3004).unwrap();
+    assert_eq!(a4.source, DescriptorSource::SessionBridge);
+    assert_eq!(a4.status, AgentStatus::NeedsInput);
+
+    let a5 = discovered.iter().find(|d| d.pid == 3005).unwrap();
+    assert_eq!(a5.source, DescriptorSource::SessionBridge);
+    assert_eq!(a5.status, AgentStatus::NeedsInput);
+
+    // Ensure session-bridge remains strictly read-only.
+    assert_eq!(std::fs::read_to_string(sb_dir.join("3001.json")).unwrap(), sb_3001);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("3002.json")).unwrap(), sb_3002);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("3003.json")).unwrap(), sb_3003);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("3004.json")).unwrap(), sb_3004);
+    assert_eq!(std::fs::read_to_string(sb_dir.join("3005.json")).unwrap(), sb_3005);
+}
+
+#[test]
+fn discovery_restricts_session_bridge_needs_input_promotion_to_explicit_agy_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let hs_dir = dir.path().join("hypersession-agents");
+    let sb_dir = dir.path().join("session-bridge");
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(&hs_dir).unwrap();
+    std::fs::create_dir_all(&sb_dir).unwrap();
+    std::fs::create_dir_all(&proc_root).unwrap();
+
+    // PID 4001: omp descriptor must NOT be overwritten to NeedsInput by newer session-bridge "waiting"
+    write_proc_entry(&proc_root, 4001, "omp", 'S', 4111);
+    std::fs::write(
+        hs_dir.join("4001.json"),
+        r#"{
+            "cli": "omp",
+            "pid": 4001,
+            "proc_start_time": 4111,
+            "cwd": "/tmp/omp-app",
+            "state": "idle",
+            "updated_at": "2026-12-25T21:50:00Z"
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sb_dir.join("4001.json"),
+        r#"{
+            "pid": 4001,
+            "state": "waiting",
+            "cwd": "/tmp/omp-app",
+            "startTime": 4111,
+            "updatedAt": "2026-12-25T21:59:00Z"
+        }"#,
+    )
+    .unwrap();
+
+    // PID 4002: agy descriptor IS promoted to NeedsInput when agyWaitReason is "input"
+    write_proc_entry(&proc_root, 4002, "agy", 'S', 4222);
+    std::fs::write(
+        hs_dir.join("4002.json"),
+        r#"{
+            "cli": "agy",
+            "pid": 4002,
+            "proc_start_time": 4222,
+            "cwd": "/tmp/agy-input",
+            "state": "idle",
+            "updated_at": "2026-12-25T21:50:00Z"
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sb_dir.join("4002.json"),
+        r#"{
+            "pid": 4002,
+            "state": "waiting",
+            "agyWaitReason": "input",
+            "cwd": "/tmp/agy-input",
+            "startTime": 4222,
+            "updatedAt": "2026-12-25T21:59:00Z"
+        }"#,
+    )
+    .unwrap();
+
+    // PID 4003: agy descriptor is NOT promoted to NeedsInput when agyWaitReason is omitted
+    write_proc_entry(&proc_root, 4003, "agy", 'S', 4333);
+    std::fs::write(
+        hs_dir.join("4003.json"),
+        r#"{
+            "cli": "agy",
+            "pid": 4003,
+            "proc_start_time": 4333,
+            "cwd": "/tmp/agy-no-reason",
+            "state": "idle",
+            "updated_at": "2026-12-25T21:50:00Z"
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sb_dir.join("4003.json"),
+        r#"{
+            "pid": 4003,
+            "state": "waiting",
+            "cwd": "/tmp/agy-no-reason",
+            "startTime": 4333,
+            "updatedAt": "2026-12-25T21:59:00Z"
+        }"#,
+    )
+    .unwrap();
+
+    let paths = DiscoveryPaths {
+        hypersession_agents_dir: hs_dir,
+        session_bridge_dir: sb_dir,
+        proc_root,
+        agy_summaries_db_path: None,
+    };
+
+    let discovered = discover_agents(&paths, &[]);
+    assert_eq!(discovered.len(), 3);
+
+    let omp = discovered.iter().find(|d| d.pid == 4001).unwrap();
+    assert_eq!(omp.status, AgentStatus::Idle);
+
+    let agy_input = discovered.iter().find(|d| d.pid == 4002).unwrap();
+    assert_eq!(agy_input.status, AgentStatus::NeedsInput);
+
+    let agy_no_reason = discovered.iter().find(|d| d.pid == 4003).unwrap();
+    assert_eq!(agy_no_reason.status, AgentStatus::Idle);
+}
