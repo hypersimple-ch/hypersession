@@ -34,6 +34,7 @@ pub struct AnswerCall {
 pub struct FakeAgentBackend {
     pub discovered: Mutex<Vec<DiscoveredAgent>>,
     pub dead_agent_ids: Mutex<Vec<String>>,
+    pub cleanly_exited_agent_ids: Mutex<Vec<String>>,
     pub spawned: Mutex<Vec<SpawnAgentRequest>>,
     pub next_spawn_pid: Mutex<u32>,
     pub spawn_with_kitty: Mutex<bool>,
@@ -84,6 +85,7 @@ impl AgentBackend for FakeAgentBackend {
         Ok(AgentLivenessReport {
             discovered: self.discovered.lock().unwrap().clone(),
             dead_agent_ids: self.dead_agent_ids.lock().unwrap().clone(),
+            cleanly_exited_agent_ids: self.cleanly_exited_agent_ids.lock().unwrap().clone(),
         })
     }
 
@@ -263,6 +265,7 @@ pub fn sample_agent(id: &str, cli: hypersession_core::AgentCli, pid: u32) -> Age
         branch_name: None,
         model: None,
         status: hypersession_core::AgentStatus::Idle,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

@@ -57,6 +57,7 @@ impl AgentBackend for FakeAgentBackend {
         Ok(AgentLivenessReport {
             discovered: vec![],
             dead_agent_ids: vec![],
+            cleanly_exited_agent_ids: vec![],
         })
     }
 
@@ -558,6 +559,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             branch_name: None,
             model: None,
             status: AgentStatus::Completed,
+            previous_status: None,
             last_summary: Some("Beta done".into()),
             needs_from_user: None,
             pending_question: None,
@@ -872,6 +874,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             branch_name: None,
             model: None,
             status: AgentStatus::Idle,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1049,6 +1052,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
             branch_name: Some("agent/compact".into()),
             model: Some("anthropic/claude-sonnet-5-5".into()),
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: Some("Working".into()),
             needs_from_user: Some("".into()), // empty must be omitted
             pending_question: Some(PendingQuestion {
@@ -1230,6 +1234,7 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
             branch_name: Some("agent/ctx".into()),
             model: None,
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -1345,6 +1350,7 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
         branch_name: Some("main".into()),
         model: None,
         status: AgentStatus::NeedsInput,
+        previous_status: None,
         last_summary: None,
         needs_from_user: Some("Pick DB".into()),
         pending_question: Some(PendingQuestion {
@@ -1527,6 +1533,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         branch_name: Some("main".into()),
         model: Some("anthropic/claude-sonnet-live".into()),
         status: AgentStatus::Completed,
+        previous_status: None,
         last_summary: Some("Alpha done".into()),
         needs_from_user: None,
         pending_question: None,

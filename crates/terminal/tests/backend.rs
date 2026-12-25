@@ -176,6 +176,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, socket: Option<&str>, wid: Op
         branch_name: None,
         model: None,
         status: AgentStatus::Idle,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

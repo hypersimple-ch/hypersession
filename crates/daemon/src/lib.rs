@@ -47,6 +47,8 @@ pub enum DaemonError {
     AgentNotFound(String),
     #[error("agent is not awaiting input: {0}")]
     AgentNotAwaitingInput(String),
+    #[error("agent is interrupted and has no live session; restore '{0}' first")]
+    AgentInterrupted(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("failed to connect to control socket {path}: {source}")]
@@ -89,6 +91,8 @@ pub struct ReconcileReport {
     pub adopted: Vec<String>,
     pub updated: Vec<String>,
     pub archived: Vec<String>,
+    pub interrupted: Vec<String>,
+    pub reattached: Vec<String>,
 }
 
 struct RuntimeState {
@@ -542,18 +546,27 @@ impl DaemonRuntime {
     /// Reconciles discovered live Agents and backend liveness against SQLite:
     /// - adopts newly discovered live Agents
     /// - updates handle metadata for existing live Agents
-    /// - marks Agents reported dead by the backend as `Archived`
+    /// - transitions unexpectedly stopped live Agents to `Interrupted` (preserving `previous_status`)
+    /// - archives cleanly exited live Agents directly
+    /// - reattaches `Interrupted` Agents in place when relaunched with the same `(cli, session_id)`
     /// - NEVER alters Orchestrator Focus when external window focus changes manually
     pub async fn reconcile_agents(&self) -> Result<ReconcileReport, DaemonError> {
         let all_agents = self.store.list_agents(true)?;
-        let (existing, archived_agents): (Vec<Agent>, Vec<Agent>) = all_agents
-            .into_iter()
-            .partition(|w| w.status != AgentStatus::Archived);
+        let mut existing = Vec::new();
+        let mut interrupted_agents = Vec::new();
+        let mut archived_agents = Vec::new();
+        for w in all_agents {
+            match w.status {
+                AgentStatus::Archived => archived_agents.push(w),
+                AgentStatus::Interrupted => interrupted_agents.push(w),
+                _ => existing.push(w),
+            }
+        }
         let liveness = self.backend.discover_for_reconcile(&existing).await?;
         let now = Utc::now().to_rfc3339();
         let mut report = ReconcileReport::default();
 
-        // Adopt or update discovered agents.
+        // Adopt, reattach, or update discovered agents.
         for item in &liveness.discovered {
             if let Some(current) = find_matching_live_agent(&existing, item) {
                 let mut next = current.clone();
@@ -594,6 +607,25 @@ impl DaemonRuntime {
                     events::sync_attention_for_agent_status(&self.store, &next)?;
                     report.updated.push(next.id);
                 }
+            } else if let Some(idx) = find_matching_interrupted_agent(&interrupted_agents, item) {
+                let mut next = interrupted_agents.remove(idx);
+                next.pid = item.pid;
+                next.proc_start_time = item.proc_start_time;
+                next.kitty_socket = item.kitty_socket.clone();
+                next.kitty_window_id = item.kitty_window_id;
+                if item.session_name.is_some() {
+                    next.session_name = item.session_name.clone();
+                }
+                if next.adopted {
+                    next.name = item.name.clone();
+                }
+                next.status = item.status;
+                next.previous_status = None;
+                next.pending_question = None;
+                next.updated_at = now.clone();
+                self.store.upsert_agent(&next)?;
+                events::sync_attention_for_agent_status(&self.store, &next)?;
+                report.reattached.push(next.id);
             } else if matches_archived_agent(&archived_agents, item) {
                 continue;
             } else {
@@ -619,6 +651,7 @@ impl DaemonRuntime {
                     branch_name,
                     model: None,
                     status: item.status,
+                    previous_status: None,
                     last_summary: None,
                     needs_from_user: None,
                     pending_question: None,
@@ -633,24 +666,52 @@ impl DaemonRuntime {
             }
         }
 
-        // Archive live agents reported dead by the backend.
+        // Archive cleanly exited agents and mark unexpected stops as Interrupted.
+        let clean_set: std::collections::HashSet<&str> = liveness
+            .cleanly_exited_agent_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let dead_set: std::collections::HashSet<&str> = liveness
             .dead_agent_ids
             .iter()
             .map(String::as_str)
             .collect();
+        let focused_id = self.store.get_focus()?;
         for current in &existing {
-            if dead_set.contains(current.id.as_str()) {
+            if clean_set.contains(current.id.as_str()) {
                 let mut archived = current.clone();
                 archived.status = AgentStatus::Archived;
+                archived.previous_status = None;
+                archived.pending_question = None;
                 archived.updated_at = now.clone();
                 self.store.upsert_agent(&archived)?;
                 let _ = self.store.remove_attention_for_agent(&archived.id)?;
+                if focused_id.as_deref() == Some(archived.id.as_str()) {
+                    self.store.set_focus(None)?;
+                }
                 report.archived.push(archived.id);
+            } else if dead_set.contains(current.id.as_str()) {
+                let mut interrupted = current.clone();
+                interrupted.previous_status = Some(current.status);
+                interrupted.status = AgentStatus::Interrupted;
+                interrupted.pending_question = None;
+                interrupted.kitty_socket = None;
+                interrupted.kitty_window_id = None;
+                interrupted.proc_start_time = None;
+                interrupted.updated_at = now.clone();
+                self.store.upsert_agent(&interrupted)?;
+                events::sync_attention_for_agent_status(&self.store, &interrupted)?;
+                report.interrupted.push(interrupted.id);
             }
         }
 
-        if !report.adopted.is_empty() || !report.updated.is_empty() || !report.archived.is_empty() {
+        if !report.adopted.is_empty()
+            || !report.updated.is_empty()
+            || !report.archived.is_empty()
+            || !report.interrupted.is_empty()
+            || !report.reattached.is_empty()
+        {
             self.notify_changed();
         }
 
@@ -660,7 +721,8 @@ impl DaemonRuntime {
     /// Logical Focus shift:
     /// updates Focus in SQLite, keeps the Agent in the Attention Queue until it
     /// transitions to `Running` or `Archived`, notifies subscribers, and delegates
-    /// optional visual presentation to the backend.
+    /// optional visual presentation to the backend (skipped for `Interrupted` Agents
+    /// that have no live Kitty window).
     pub async fn switch_focus(&self, agent_id: &str) -> Result<Agent, DaemonError> {
         let agent = self
             .store
@@ -670,7 +732,9 @@ impl DaemonRuntime {
         self.store.set_focus(Some(&agent.id))?;
         self.notify_changed();
 
-        self.backend.present_agent(&agent).await?;
+        if agent.status != AgentStatus::Interrupted {
+            self.backend.present_agent(&agent).await?;
+        }
 
         Ok(agent)
     }
@@ -786,6 +850,19 @@ fn find_matching_live_agent<'a>(
             && (w.proc_start_time == discovered.proc_start_time
                 || w.proc_start_time.is_none()
                 || discovered.proc_start_time.is_none())
+    })
+}
+
+fn find_matching_interrupted_agent(
+    interrupted: &[Agent],
+    discovered: &DiscoveredAgent,
+) -> Option<usize> {
+    let session_id = discovered
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())?;
+    interrupted.iter().position(|w| {
+        w.cli == discovered.cli && w.session_id.as_deref() == Some(session_id)
     })
 }
 

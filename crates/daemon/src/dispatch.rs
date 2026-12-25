@@ -62,6 +62,13 @@ pub struct DispatchResult {
     pub answer_delivery: Option<AnswerQuestionResult>,
 }
 
+pub(crate) fn ensure_agent_live(agent: &Agent) -> Result<(), DaemonError> {
+    if agent.status == AgentStatus::Interrupted {
+        return Err(DaemonError::AgentInterrupted(agent.name.clone()));
+    }
+    Ok(())
+}
+
 impl DaemonRuntime {
     pub(crate) fn resolve_target_agent(&self, agent_id: Option<&str>) -> Result<Agent, DaemonError> {
         let target_id = match agent_id {
@@ -167,6 +174,7 @@ impl DaemonRuntime {
         answers: Option<Vec<QuestionAnswerInput>>,
     ) -> Result<DispatchResult, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        ensure_agent_live(&agent)?;
         if agent.status == AgentStatus::NeedsInput
             && let Some(question) = agent.pending_question.clone()
             && mode != DispatchMode::Interrupt
@@ -245,6 +253,7 @@ impl DaemonRuntime {
         mode: DispatchMode,
     ) -> Result<CallSkillResult, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         let skills = self.backend().list_skills(&agent).await?;
 
@@ -288,6 +297,7 @@ impl DaemonRuntime {
     /// Cancels a running Agent turn (defaults to focused Agent).
     pub async fn cancel_agent(&self, agent_id: Option<&str>) -> Result<Agent, DaemonError> {
         let agent = self.resolve_target_agent(agent_id)?;
+        ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().cancel(&agent).await?;
         Ok(agent)
@@ -312,6 +322,7 @@ impl DaemonRuntime {
         action: CliControlAction,
     ) -> Result<Agent, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().control(&agent, &action).await?;
 

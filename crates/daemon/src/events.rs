@@ -88,7 +88,11 @@ fn default_agent_name(title: Option<&str>, cwd: &Path, cli: AgentCli, pid: u32) 
 fn find_agent_for_event(agents: &[Agent], cli: AgentCli, pid: u32) -> Option<Agent> {
     agents
         .iter()
-        .find(|w| w.cli == cli && w.pid == pid && w.status != AgentStatus::Archived)
+        .find(|w| {
+            w.cli == cli
+                && w.pid == pid
+                && !matches!(w.status, AgentStatus::Archived | AgentStatus::Interrupted)
+        })
         .cloned()
 }
 
@@ -184,6 +188,7 @@ impl DaemonRuntime {
                         branch_name,
                         model: None,
                         status: AgentStatus::Idle,
+                        previous_status: None,
                         last_summary: None,
                         needs_from_user: None,
                         pending_question: None,
@@ -397,15 +402,31 @@ impl DaemonRuntime {
                 self.notify_changed();
                 Ok(Some(ev))
             }
-            AgentEvent::Shutdown { cli, pid } => {
+            AgentEvent::Shutdown { cli, pid, clean } => {
                 let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                agent.status = AgentStatus::Archived;
-                agent.pending_question = None;
-                agent.updated_at = now;
-                self.store.upsert_agent(&agent)?;
-                let _ = self.store.remove_attention_for_agent(&agent.id)?;
+                if clean {
+                    agent.status = AgentStatus::Archived;
+                    agent.previous_status = None;
+                    agent.pending_question = None;
+                    agent.updated_at = now;
+                    self.store.upsert_agent(&agent)?;
+                    let _ = self.store.remove_attention_for_agent(&agent.id)?;
+                    if self.store.get_focus()?.as_deref() == Some(agent.id.as_str()) {
+                        self.store.set_focus(None)?;
+                    }
+                } else {
+                    agent.previous_status = Some(agent.status);
+                    agent.status = AgentStatus::Interrupted;
+                    agent.pending_question = None;
+                    agent.kitty_socket = None;
+                    agent.kitty_window_id = None;
+                    agent.proc_start_time = None;
+                    agent.updated_at = now;
+                    self.store.upsert_agent(&agent)?;
+                    sync_attention_for_agent_status(&self.store, &agent)?;
+                }
                 self.events.take_turn_source(cli, pid, None);
                 self.notify_changed();
                 Ok(None)
@@ -538,6 +559,7 @@ fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &
         branch_name: None,
         model: None,
         status,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,
@@ -572,7 +594,7 @@ pub(crate) fn enqueue_attention(
 
 /// Ensures Attention Queue membership strictly matches `agent.status`:
 /// - `Running` / `Archived`: removes any existing queue item.
-/// - `NeedsInput` / `Failed` / `Completed` / `Idle`: ensures a queue item exists
+/// - `NeedsInput` / `Failed` / `Interrupted` / `Completed` / `Idle`: ensures a queue item exists
 ///   with the matching urgency reason (preserving `created_at` when staying in the same tier).
 pub(crate) fn sync_attention_for_agent_status(
     store: &hypersession_core::Store,
@@ -585,6 +607,7 @@ pub(crate) fn sync_attention_for_agent_status(
         }
         AgentStatus::NeedsInput => AttentionReason::NeedsInput,
         AgentStatus::Failed => AttentionReason::Failed,
+        AgentStatus::Interrupted => AttentionReason::Interrupted,
         AgentStatus::Completed => AttentionReason::Completed,
         AgentStatus::Idle => AttentionReason::Idle,
     };
@@ -599,6 +622,7 @@ pub(crate) fn sync_attention_for_agent_status(
                 format!("{} needs input to proceed.", agent.name)
             }
             AttentionReason::Failed => format!("{} failed its turn.", agent.name),
+            AttentionReason::Interrupted => format!("{} stopped unexpectedly.", agent.name),
             AttentionReason::Completed => format!("{} completed its turn.", agent.name),
             AttentionReason::Idle => {
                 format!("{} is idle and ready for instructions.", agent.name)

@@ -987,6 +987,7 @@ fn render_agents_pane(
                     AgentStatus::NeedsInput => ("needs_input", Color::Yellow),
                     AgentStatus::Completed => ("completed", Color::Cyan),
                     AgentStatus::Failed => ("failed", Color::Red),
+                    AgentStatus::Interrupted => ("interrupted", Color::Magenta),
                     AgentStatus::Archived => ("archived", Color::DarkGray),
                 };
                 let name_style = if is_focused {
@@ -1093,6 +1094,7 @@ fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendS
             let reason_color = match item.reason {
                 AttentionReason::NeedsInput => Color::Yellow,
                 AttentionReason::Failed => Color::Red,
+                AttentionReason::Interrupted => Color::Magenta,
                 AttentionReason::Completed => Color::Green,
                 AttentionReason::Idle => Color::DarkGray,
             };

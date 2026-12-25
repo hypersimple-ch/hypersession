@@ -96,6 +96,7 @@ async fn list_projects_and_models_combine_live_backend_and_catalog() {
             branch_name: None,
             model: None,
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -425,14 +426,29 @@ async fn worktree_pool_reuses_siblings_guards_dirty_and_occupied_and_retains_on_
     assert_eq!(w3.worktree_path, Some(expected_slot3.clone()));
     assert!(expected_slot3.exists());
 
-    // 4. Reconciliation archives exited agent w3 (reported dead by backend)
-    //    and retains demo-3 on disk in the pool.
+    // 4. Reconciliation interrupts unexpectedly exited agent w3 (reported dead by backend),
+    //    keeping demo-3 reserved on disk in the pool until explicitly archived.
     backend.dead_agent_ids.lock().unwrap().push(w3.id.clone());
     let report = runtime.reconcile_agents().await.unwrap();
-    assert!(report.archived.contains(&w3.id));
+    assert!(report.interrupted.contains(&w3.id));
+    assert!(report.archived.is_empty());
+    let w3_after = store.get_agent(&w3.id).unwrap().unwrap();
+    assert_eq!(w3_after.status, AgentStatus::Interrupted);
+    assert_eq!(w3_after.previous_status, Some(AgentStatus::Idle));
+    assert!(expected_slot3.exists());
+
+    // Archiving w3 explicitly releases demo-3 back to the pool and removes its attention entry.
+    runtime.archive_agent(&w3.id, false).await.unwrap();
     assert_eq!(
         store.get_agent(&w3.id).unwrap().unwrap().status,
         AgentStatus::Archived
+    );
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == w3.id)
     );
     assert!(expected_slot3.exists());
 
@@ -674,6 +690,7 @@ async fn create_agent_auto_name_falls_back_to_numeric_suffix_when_list_exhausted
                 branch_name: Some(format!("agent/occ-{idx}")),
                 model: None,
                 status: AgentStatus::Idle,
+                previous_status: None,
                 last_summary: None,
                 needs_from_user: None,
                 pending_question: None,
@@ -743,6 +760,7 @@ async fn create_agent_auto_name_avoids_recently_archived_names() {
                 branch_name: None,
                 model: None,
                 status: AgentStatus::Archived,
+                previous_status: None,
                 last_summary: None,
                 needs_from_user: None,
                 pending_question: None,

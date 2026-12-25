@@ -34,6 +34,7 @@ pub enum AgentStatus {
     NeedsInput,
     Completed,
     Failed,
+    Interrupted,
     Archived,
 }
 
@@ -45,6 +46,7 @@ impl AgentStatus {
             Self::NeedsInput => "needs_input",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
             Self::Archived => "archived",
         }
     }
@@ -56,6 +58,7 @@ impl AgentStatus {
             "needs_input" => Some(Self::NeedsInput),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
+            "interrupted" => Some(Self::Interrupted),
             "archived" => Some(Self::Archived),
             _ => None,
         }
@@ -68,6 +71,7 @@ pub enum AttentionReason {
     Completed,
     NeedsInput,
     Failed,
+    Interrupted,
     Idle,
 }
 
@@ -77,6 +81,7 @@ impl AttentionReason {
             Self::Completed => "completed",
             Self::NeedsInput => "needs_input",
             Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
             Self::Idle => "idle",
         }
     }
@@ -86,6 +91,7 @@ impl AttentionReason {
             "completed" => Some(Self::Completed),
             "needs_input" => Some(Self::NeedsInput),
             "failed" => Some(Self::Failed),
+            "interrupted" => Some(Self::Interrupted),
             "idle" => Some(Self::Idle),
             _ => None,
         }
@@ -415,6 +421,8 @@ pub struct Agent {
     pub branch_name: Option<String>,
     pub model: Option<String>,
     pub status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<AgentStatus>,
     pub last_summary: Option<String>,
     pub needs_from_user: Option<String>,
     pub pending_question: Option<PendingQuestion>,
@@ -604,6 +612,8 @@ pub enum AgentEvent {
     Shutdown {
         cli: AgentCli,
         pid: u32,
+        #[serde(default)]
+        clean: bool,
     },
 }
 

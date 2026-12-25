@@ -453,6 +453,7 @@ impl DaemonRuntime {
             branch_name,
             model,
             status,
+            previous_status: None,
             last_summary: None,
             needs_from_user: None,
             pending_question: None,
@@ -511,6 +512,7 @@ impl DaemonRuntime {
 
         let mut archived = agent;
         archived.status = AgentStatus::Archived;
+        archived.previous_status = None;
         archived.pending_question = None;
         archived.updated_at = Utc::now().to_rfc3339();
         self.store.upsert_agent(&archived)?;
@@ -534,6 +536,7 @@ impl DaemonRuntime {
         force: bool,
     ) -> Result<Agent, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        crate::dispatch::ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         let target_path = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
         let branch = branch_name
