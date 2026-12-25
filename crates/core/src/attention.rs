@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use crate::{
     Agent, AgentStatus, AttentionCandidate, AttentionItem, AttentionReason, PendingQuestion,
-    RunningAgentSummary, Store, StoreError, TurnBoundaryDecision, project_name,
+    PendingQuestionSummary, RunningAgentSummary, Store, StoreError, TurnBoundaryDecision,
+    project_name,
 };
 
 fn build_candidate(item: &AttentionItem, agent: Option<&Agent>) -> AttentionCandidate {
@@ -109,6 +110,58 @@ fn format_candidate_context(candidate: &AttentionCandidate) -> String {
     ctx.join(", ")
 }
 
+enum ResolvedQuestion<'a> {
+    Full(&'a PendingQuestion),
+    Summary(&'a PendingQuestionSummary),
+}
+
+impl ResolvedQuestion<'_> {
+    fn total_questions(&self) -> usize {
+        match self {
+            Self::Full(pq) => pq.total_questions(),
+            Self::Summary(pq) => pq.total_questions,
+        }
+    }
+
+    fn format_detail(&self) -> String {
+        match self {
+            Self::Full(pq) => pq.format_remaining_for_context(),
+            Self::Summary(pq) => {
+                if pq.options.is_empty() {
+                    pq.text.clone()
+                } else {
+                    let opts = pq
+                        .options
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| format!("{}. {o}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{} | options: {opts}", pq.text)
+                }
+            }
+        }
+    }
+}
+
+fn resolve_pending_question<'a>(
+    candidate: &'a AttentionCandidate,
+    pending_by_agent: &'a HashMap<String, PendingQuestion>,
+) -> Option<ResolvedQuestion<'a>> {
+    if candidate.reason != AttentionReason::NeedsInput {
+        return None;
+    }
+    pending_by_agent
+        .get(&candidate.agent_id)
+        .map(ResolvedQuestion::Full)
+        .or_else(|| {
+            candidate
+                .pending_question
+                .as_ref()
+                .map(ResolvedQuestion::Summary)
+        })
+}
+
 /// Formats a pull-based Turn Boundary decision into the Orchestrator prompt text,
 /// embedding all remaining structured questions and numbered options for `NeedsInput`
 /// Agents when provided.
@@ -172,25 +225,9 @@ pub fn format_turn_boundary_prompt_with_questions(
                 candidate.summary,
                 needs,
             );
-            if candidate.reason == AttentionReason::NeedsInput {
-                if let Some(pq) = pending_by_agent.get(&candidate.agent_id) {
-                    text.push('\n');
-                    text.push_str(&pq.format_remaining_for_context());
-                } else if let Some(pq) = &candidate.pending_question {
-                    text.push('\n');
-                    text.push_str(&pq.text);
-                    if !pq.options.is_empty() {
-                        let opts = pq
-                            .options
-                            .iter()
-                            .enumerate()
-                            .map(|(i, o)| format!("{}. {o}", i + 1))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        text.push_str(" | options: ");
-                        text.push_str(&opts);
-                    }
-                }
+            if let Some(pq) = resolve_pending_question(candidate, pending_by_agent) {
+                text.push('\n');
+                text.push_str(&pq.format_detail());
             }
             Some(text)
         }
@@ -208,21 +245,10 @@ pub fn format_turn_boundary_prompt_with_questions(
                     .filter(|s| !s.is_empty())
                     .map(|s| format!(" — besoin : {s}"))
                     .unwrap_or_default();
-                let count_note = if candidate.reason == AttentionReason::NeedsInput {
-                    if let Some(pq) = pending_by_agent.get(&candidate.agent_id)
-                        && pq.total_questions() > 1
-                    {
-                        format!(" ({} questions)", pq.total_questions())
-                    } else if let Some(pq) = &candidate.pending_question
-                        && pq.total_questions > 1
-                    {
-                        format!(" ({} questions)", pq.total_questions)
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
+                let count_note = resolve_pending_question(candidate, pending_by_agent)
+                    .filter(|pq| pq.total_questions() > 1)
+                    .map(|pq| format!(" ({} questions)", pq.total_questions()))
+                    .unwrap_or_default();
                 lines.push(format!(
                     "- {} [{}] ({}){}: {}{}",
                     candidate.agent_name,

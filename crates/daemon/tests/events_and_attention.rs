@@ -360,6 +360,8 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
     store.set_focus(Some(&w2_id)).unwrap();
+    let rev_rx = runtime.subscribe();
+    let rev_before = *rev_rx.borrow();
     let (d3, p3) = runtime.drain_attention_queue().await.unwrap();
     match d3 {
         TurnBoundaryDecision::Briefing { candidates } => {
@@ -370,6 +372,10 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     }
     assert!(p3.unwrap().starts_with("[PULL_BRIEFING]"));
     assert!(store.get_focus().unwrap().is_none());
+    assert!(
+        *rev_rx.borrow() > rev_before,
+        "Briefing clearing Focus must notify subscribe() watchers"
+    );
     assert_eq!(store.list_attention().unwrap().len(), 3);
     assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 }
