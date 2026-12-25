@@ -233,6 +233,8 @@ pub struct Agent {
     pub kitty_socket: Option<String>,
     pub kitty_window_id: Option<u64>,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub transcript_path: Option<PathBuf>,
     pub repo_path: PathBuf,
     pub worktree_path: Option<PathBuf>,

@@ -186,6 +186,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
         kitty_socket: None,
         kitty_window_id: None,
         session_id: None,
+        session_name: None,
         transcript_path: None,
         repo_path: PathBuf::from("/tmp/repo"),
         worktree_path: None,
@@ -523,6 +524,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention
             kitty_socket: Some("unix:/tmp/kitty-test".into()),
             kitty_window_id: Some(wid),
             session_id: None,
+            session_name: None,
             transcript_path: None,
             repo_path: PathBuf::from("/tmp/repo"),
             worktree_path: None,
@@ -561,9 +563,11 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention
         .draw(|frame| render_snapshot_with_state(frame, &initial_snap, &state))
         .unwrap();
     let initial = buffer_text(&terminal);
-    assert!(initial.contains("[omp] api-refactor (running) [feat/api]"));
-    assert!(initial.contains("[agy] ui-polish (running) [fix/theme]"));
-    assert!(initial.contains("* [omp] api-refactor"));
+    assert!(initial.contains("api-refactor (running) [feat/api]"), "{initial}");
+    assert!(initial.contains("ui-polish (running) [fix/theme]"), "{initial}");
+    assert!(initial.contains("* api-refactor"), "{initial}");
+    assert!(!initial.contains("[omp]"), "should not show [omp] prefix:\n{initial}");
+    assert!(!initial.contains("[agy]"), "should not show [agy] prefix:\n{initial}");
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
@@ -608,7 +612,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention
         .draw(|frame| render_snapshot_with_state(frame, &after, &state))
         .unwrap();
     let rendered_after = buffer_text(&terminal);
-    assert!(rendered_after.contains("* [agy] ui-polish"));
+    assert!(rendered_after.contains("* ui-polish"), "{rendered_after}");
     assert!(rendered_after.contains("Queue empty"));
 }
 
@@ -1303,4 +1307,102 @@ fn tui_renders_summarizer_state_badges() {
             }
         }
     }
+}
+
+#[test]
+fn tui_agents_pane_shows_session_name_hides_cli_and_dims_branch() {
+    use ratatui::style::Color;
+
+    let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
+    snap.status.focused_agent_id = Some("w-1".into());
+    snap.status.agent_count = 2;
+
+    snap.agents.push(Agent {
+        id: "w-1".into(),
+        cli: AgentCli::Agy,
+        name: "Milou".into(),
+        adopted: false,
+        pid: 1001,
+        proc_start_time: Some(123),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: Some("conv-1".into()),
+        session_name: Some("Improve TUI".into()),
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/repo"),
+        worktree_path: None,
+        branch_name: Some("feat/auth".into()),
+        model: None,
+        status: AgentStatus::Running,
+        last_summary: Some("Updating layout".into()),
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-12-24T00:00:00Z".into(),
+        updated_at: "2026-12-24T00:00:00Z".into(),
+    });
+    // Adopted agent whose name already equals its session_name should not duplicate it.
+    snap.agents.push(Agent {
+        id: "w-2".into(),
+        cli: AgentCli::Omp,
+        name: "Billing audit".into(),
+        adopted: true,
+        pid: 1002,
+        proc_start_time: Some(456),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: Some("sess-2".into()),
+        session_name: Some("Billing audit".into()),
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/billing"),
+        worktree_path: None,
+        branch_name: None,
+        model: None,
+        status: AgentStatus::Idle,
+        last_summary: None,
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-12-24T00:00:01Z".into(),
+        updated_at: "2026-12-24T00:00:01Z".into(),
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot(frame, &snap))
+        .unwrap();
+    let text = buffer_text(&terminal);
+
+    assert!(!text.contains("[agy]"), "unexpected [agy] prefix:\n{text}");
+    assert!(!text.contains("[omp]"), "unexpected [omp] prefix:\n{text}");
+    assert!(
+        text.contains("Milou (running) · Improve TUI [feat/auth]"),
+        "missing expected Milou row:\n{text}"
+    );
+    assert!(
+        text.contains("Billing audit (idle)"),
+        "missing expected Billing audit row:\n{text}"
+    );
+    assert!(
+        !text.contains("Billing audit (idle) · Billing audit"),
+        "session_name should not duplicate name:\n{text}"
+    );
+
+    let buf = terminal.backend().buffer();
+    let needle = "[feat/auth]";
+    let mut found_dark_gray = false;
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        if let Some(byte_idx) = row.find(needle) {
+            let x = row[..byte_idx].chars().count() as u16;
+            found_dark_gray = (0..needle.chars().count() as u16)
+                .all(|dx| buf[(x + dx, y)].fg == Color::DarkGray);
+            break;
+        }
+    }
+    assert!(found_dark_gray, "branch [feat/auth] should be styled Color::DarkGray");
 }

@@ -989,10 +989,6 @@ fn render_agents_pane(
                     AgentStatus::Failed => ("failed", Color::Red),
                     AgentStatus::Archived => ("archived", Color::DarkGray),
                 };
-                let cli_color = match w.cli {
-                    AgentCli::Omp => Color::Cyan,
-                    AgentCli::Agy => Color::Magenta,
-                };
                 let name_style = if is_focused {
                     Style::default()
                         .fg(Color::Yellow)
@@ -1010,7 +1006,6 @@ fn render_agents_pane(
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("[{}] ", w.cli.as_str()), Style::default().fg(cli_color)),
                     Span::styled(w.name.as_str(), name_style),
                     Span::styled(
                         format!(" ({status_str})"),
@@ -1018,10 +1013,21 @@ fn render_agents_pane(
                     ),
                 ];
 
+                if let Some(session_name) = w
+                    .session_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != w.name)
+                {
+                    spans.push(Span::styled(
+                        format!(" · {session_name}"),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
                 if let Some(branch) = w.branch_name.as_deref().filter(|b| !b.is_empty()) {
                     spans.push(Span::styled(
                         format!(" [{branch}]"),
-                        Style::default().fg(Color::Blue),
+                        Style::default().fg(Color::DarkGray),
                     ));
                 }
                 if let Some(summary) = w.last_summary.as_deref().filter(|s| !s.is_empty()) {

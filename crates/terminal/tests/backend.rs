@@ -169,6 +169,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, socket: Option<&str>, wid: Op
         kitty_socket: socket.map(str::to_string),
         kitty_window_id: wid,
         session_id: None,
+        session_name: None,
         transcript_path: None,
         repo_path: PathBuf::from("/tmp/repo"),
         worktree_path: None,
@@ -444,6 +445,7 @@ async fn discover_for_reconcile_reports_closed_kitty_windows() {
         hypersession_agents_dir: tmp.path().join("hs_agents"),
         session_bridge_dir: tmp.path().join("omp_bridge"),
         proc_root,
+        agy_summaries_db_path: None,
     };
 
     let transport = Arc::new(RecordingTransport::default());
@@ -467,6 +469,7 @@ async fn close_agent_closes_kitty_window_when_present_and_noops_otherwise() {
         hypersession_agents_dir: tmp.path().join("hs_agents"),
         session_bridge_dir: tmp.path().join("omp_bridge"),
         proc_root: tmp.path().join("proc"),
+        agy_summaries_db_path: None,
     };
     let transport = Arc::new(RecordingTransport::default());
     let backend = KittyAgentBackend::new(transport.clone(), paths);

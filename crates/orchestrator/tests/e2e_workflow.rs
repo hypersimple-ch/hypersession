@@ -565,6 +565,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         kitty_socket: Some("unix:/tmp/kitty-e2e".into()),
         kitty_window_id: Some(42),
         session_id: None,
+        session_name: None,
         transcript_path: None,
         repo_path: PathBuf::from(&repo),
         worktree_path: None,

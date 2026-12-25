@@ -17,6 +17,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> A
         kitty_socket: Some("unix:/tmp/kitty-1".into()),
         kitty_window_id: Some(7),
         session_id: Some(format!("sess-{id}")),
+        session_name: None,
         transcript_path: Some(PathBuf::from(format!("/tmp/{id}.jsonl"))),
         repo_path: PathBuf::from("/tmp/repo"),
         worktree_path: None,
@@ -563,4 +564,56 @@ fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
             PathBuf::from("/tmp/proj-alpha"),
         ]
     );
+}
+
+#[test]
+fn session_name_round_trips_and_migrates_legacy_agents_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // Create a legacy `agents` table without `session_name`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    let mut agent = sample_agent("w-sess", AgentCli::Agy, 5555, Some(999));
+    agent.session_name = Some("Improve TUI".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let fetched = store.get_agent("w-sess").unwrap().unwrap();
+    assert_eq!(fetched.session_name.as_deref(), Some("Improve TUI"));
+
+    let listed = store.list_agents(false).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_name.as_deref(), Some("Improve TUI"));
 }

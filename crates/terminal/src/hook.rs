@@ -31,6 +31,7 @@ pub struct HookEnv {
     pub start_pid: u32,
     pub socket_timeout: Duration,
     pub kitty_timeout: Duration,
+    pub agy_summaries_db_path: Option<PathBuf>,
 }
 
 impl HookEnv {
@@ -73,6 +74,7 @@ impl HookEnv {
             start_pid: std::process::id(),
             socket_timeout: DEFAULT_SOCKET_TIMEOUT,
             kitty_timeout: DEFAULT_KITTY_TIMEOUT,
+            agy_summaries_db_path: crate::transcripts::default_agy_summaries_db_path(),
         }
     }
 }
@@ -655,17 +657,26 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
         _ => {}
     }
 
+    let resolved_title = session_id
+        .as_deref()
+        .and_then(|id| {
+            env.agy_summaries_db_path
+                .as_deref()
+                .and_then(|db| crate::transcripts::lookup_agy_conversation_title(db, id))
+        })
+        .or_else(|| existing_same_proc.as_ref().and_then(|d| d.title.clone()));
+
     let is_new_or_changed = existing_same_proc.is_none()
         || existing_same_proc
             .as_ref()
-            .is_some_and(|d| d.session_id != session_id);
+            .is_some_and(|d| d.session_id != session_id || d.title != resolved_title);
 
     let descriptor = LockedAgentDescriptor {
         cli: AgentCli::Agy,
         pid,
         proc_start_time,
         session_id: session_id.clone(),
-        title: existing_same_proc.as_ref().and_then(|d| d.title.clone()),
+        title: resolved_title,
         cwd: cwd.clone(),
         kitty_socket: kitty_socket.clone(),
         kitty_window_id,

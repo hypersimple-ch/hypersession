@@ -158,6 +158,12 @@ impl DaemonRuntime {
                 title,
                 transcript_path,
             } => {
+                let cleaned_session_name = title
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|s| s.trim_start_matches("✦ ").trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
                 let name = default_agent_name(title.as_deref(), &cwd, cli, pid);
                 let git_meta = resolve_git_metadata(&cwd);
                 let existing = find_agent_for_event(&agents, cli, pid);
@@ -181,6 +187,7 @@ impl DaemonRuntime {
                         kitty_socket: kitty_socket.clone(),
                         kitty_window_id,
                         session_id: session_id.clone(),
+                        session_name: cleaned_session_name.clone(),
                         transcript_path: transcript_path.clone(),
                         repo_path,
                         worktree_path,
@@ -208,8 +215,11 @@ impl DaemonRuntime {
                 agent.kitty_socket = kitty_socket.or(agent.kitty_socket);
                 agent.kitty_window_id = kitty_window_id.or(agent.kitty_window_id);
                 agent.session_id = session_id.or(agent.session_id);
+                if cleaned_session_name.is_some() {
+                    agent.session_name = cleaned_session_name;
+                }
                 agent.transcript_path = transcript_path.or(agent.transcript_path);
-                if title.is_some() {
+                if title.is_some() && agent.adopted {
                     agent.name = name;
                 }
                 agent.updated_at = now;
@@ -503,6 +513,7 @@ fn ensure_placeholder_agent(cli: AgentCli, pid: u32, status: AgentStatus, now: &
         kitty_socket: None,
         kitty_window_id: None,
         session_id: None,
+        session_name: None,
         transcript_path: None,
         repo_path: PathBuf::from("."),
         worktree_path: None,
