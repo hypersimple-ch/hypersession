@@ -144,7 +144,7 @@ async fn controller_executes_tool_toggles_and_notifies_subscribers() {
 }
 
 #[tokio::test]
-async fn controller_executes_ctl_focus_and_acknowledge_commands() {
+async fn controller_executes_ctl_and_focus_commands() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime, registry);
@@ -185,31 +185,6 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
     );
     // State-derived Attention Queue retains the Agent after SwitchFocus.
     assert_eq!(controller.snapshot().attention.len(), 1);
-
-    store
-        .upsert_attention(&AttentionItem {
-            id: "a2".to_string(),
-            agent_id: "w1".to_string(),
-            agent_name: "Nav".to_string(),
-            reason: AttentionReason::NeedsInput,
-            summary: "Question".to_string(),
-            needs_from_user: Some("Yes or no?".to_string()),
-            created_at: "2026-01-01T00:01:00Z".to_string(),
-            updated_at: "2026-01-01T00:01:00Z".to_string(),
-        })
-        .unwrap();
-
-    let ack = controller
-        .execute(FrontendCommand::AcknowledgeAttention {
-            agent_id: "w1".to_string(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        ack,
-        FrontendOutcome::AttentionAcknowledged { acknowledged: true }
-    );
-    assert!(controller.snapshot().attention.is_empty());
 }
 
 #[tokio::test]

@@ -44,9 +44,6 @@ pub enum FrontendCommand {
     SwitchFocus {
         agent_id: String,
     },
-    AcknowledgeAttention {
-        agent_id: String,
-    },
     SpawnAgent {
         project: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +115,6 @@ pub enum FrontendOutcome {
         failed: Vec<RestoreFailureInfo>,
     },
     AgentArchived { agent: Agent },
-    AttentionAcknowledged { acknowledged: bool },
     SettingsLoaded { config: AppConfig },
 }
 

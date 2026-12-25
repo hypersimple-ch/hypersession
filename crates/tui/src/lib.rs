@@ -218,7 +218,6 @@ pub enum KeyAction {
     ArchiveSelectedAgent,
     OpenSpawnPrompt,
     OpenSettings,
-    AcknowledgeAttention,
     ScrollLogUp,
     ScrollLogDown,
     Ctl(CtlRequest),
@@ -242,7 +241,6 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         }
         (KeyCode::Char('x'), KeyModifiers::NONE) => KeyAction::ArchiveSelectedAgent,
         (KeyCode::Char('s'), KeyModifiers::NONE) => KeyAction::OpenSettings,
-        (KeyCode::Char('a'), KeyModifiers::NONE) => KeyAction::AcknowledgeAttention,
         (KeyCode::PageUp, _) | (KeyCode::Char('['), KeyModifiers::NONE) => KeyAction::ScrollLogUp,
         (KeyCode::PageDown, _) | (KeyCode::Char(']'), KeyModifiers::NONE) => {
             KeyAction::ScrollLogDown
@@ -512,37 +510,6 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                             error!(%err, "failed to load settings from TUI");
                                             tui_state.status_notice =
                                                 Some(format!("Settings load failed: {err}"));
-                                        }
-                                    }
-                                }
-                                KeyAction::AcknowledgeAttention => {
-                                    let target_id = tui_state
-                                        .selected_agent_id(&snapshot)
-                                        .filter(|id| {
-                                            snapshot.attention.iter().any(|a| a.agent_id == *id)
-                                        })
-                                        .or_else(|| {
-                                            snapshot
-                                                .attention
-                                                .first()
-                                                .map(|a| a.agent_id.as_str())
-                                        });
-                                    if let Some(wid) = target_id {
-                                        match frontend
-                                            .execute(FrontendCommand::AcknowledgeAttention {
-                                                agent_id: wid.to_string(),
-                                            })
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                tui_state.status_notice =
-                                                    Some(format!("Acknowledged {wid}"));
-                                            }
-                                            Err(err) => {
-                                                error!(%err, agent_id = wid, "failed to acknowledge attention");
-                                                tui_state.status_notice =
-                                                    Some(format!("Ack error: {err}"));
-                                            }
                                         }
                                     }
                                 }
@@ -896,8 +863,6 @@ fn render_footer(
             hint_desc(":restore all "),
             hint_key("x"),
             hint_desc(":archive "),
-            hint_key("a"),
-            hint_desc(":ack "),
             hint_key("[/]"),
             hint_desc(":scr "),
             hint_key("Space"),
