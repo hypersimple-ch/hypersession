@@ -7,8 +7,9 @@ use hypersession_core::{Agent, AgentCli, AgentStatus, DispatchMode, PendingQuest
 use tracing::{debug, warn};
 
 use crate::adapters::{
-    AgyDispatchConfig, AgentTarget, CliControlAction, cancel_agy, cancel_omp, control_agy,
-    control_omp, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
+    AgyDispatchConfig, AgentTarget, CliControlAction, cancel_agy, cancel_omp,
+    control_agy_with_delay, control_omp, dispatch_agy_slash_command_with_config,
+    dispatch_agy_with_config, dispatch_omp,
 };
 use crate::compositor::{CompositorControl, HyprlandCompositor};
 use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
@@ -882,7 +883,15 @@ impl AgentBackend for KittyAgentBackend {
         let target = agent_target(agent);
         match agent.cli {
             AgentCli::Omp => control_omp(self.transport.as_ref(), target, action).await,
-            AgentCli::Agy => control_agy(self.transport.as_ref(), target, action).await,
+            AgentCli::Agy => {
+                control_agy_with_delay(
+                    self.transport.as_ref(),
+                    target,
+                    action,
+                    self.question_settle_delay,
+                )
+                .await
+            }
         }
     }
 

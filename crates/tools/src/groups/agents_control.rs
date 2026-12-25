@@ -300,7 +300,12 @@ impl Tool for ControlAgentCliTool {
                         "enum": ["set_model", "set_effort", "set_plan_mode", "compact", "clear"],
                         "description": "CLI control action to execute."
                     },
-                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode." }
+                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode." },
+                    "role": {
+                        "type": "string",
+                        "enum": ["planner", "executor", "both"],
+                        "description": "Optional Orchestrator role for set_effort on AGY (defaults to planner when Orchestrator is active)."
+                    }
                 },
                 "required": ["action"]
             }),
@@ -320,9 +325,24 @@ impl Tool for ControlAgentCliTool {
             }
             "set_effort" => {
                 let effort = value
-                    .ok_or_else(|| "missing 'value' for set_effort".to_string())?
-                    .to_string();
-                CliControlAction::SetEffort(effort)
+                    .ok_or_else(|| "missing 'value' for set_effort".to_string())?;
+                let role = opt_str(&args, "role");
+                let encoded = match role {
+                    None => effort.to_string(),
+                    Some(r @ ("planner" | "executor" | "both")) => {
+                        if effort.contains(':') {
+                            effort.to_string()
+                        } else {
+                            format!("{r}:{effort}")
+                        }
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid 'role' '{other}' for set_effort (expected planner, executor, or both)"
+                        ));
+                    }
+                };
+                CliControlAction::SetEffort(encoded)
             }
             "set_plan_mode" | "toggle_plan" => CliControlAction::TogglePlan,
             "compact" => CliControlAction::Compact,

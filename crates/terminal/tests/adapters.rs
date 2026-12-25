@@ -1,14 +1,15 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use hypersession_core::DispatchMode;
 use hypersession_terminal::{
     AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
     DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse,
-    TerminalTransport, TransportError, cancel_agy, cancel_omp, control_agy, control_omp,
-    dispatch_agy, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
-    dispatch_slash_command, list_omp_models,
+    TerminalTransport, TransportError, cancel_agy, cancel_omp, control_agy,
+    control_agy_with_delay, control_omp, dispatch_agy, dispatch_agy_slash_command_with_config,
+    dispatch_agy_with_config, dispatch_omp, dispatch_slash_command, list_omp_models,
 };
 
 #[derive(Default)]
@@ -532,4 +533,333 @@ async fn dispatch_slash_command_uses_kitty_without_ipc_and_interrupts_only_when_
             ("unix:/tmp/kitty-1".into(), 7, vec!["Enter".into()]),
         ]
     );
+}
+
+struct ScriptedAgyEffortTransport {
+    is_orchestrator: bool,
+    planner_levels: Vec<&'static str>,
+    executor_levels: Vec<&'static str>,
+    state: Mutex<ScriptedAgyEffortState>,
+}
+
+struct ScriptedAgyEffortState {
+    in_picker: bool,
+    pending_open_picker: bool,
+    tab_index: usize, // 0=planner model, 1=planner effort, 2=executor model, 3=executor effort
+    planner_idx: usize,
+    executor_idx: usize,
+    last_output: String,
+    sent_texts: Vec<String>,
+    sent_keys: Vec<String>,
+}
+
+impl ScriptedAgyEffortTransport {
+    fn orchestrator(
+        planner_levels: Vec<&'static str>,
+        planner_idx: usize,
+        executor_levels: Vec<&'static str>,
+        executor_idx: usize,
+    ) -> Self {
+        Self {
+            is_orchestrator: true,
+            planner_levels,
+            executor_levels,
+            state: Mutex::new(ScriptedAgyEffortState {
+                in_picker: false,
+                pending_open_picker: false,
+                tab_index: 0,
+                planner_idx,
+                executor_idx,
+                last_output: String::new(),
+                sent_texts: Vec::new(),
+                sent_keys: Vec::new(),
+            }),
+        }
+    }
+
+    fn standalone() -> Self {
+        Self {
+            is_orchestrator: false,
+            planner_levels: vec!["low", "medium", "high"],
+            executor_levels: vec!["low", "medium", "high"],
+            state: Mutex::new(ScriptedAgyEffortState {
+                in_picker: false,
+                pending_open_picker: false,
+                tab_index: 0,
+                planner_idx: 1,
+                executor_idx: 1,
+                last_output: String::new(),
+                sent_texts: Vec::new(),
+                sent_keys: Vec::new(),
+            }),
+        }
+    }
+
+    fn render_picker(&self, st: &ScriptedAgyEffortState) -> String {
+        if !self.is_orchestrator {
+            return "Switch Model\n\n> Gemini Neon\n  Orchestrator\n\nKeyboard: ↑/↓ Navigate  enter Select  esc Go Back\n".to_string();
+        }
+        let p_level = self.planner_levels[st.planner_idx];
+        let e_level = self.executor_levels[st.executor_idx];
+        let planner_line = if st.tab_index == 1 {
+            format!("   Gemini Neon           1 of 3    Effort  ◂ ●━━━━━━━◉───────○───────○ ▸ [{p_level}]")
+        } else if st.tab_index == 0 {
+            format!("▸ Planner   ◂ [Gemini Neon] ▸        1 of 3    Effort    ●━━━━━━━◉───────○───────○    {p_level}")
+        } else {
+            format!("  Planner      Gemini Neon           1 of 3    Effort    ●━━━━━━━◉───────○───────○    {p_level}")
+        };
+        let executor_line = if st.tab_index == 3 {
+            format!("   Gemini Helium         1 of 4    Effort  ◂ ●━━━━━━━◉───────○───────○ ▸ [{e_level}]")
+        } else if st.tab_index == 2 {
+            format!("▸ Executor  ◂ [Gemini Helium] ▸      1 of 4    Effort    ●━━━━━━━◉───────○───────○    {e_level}")
+        } else {
+            format!("  Executor     Gemini Helium         1 of 4    Effort    ●━━━━━━━◉───────○───────○    {e_level}")
+        };
+        format!(
+            "Switch Model\n\n> Orchestrator      (current)\n{planner_line}\n{executor_line}\n\nKeyboard: ↑/↓ Navigate  tab Next Field  enter Select  esc Go Back\n"
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for ScriptedAgyEffortTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
+        Ok(Vec::new())
+    }
+    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> {
+        Ok(Vec::new())
+    }
+    async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn close_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+    async fn get_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _lines: usize,
+    ) -> Result<String, TransportError> {
+        let st = self.state.lock().unwrap();
+        if st.in_picker {
+            Ok(self.render_picker(&st))
+        } else {
+            Ok(st.last_output.clone())
+        }
+    }
+    async fn send_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        text: &str,
+        _bracketed_paste: bool,
+    ) -> Result<(), TransportError> {
+        let mut st = self.state.lock().unwrap();
+        st.sent_texts.push(text.to_string());
+        if text.starts_with("/effort ") {
+            if self.is_orchestrator {
+                st.last_output = "> /effort\n  ⎿  Effort isn't adjustable for Orchestrator (Neon).\n".to_string();
+            } else {
+                let level = text.trim_start_matches("/effort ").trim();
+                st.last_output = format!("> /effort\n  ⎿  Effort set to {level}.\n");
+            }
+        } else if text == "/model" {
+            st.pending_open_picker = true;
+        }
+        Ok(())
+    }
+    async fn send_key(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        keys: &[&str],
+    ) -> Result<(), TransportError> {
+        let mut st = self.state.lock().unwrap();
+        for key in keys {
+            st.sent_keys.push((*key).to_string());
+            if *key == "Enter" && st.pending_open_picker {
+                st.pending_open_picker = false;
+                st.in_picker = true;
+                st.tab_index = 0;
+                continue;
+            }
+            if !st.in_picker {
+                continue;
+            }
+            match *key {
+                "Tab" => st.tab_index = (st.tab_index + 1) % 4,
+                "Right" => match st.tab_index {
+                    1 if st.planner_idx + 1 < self.planner_levels.len() => st.planner_idx += 1,
+                    3 if st.executor_idx + 1 < self.executor_levels.len() => st.executor_idx += 1,
+                    _ => {}
+                },
+                "Left" => match st.tab_index {
+                    1 if st.planner_idx > 0 => st.planner_idx -= 1,
+                    3 if st.executor_idx > 0 => st.executor_idx -= 1,
+                    _ => {}
+                },
+                "Enter" | "Escape" => st.in_picker = false,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    async fn launch_tab(
+        &self,
+        _socket: &str,
+        _cwd: &Path,
+        _title: Option<&str>,
+        _cmd: &[String],
+    ) -> Result<u64, TransportError> {
+        Ok(1)
+    }
+    async fn omp_ipc_request(
+        &self,
+        pid: u32,
+        _request: &OmpIpcRequest,
+    ) -> Result<OmpIpcResponse, TransportError> {
+        Err(TransportError::OmpIpcUnavailable(pid))
+    }
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_standalone_uses_slash_effort_only() {
+    let t = ScriptedAgyEffortTransport::standalone();
+    control_agy_with_delay(
+        &t,
+        target(500),
+        &CliControlAction::SetEffort("high".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_texts, vec!["/effort high"]);
+    assert_eq!(st.sent_keys, vec!["Enter"]);
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_orchestrator_fallback_adjusts_planner() {
+    let t = ScriptedAgyEffortTransport::orchestrator(
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+    );
+    control_agy_with_delay(
+        &t,
+        target(501),
+        &CliControlAction::SetEffort("high".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_texts, vec!["/effort high", "/model"]);
+    assert_eq!(st.sent_keys, vec!["Enter", "Enter", "Tab", "Right", "Enter"]);
+    assert_eq!(st.planner_idx, 2);
+    assert_eq!(st.executor_idx, 1);
+    assert!(!st.in_picker);
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_executor_prefix_skips_slash_effort() {
+    let t = ScriptedAgyEffortTransport::orchestrator(
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+    );
+    control_agy_with_delay(
+        &t,
+        target(502),
+        &CliControlAction::SetEffort("executor:low".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_texts, vec!["/model"]);
+    assert_eq!(
+        st.sent_keys,
+        vec!["Enter", "Tab", "Tab", "Tab", "Left", "Enter"]
+    );
+    assert_eq!(st.planner_idx, 1);
+    assert_eq!(st.executor_idx, 0);
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_both_prefix_adjusts_planner_and_executor() {
+    let t = ScriptedAgyEffortTransport::orchestrator(
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+    );
+    control_agy_with_delay(
+        &t,
+        target(503),
+        &CliControlAction::SetEffort("both:xhigh".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_texts, vec!["/model"]);
+    assert_eq!(st.planner_idx, 3);
+    assert_eq!(st.executor_idx, 3);
+    assert_eq!(st.sent_keys.last().map(String::as_str), Some("Enter"));
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_clamped_level_presses_escape_and_errors() {
+    let t = ScriptedAgyEffortTransport::orchestrator(
+        vec!["low", "medium", "high", "xhigh"],
+        2,
+        vec!["low", "medium", "high", "xhigh"],
+        1,
+    );
+    let err = control_agy_with_delay(
+        &t,
+        target(504),
+        &CliControlAction::SetEffort("max".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        err.to_string().contains("clamped at 'xhigh'"),
+        "unexpected error: {err}"
+    );
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_keys.last().map(String::as_str), Some("Escape"));
+    assert!(!st.in_picker);
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_role_prefix_on_standalone_presses_escape_and_errors() {
+    let t = ScriptedAgyEffortTransport::standalone();
+    let err = control_agy_with_delay(
+        &t,
+        target(505),
+        &CliControlAction::SetEffort("planner:high".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        err.to_string().contains("not currently using Orchestrator"),
+        "unexpected error: {err}"
+    );
+    let st = t.state.lock().unwrap();
+    assert_eq!(st.sent_texts, vec!["/model"]);
+    assert_eq!(st.sent_keys.last().map(String::as_str), Some("Escape"));
+    assert!(!st.in_picker);
 }

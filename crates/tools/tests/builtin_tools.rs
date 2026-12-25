@@ -1986,3 +1986,94 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
         assert!(reqs[1].prompt.is_none());
     }
 }
+
+#[tokio::test]
+async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
+    let registry = builtin_tool_registry(runtime.clone());
+
+    let agent = Agent {
+        id: "a-eff".into(),
+        cli: AgentCli::Agy,
+        name: "Eff".into(),
+        adopted: false,
+        pid: 2001,
+        proc_start_time: Some(21),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: Some("sess-a-eff".into()),
+        session_name: None,
+        transcript_path: None,
+        repo_path: repo,
+        worktree_path: None,
+        branch_name: None,
+        model: Some("gemini-pro-orchestrator-neon".into()),
+        status: AgentStatus::Idle,
+        previous_status: None,
+        last_summary: None,
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    store.upsert_agent(&agent).unwrap();
+    runtime.switch_focus(&agent.id).await.unwrap();
+
+    let ok = registry
+        .execute(
+            "control_agent_cli",
+            json!({
+                "agent": "Eff",
+                "action": "set_effort",
+                "value": "low",
+                "role": "executor"
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(
+        *backend.controls.lock().unwrap(),
+        vec![(
+            "a-eff".to_string(),
+            CliControlAction::SetEffort("executor:low".to_string())
+        )]
+    );
+
+    let bad = registry
+        .execute(
+            "control_agent_cli",
+            json!({
+                "agent": "Eff",
+                "action": "set_effort",
+                "value": "low",
+                "role": "reviewer"
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid 'role' 'reviewer'"),
+        "unexpected error: {bad}"
+    );
+}
