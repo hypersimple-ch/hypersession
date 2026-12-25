@@ -115,9 +115,7 @@ impl RuntimeFrontend for FakeFrontend {
             }
             FrontendCommand::SwitchFocus { agent_id } => {
                 let mut snap = self.snapshot.lock().unwrap();
-                snap.status.focused_agent_id = Some(agent_id.clone());
-                snap.attention.retain(|a| a.agent_id != agent_id);
-                snap.status.attention_count = snap.attention.len();
+                snap.status.focused_agent_id = Some(agent_id);
                 drop(snap);
                 self.bump();
                 Ok(FrontendOutcome::Ack)
@@ -247,12 +245,15 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     assert!(!rendered.contains("m:mic"), "unexpected m:mic hint:\n{rendered}");
     assert!(rendered.contains("A:1"), "missing agent count:\n{rendered}");
     assert!(rendered.contains("Q:1"), "missing attention count:\n{rendered}");
-    assert!(rendered.contains("Agents"), "missing Agents pane");
-    assert!(rendered.contains("auth-fix"), "missing agent row");
-    assert!(rendered.contains("Attention Queue"), "missing Attention Queue pane");
+    assert!(rendered.contains("Agents (1)"), "missing Agents pane:\n{rendered}");
+    assert!(rendered.contains("auth-fix"), "missing agent row:\n{rendered}");
     assert!(
-        rendered.contains("Rotate refresh") && rendered.contains("tokens?"),
-        "missing attention summary:\n{rendered}"
+        !rendered.contains("Attention Queue"),
+        "unexpected separate Attention Queue pane:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Updating JWT middleware"),
+        "missing wrapped agent summary:\n{rendered}"
     );
     assert!(rendered.contains("Orchestrator"), "missing Orchestrator pane");
     assert!(rendered.contains("Focus on auth-fix."), "missing orchestrator log message");
@@ -530,7 +531,7 @@ fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
 }
 
 #[tokio::test]
-async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention() {
+async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention() {
     let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
     for (id, cli, name, pid, wid, branch, summary, ts) in [
         (
@@ -647,7 +648,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention
         vec![FrontendCommand::SwitchFocus { agent_id: target }]
     );
     assert_eq!(frontend.snapshot().status.focused_agent_id.as_deref(), Some("w-2"));
-    assert!(frontend.snapshot().attention.is_empty());
+    assert_eq!(frontend.snapshot().attention.len(), 1);
 
     let after = frontend.snapshot();
     terminal
@@ -655,7 +656,14 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_and_clears_attention
         .unwrap();
     let rendered_after = buffer_text(&terminal);
     assert!(rendered_after.contains("* ui-polish"), "{rendered_after}");
-    assert!(rendered_after.contains("Queue empty"));
+    assert!(
+        !rendered_after.contains("Attention Queue"),
+        "unexpected separate Attention Queue pane:\n{rendered_after}"
+    );
+    assert!(
+        rendered_after.contains("Q:1"),
+        "attention counter should remain Q:1 after switching focus:\n{rendered_after}"
+    );
 }
 
 #[test]
@@ -1565,8 +1573,12 @@ fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
         "missing prior status 'was running':\n{wide_text}"
     );
     assert!(
-        wide_text.contains("[interrupted]"),
-        "missing interrupted attention item:\n{wide_text}"
+        wide_text.contains("↳ Restore or archive"),
+        "missing needs_from_user line:\n{wide_text}"
+    );
+    assert!(
+        !wide_text.contains("Attention Queue"),
+        "unexpected separate Attention Queue pane:\n{wide_text}"
     );
 
     let buf = wide.backend().buffer();
@@ -1590,7 +1602,7 @@ fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
     );
 
     // Narrow terminal keeps INTERRUPTED badge and omits prior status when tight.
-    let mut narrow = Terminal::new(TestBackend::new(50, 24)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(36, 24)).unwrap();
     narrow.draw(|frame| render_snapshot(frame, &snap)).unwrap();
     let narrow_text = buffer_text(&narrow);
     assert!(
@@ -1698,5 +1710,210 @@ async fn focus_lost_event_dispatches_tui_focus_lost_command() {
     assert_eq!(
         frontend.recorded_commands(),
         vec![FrontendCommand::TuiFocusLost]
+    );
+}
+
+fn make_agent(
+    id: &str,
+    name: &str,
+    status: AgentStatus,
+    attention_since: Option<&str>,
+    created_at: &str,
+    last_summary: Option<&str>,
+    needs_from_user: Option<&str>,
+) -> Agent {
+    Agent {
+        id: id.into(),
+        cli: AgentCli::Omp,
+        name: name.into(),
+        adopted: true,
+        pid: 1000,
+        proc_start_time: Some(100),
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: None,
+        session_name: None,
+        transcript_path: None,
+        repo_path: PathBuf::from("/tmp/repo"),
+        worktree_path: None,
+        branch_name: Some("main".into()),
+        model: None,
+        status,
+        previous_status: None,
+        attention_since: attention_since.map(str::to_string),
+        last_summary: last_summary.map(str::to_string),
+        needs_from_user: needs_from_user.map(str::to_string),
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: created_at.into(),
+        updated_at: created_at.into(),
+    }
+}
+
+fn find_row_of(terminal: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    let buf = terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        if row.contains(needle) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn badge_style_at(
+    terminal: &Terminal<TestBackend>,
+    needle: &str,
+) -> Option<(ratatui::style::Color, ratatui::style::Modifier)> {
+    let buf = terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        if let Some(byte_idx) = row.find(needle) {
+            let x = row[..byte_idx].chars().count() as u16;
+            let cell = &buf[(x + 1, y)];
+            return Some((cell.fg, cell.modifier));
+        }
+    }
+    None
+}
+
+#[test]
+fn tui_unified_agents_pane_is_full_width_priority_ordered_and_color_unified() {
+    use ratatui::style::{Color, Modifier};
+
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    // Intentionally insert in scrambled / reverse order to verify sorting.
+    snap.agents = vec![
+        make_agent("a-idle", "IdleOne", AgentStatus::Idle, Some("2026-12-24T00:05:00Z"), "2026-12-24T00:00:06Z", None, None),
+        make_agent("a-run", "RunOne", AgentStatus::Running, None, "2026-12-24T00:00:05Z", None, None),
+        make_agent("a-comp", "DoneOne", AgentStatus::Completed, Some("2026-12-24T00:04:00Z"), "2026-12-24T00:00:04Z", None, None),
+        make_agent("a-int", "IntOne", AgentStatus::Interrupted, Some("2026-12-24T00:03:00Z"), "2026-12-24T00:00:03Z", None, None),
+        make_agent("a-fail", "FailOne", AgentStatus::Failed, Some("2026-12-24T00:02:00Z"), "2026-12-24T00:00:02Z", None, None),
+        make_agent("a-need-late", "NeedLate", AgentStatus::NeedsInput, Some("2026-12-24T00:01:30Z"), "2026-12-24T00:00:01Z", None, None),
+        make_agent("a-need-early", "NeedEarly", AgentStatus::NeedsInput, Some("2026-12-24T00:01:00Z"), "2026-12-24T00:00:09Z", None, None),
+    ];
+    snap.status.agent_count = 7;
+    // All non-Running, non-Archived agents are queued (6 of 7).
+    snap.status.attention_count = 6;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|frame| render_snapshot(frame, &snap)).unwrap();
+    let rendered = buffer_text(&terminal);
+
+    // Single full-width Agents pane, no Attention Queue pane.
+    assert!(!rendered.contains("Attention Queue"), "unexpected Attention Queue pane:\n{rendered}");
+    assert!(rendered.contains("A:7"), "missing A:7 counter:\n{rendered}");
+    assert!(rendered.contains("Q:6"), "missing Q:6 counter:\n{rendered}");
+    assert!(rendered.contains("Agents (7)"), "missing Agents (7) title:\n{rendered}");
+    assert!(rendered.contains("● 1 running"), "missing running count:\n{rendered}");
+
+    let header_row = find_row_of(&terminal, "Agents (7)").expect("Agents title row");
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(0, header_row)].symbol(), "╭", "Agents pane should start at x=0");
+    assert_eq!(buf[(119, header_row)].symbol(), "╮", "Agents pane should span full width to x=119");
+
+    // Verify exact priority ordering including attention_since ASC tie-break.
+    let expected_order = [
+        "NeedEarly",
+        "NeedLate",
+        "FailOne",
+        "IntOne",
+        "DoneOne",
+        "RunOne",
+        "IdleOne",
+    ];
+    let rows: Vec<u16> = expected_order
+        .iter()
+        .map(|name| find_row_of(&terminal, name).unwrap_or_else(|| panic!("missing {name}:\n{rendered}")))
+        .collect();
+    for pair in rows.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "expected priority order {expected_order:?}, got rows {rows:?}:\n{rendered}"
+        );
+    }
+
+    // Verify unified status badge colors.
+    assert_eq!(badge_style_at(&terminal, "(needs_input)").map(|(c, _)| c), Some(Color::Yellow));
+    assert_eq!(badge_style_at(&terminal, "(failed)").map(|(c, _)| c), Some(Color::Red));
+    assert_eq!(
+        badge_style_at(&terminal, "INTERRUPTED"),
+        Some((Color::Magenta, Modifier::BOLD))
+    );
+    assert_eq!(badge_style_at(&terminal, "(completed)").map(|(c, _)| c), Some(Color::Cyan));
+    assert_eq!(badge_style_at(&terminal, "(running)").map(|(c, _)| c), Some(Color::Green));
+    assert_eq!(badge_style_at(&terminal, "(idle)").map(|(c, _)| c), Some(Color::DarkGray));
+}
+
+#[test]
+fn tui_selection_follows_priority_order_and_clamps_on_reorder() {
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    snap.agents = vec![
+        make_agent("w-run", "Runner", AgentStatus::Running, None, "2026-12-24T00:00:01Z", None, None),
+        make_agent("w-idle", "Idler", AgentStatus::Idle, Some("2026-12-24T00:02:00Z"), "2026-12-24T00:00:02Z", None, None),
+        make_agent("w-need", "Blocker", AgentStatus::NeedsInput, Some("2026-12-24T00:01:00Z"), "2026-12-24T00:00:03Z", None, None),
+    ];
+
+    let mut state = TuiState::default();
+    assert_eq!(state.selected_agent_id(&snap), Some("w-need"));
+    assert_eq!(state.selected_agent(&snap).map(|a| a.name.as_str()), Some("Blocker"));
+
+    state.move_down(snap.agents.len());
+    assert_eq!(state.selected_agent_id(&snap), Some("w-run"));
+
+    state.move_down(snap.agents.len());
+    assert_eq!(state.selected_agent_id(&snap), Some("w-idle"));
+
+    // Simulate status change & removal so the list shrinks and reorders.
+    snap.agents.retain(|a| a.id != "w-idle");
+    snap.agents.iter_mut().find(|a| a.id == "w-need").unwrap().status = AgentStatus::Completed;
+    state.clamp(snap.agents.len());
+    assert_eq!(state.selected_agent_id(&snap), Some("w-run"));
+
+    state.move_up(snap.agents.len());
+    assert_eq!(state.selected_agent_id(&snap), Some("w-need"));
+}
+
+#[test]
+fn tui_wraps_long_summary_and_needs_from_user_in_full_width_pane() {
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    let long_summary = "Refactored authentication token refresh pipeline across daemon handlers and verified integration tests without regressions across workspace crates";
+    let needs = "Please confirm whether legacy refresh tokens should be revoked immediately on deploy";
+    snap.agents.push(make_agent(
+        "w-wrap",
+        "AuthWrap",
+        AgentStatus::NeedsInput,
+        Some("2026-12-24T00:01:00Z"),
+        "2026-12-24T00:00:01Z",
+        Some(long_summary),
+        Some(needs),
+    ));
+    snap.status.agent_count = 1;
+    snap.status.attention_count = 1;
+
+    let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+    terminal.draw(|frame| render_snapshot(frame, &snap)).unwrap();
+    let rendered = buffer_text(&terminal);
+
+    // Every word of both the summary and needs_from_user should appear without horizontal clipping.
+    for word in long_summary.split_whitespace() {
+        assert!(rendered.contains(word), "missing wrapped summary word '{word}':\n{rendered}");
+    }
+    assert!(rendered.contains("↳ Please confirm"), "missing ↳ needs_from_user prefix:\n{rendered}");
+    for word in needs.split_whitespace() {
+        assert!(rendered.contains(word), "missing wrapped needs word '{word}':\n{rendered}");
+    }
+
+    // Confirm summary wraps onto multiple rows (first word row < last word row).
+    let first_summary_row = find_row_of(&terminal, "Refactored").expect("first summary word");
+    let last_summary_row = find_row_of(&terminal, "workspace crates").expect("last summary word");
+    assert!(
+        first_summary_row < last_summary_row,
+        "expected long summary to wrap across multiple rows:\n{rendered}"
     );
 }
