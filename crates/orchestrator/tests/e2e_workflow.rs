@@ -683,9 +683,11 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
     wait_for_ws_predicate(&backend.capture, "session.update with agent-one", |msgs| {
         msgs[before_lifecycle..].iter().any(|m| {
             m["type"] == "session.update"
-                && m["session"]["instructions"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("Pending Attention Queue:") && t.contains("agent-one"))
+                && m["session"]["instructions"].as_str().is_some_and(|t| {
+                    t.contains("Active Agents:")
+                        && t.contains("agent-one")
+                        && !t.contains("Pending Attention Queue:")
+                })
         })
     })
     .await;
