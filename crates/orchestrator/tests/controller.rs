@@ -83,7 +83,7 @@ async fn controller_unifies_runtime_tools_and_streaming_messages() {
     let snap = controller.snapshot();
     assert_eq!(snap.workers.len(), 1);
     assert_eq!(snap.attention.len(), 1);
-    assert_eq!(snap.tools.len(), 15);
+    assert_eq!(snap.tools.len(), 13);
     assert!(snap.tools.iter().all(|t| t.enabled));
     assert_eq!(snap.streaming_messages.len(), 1);
     assert_eq!(snap.streaming_messages[0].text, "On it");

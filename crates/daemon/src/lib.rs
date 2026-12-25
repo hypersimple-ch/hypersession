@@ -32,7 +32,7 @@ use uuid::Uuid;
 pub mod dispatch;
 pub mod questions;
 
-pub use dispatch::{CallSkillResult, SkillSuggestion};
+pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
 pub use hypersession_terminal::WorkerContext;
 
 const LOG_HISTORY_LIMIT: usize = 50;

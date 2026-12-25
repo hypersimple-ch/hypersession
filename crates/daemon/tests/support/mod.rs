@@ -150,11 +150,19 @@ impl WorkerBackend for FakeWorkerBackend {
             })
         } else {
             let _ = answer_worker_question_with_cli;
+            let used_other = matched
+                .as_ref()
+                .is_none_or(|m| hypersession_terminal::is_other_option(&m.option));
+            let delivery_method = if used_other {
+                AnswerDeliveryMethod::OtherBracketedPaste
+            } else {
+                AnswerDeliveryMethod::OptionKeypress
+            };
             Ok(AnswerQuestionResult {
                 matched_option: matched,
-                used_other: false,
+                used_other,
                 used_fallback: false,
-                delivery_method: AnswerDeliveryMethod::OptionKeypress,
+                delivery_method,
             })
         }
     }

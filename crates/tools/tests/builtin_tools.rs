@@ -219,9 +219,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 15 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 13 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 15);
+    assert_eq!(active_specs.len(), 13);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -257,12 +257,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             .unwrap()
             .contains("do NOT over-summarize")
     );
-    let answer_spec = spec_by_name["answer_worker_question"];
-    assert!(
-        answer_spec.parameters["properties"]["answer"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("preserving any additional details")
+    assert_eq!(
+        dispatch_spec.parameters["properties"]["option"]["type"],
+        "integer"
     );
 
     let group_of: HashMap<String, String> = active_specs
@@ -274,10 +271,8 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         ("list_projects", GROUP_WORKERS_READ),
         ("list_models", GROUP_WORKERS_READ),
         ("read_worker_context", GROUP_WORKERS_READ),
-        ("get_worker_diff", GROUP_WORKERS_READ),
         ("dispatch_to_worker", GROUP_WORKERS_CONTROL),
         ("call_skill", GROUP_WORKERS_CONTROL),
-        ("answer_worker_question", GROUP_WORKERS_CONTROL),
         ("switch_focus", GROUP_WORKERS_CONTROL),
         ("control_worker_cli", GROUP_WORKERS_CONTROL),
         ("create_worker", GROUP_WORKERS_LIFECYCLE),
@@ -374,17 +369,6 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["kind"], "screen_text");
     assert_eq!(r["text"], "recent screen text");
 
-    // 7. get_worker_diff
-    let r = registry
-        .execute(
-            "get_worker_diff",
-            json!({ "worker": "worker-alpha" }),
-            ToolContext::default(),
-        )
-        .await;
-    assert_eq!(r["ok"], true, "{r}");
-    assert!(r["diff"].as_str().unwrap().contains("demo updated"));
-
     // 8. control_worker_cli
     let r = registry
         .execute(
@@ -400,7 +384,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["worker"]["model"], "anthropic/claude-opus-5-5");
 
-    // 9. answer_worker_question
+    // 9. dispatch_to_worker answering a NeedsInput pending_question
     let mut w = store.get_worker(&worker_id).unwrap().unwrap();
     w.status = WorkerStatus::NeedsInput;
     w.pending_question = Some(PendingQuestion {
@@ -421,23 +405,41 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             },
         ],
         multi_select: false,
-        raw_html: None,
+        raw_html: Some("<p>secret</p>".into()),
         created_at: "2026-12-24T00:00:00Z".into(),
     });
     store.upsert_worker(&w).unwrap();
 
+    let listed = registry
+        .execute("list_workers", json!({}), ToolContext::default())
+        .await;
+    let listed_w = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == worker_id)
+        .unwrap();
+    let pq = &listed_w["pending_question"];
+    assert_eq!(pq["question"], "Proceed?");
+    assert_eq!(pq["options"], json!(["1. Yes", "2. No"]));
+    assert!(pq.get("raw_html").is_none());
+    assert!(pq.get("request_id").is_none());
+    assert!(pq.get("created_at").is_none());
+
     let r = registry
         .execute(
-            "answer_worker_question",
+            "dispatch_to_worker",
             json!({
                 "worker": "worker-alpha",
-                "answer": "Yes",
-                "approve": true
+                "message": "Yes",
+                "option": 1
             }),
             ToolContext::default(),
         )
         .await;
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["delivery"]["delivery_method"], "option_keypress");
+    assert_eq!(r["worker"]["status"], "running");
 
     // 10. switch_focus
     store
@@ -962,7 +964,7 @@ async fn worker_tools_return_compact_worker_json_including_call_skill() {
     assert_eq!(skill["status"], "dispatched");
     assert_compact_worker(&skill["worker"], "call_skill");
 
-    // answer_worker_question (requires AwaitingInput status)
+    // dispatch_to_worker (when worker is NeedsInput with pending_question)
     {
         let mut w = store.get_worker("w-compact").unwrap().unwrap();
         w.status = WorkerStatus::NeedsInput;
@@ -970,13 +972,13 @@ async fn worker_tools_return_compact_worker_json_including_call_skill() {
     }
     let answer = registry
         .execute(
-            "answer_worker_question",
-            json!({ "worker": "w-compact", "answer": "Yes" }),
+            "dispatch_to_worker",
+            json!({ "worker": "w-compact", "message": "Yes", "option": 1 }),
             ToolContext::default(),
         )
         .await;
     assert_eq!(answer["ok"], true, "{answer}");
-    assert_compact_worker(&answer["worker"], "answer_worker_question");
+    assert_compact_worker(&answer["worker"], "dispatch_to_worker (needs_input)");
 
     // switch_focus
     let focus = registry

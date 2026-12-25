@@ -516,19 +516,6 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
 
     call_tool(
         &backend,
-        "c7",
-        "get_worker_diff",
-        json!({ "worker": "worker-one" }),
-    );
-    assert!(
-        wait_for_tool_output(&backend.capture, "c7").await["diff"]
-            .as_str()
-            .unwrap()
-            .contains("false")
-    );
-
-    call_tool(
-        &backend,
         "c8",
         "control_worker_cli",
         json!({ "worker": "worker-one", "action": "set_model", "value": "anthropic/claude-opus-5-5" }),
@@ -559,8 +546,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     call_tool(
         &backend,
         "c9",
-        "answer_worker_question",
-        json!({ "worker": "worker-one", "answer": "Yes" }),
+        "dispatch_to_worker",
+        json!({ "worker": "worker-one", "message": "Yes", "option": 1 }),
     );
     assert_eq!(
         wait_for_tool_output(&backend.capture, "c9").await["ok"],
@@ -626,7 +613,7 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         msgs.iter()
             .filter(|m| m["type"] == "response.create")
             .count()
-            >= 12
+            >= 11
     })
     .await;
 
@@ -796,7 +783,7 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(runtime.status().voice_state, VoiceState::Off);
 
-    // Confirm all 13 tool calls produced exactly 1 SQLite OrchestratorRole::Tool row each.
+    // Confirm all 12 tool calls produced exactly 1 SQLite OrchestratorRole::Tool row each.
     let tool_count = store
         .list_orchestrator_messages(50)
         .unwrap()
@@ -804,8 +791,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         .filter(|m| m.role == OrchestratorRole::Tool)
         .count();
     assert_eq!(
-        tool_count, 13,
-        "expected exactly 13 tool logs (1 per tool call), got {tool_count}"
+        tool_count, 12,
+        "expected exactly 12 tool logs (1 per tool call), got {tool_count}"
     );
 
     ctl_server.shutdown().await;

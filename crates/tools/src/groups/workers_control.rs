@@ -21,9 +21,6 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(CallSkillTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(AnswerWorkerQuestionTool {
-            runtime: runtime.clone(),
-        }),
         Arc::new(SwitchFocusTool {
             runtime: runtime.clone(),
         }),
@@ -41,12 +38,17 @@ impl Tool for DispatchToWorkerTool {
         ToolSpec {
             name: "dispatch_to_worker".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Send a complete directive, early read-only lookup, or immediate mid-turn follow-up clarification to a Worker without cancelling its active turn (delivers mid-turn on both omp and agy).".to_string(),
+            description: "Send a complete directive, early read-only lookup, immediate mid-turn follow-up, or reply to a Worker's pending question (automatically selects the TUI option or submits free-text when status == needs_input, without cancelling active turns).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Full, faithful directive, read-only lookup, or follow-up clarification for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
+                    "message": { "type": "string", "description": "Full, faithful directive, read-only lookup, follow-up clarification, or reply to a pending question for the Worker. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity." },
                     "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
+                    "option": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based option index (e.g. 1, 2, 3) when replying to a Worker whose status is needs_input with listed pending_question options and the user picks one of those options cleanly without extra free-text constraints. Omit for free-text ('Other') replies, when adding extra constraints beyond the option label, or for normal dispatches."
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
@@ -61,6 +63,19 @@ impl Tool for DispatchToWorkerTool {
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let message = req_str(&args, "message")?;
         let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
+        let option = match args.get("option") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let idx = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        "invalid option index (expected positive 1-based integer)".to_string()
+                    })?;
+                Some(idx)
+            }
+        };
         let mode = match opt_str(&args, "mode") {
             Some("steer") => DispatchMode::Steer,
             Some("queue") => DispatchMode::Queue,
@@ -72,12 +87,16 @@ impl Tool for DispatchToWorkerTool {
             }
             None => DispatchMode::Steer,
         };
-        let worker = self
+        let result = self
             .runtime
-            .dispatch_to_worker(worker_id.as_deref(), message, mode)
+            .dispatch_to_worker_detailed(worker_id.as_deref(), message, mode, option)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": compact_worker_json(&worker), "mode": mode }))
+        let mut out = json!({ "worker": compact_worker_json(&result.worker), "mode": mode });
+        if let Some(delivery) = result.answer_delivery {
+            out["delivery"] = serde_json::to_value(delivery).map_err(|e| e.to_string())?;
+        }
+        Ok(out)
     }
 }
 
@@ -147,46 +166,6 @@ impl Tool for CallSkillTool {
             obj.insert("ok".to_string(), Value::Bool(is_dispatched));
         }
         Ok(value)
-    }
-}
-
-struct AnswerWorkerQuestionTool {
-    runtime: Arc<DaemonRuntime>,
-}
-
-#[async_trait]
-impl Tool for AnswerWorkerQuestionTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "answer_worker_question".to_string(),
-            group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Reply to a Worker's pending clarifying question or confirmation request."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "answer": { "type": "string", "description": "Answer text or selected option, preserving any additional details or constraints the user added." },
-                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." },
-                    "approve": { "type": "boolean", "description": "Whether to approve confirmation requests (default true)." }
-                },
-                "required": ["answer"]
-            }),
-        }
-    }
-
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let answer = req_str(&args, "answer")?;
-        let worker_id = resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))?;
-        let _approve = args.get("approve").and_then(Value::as_bool).unwrap_or(true);
-        let (worker, result) = self
-            .runtime
-            .answer_worker_question(worker_id.as_deref(), answer)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(json!({
-            "worker": compact_worker_json(&worker),
-            "delivery": result,
-        }))
     }
 }
 

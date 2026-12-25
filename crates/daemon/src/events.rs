@@ -51,7 +51,8 @@ pub fn build_summary_input(
             let opts = q
                 .options
                 .iter()
-                .map(|o| o.label.as_str())
+                .enumerate()
+                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{} [options: {opts}]", q.question)

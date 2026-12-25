@@ -1,7 +1,8 @@
 use chrono::Utc;
 use hypersession_core::{DispatchMode, TurnSource, Worker, WorkerCli, WorkerStatus};
 use hypersession_terminal::{
-    CliControlAction, SkillEntry, SkillMatchOutcome, format_skill_invocation, match_skill,
+    AnswerQuestionResult, CliControlAction, SkillEntry, SkillMatchOutcome,
+    format_skill_invocation, is_other_option, match_skill,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,13 @@ pub enum CallSkillResult {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchResult {
+    pub worker: Worker,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_delivery: Option<AnswerQuestionResult>,
+}
+
 impl DaemonRuntime {
     pub(crate) fn resolve_target_worker(&self, worker_id: Option<&str>) -> Result<Worker, DaemonError> {
         let target_id = match worker_id {
@@ -69,21 +77,85 @@ impl DaemonRuntime {
 
     /// Dispatches a message to a Worker (defaults to focused Worker).
     /// Marks `last_turn_source = Voice` and status `Running`, then delegates to the backend.
+    ///
+    /// When the target Worker is in `status == NeedsInput` with a `pending_question` and
+    /// `mode != DispatchMode::Interrupt`, routes through `backend().answer_question(...)`
+    /// so TUI options and free-text replies are delivered properly.
     pub async fn dispatch_to_worker(
         &self,
         worker_id: Option<&str>,
         message: &str,
         mode: DispatchMode,
     ) -> Result<Worker, DaemonError> {
+        self.dispatch_to_worker_detailed(worker_id, message, mode, None)
+            .await
+            .map(|res| res.worker)
+    }
+
+    /// Dispatches a message (or answers a `NeedsInput` `pending_question` when `mode != Interrupt`).
+    ///
+    /// When `option` is a valid 1-based index pointing to a non-"Other" option on the pending
+    /// question, that option index is forwarded to `backend().answer_question(...)` so the TUI
+    /// selector picks it deterministically instead of falling into free-text.
+    pub async fn dispatch_to_worker_detailed(
+        &self,
+        worker_id: Option<&str>,
+        message: &str,
+        mode: DispatchMode,
+        option: Option<usize>,
+    ) -> Result<DispatchResult, DaemonError> {
         let mut worker = self.resolve_target_worker(worker_id)?;
+        if worker.status == WorkerStatus::NeedsInput
+            && let Some(question) = worker.pending_question.clone()
+            && mode != DispatchMode::Interrupt
+        {
+            let answer_input = match option {
+                Some(opt_idx)
+                    if opt_idx >= 1
+                        && question
+                            .options
+                            .get(opt_idx - 1)
+                            .is_some_and(|opt| !is_other_option(opt)) =>
+                {
+                    opt_idx.to_string()
+                }
+                _ => message.to_string(),
+            };
+            let delivery = self
+                .backend()
+                .answer_question(&worker, &question, &answer_input)
+                .await?;
+
+            worker.pending_question = None;
+            worker.needs_from_user = None;
+            worker.status = WorkerStatus::Running;
+            worker.last_turn_source = Some(TurnSource::Voice);
+            worker.updated_at = Utc::now().to_rfc3339();
+            self.store().upsert_worker(&worker)?;
+            let _ = self.store().remove_attention_for_worker(&worker.id)?;
+            self.notify_changed();
+            return Ok(DispatchResult {
+                worker,
+                answer_delivery: Some(delivery),
+            });
+        }
+
         self.backend().dispatch(&worker, message, mode).await?;
+        if mode == DispatchMode::Interrupt && worker.status == WorkerStatus::NeedsInput {
+            worker.pending_question = None;
+            worker.needs_from_user = None;
+            let _ = self.store().remove_attention_for_worker(&worker.id)?;
+        }
 
         worker.last_turn_source = Some(TurnSource::Voice);
         worker.status = WorkerStatus::Running;
         worker.updated_at = Utc::now().to_rfc3339();
         self.store().upsert_worker(&worker)?;
         self.notify_changed();
-        Ok(worker)
+        Ok(DispatchResult {
+            worker,
+            answer_delivery: None,
+        })
     }
 
     /// Resolves a CLI skill or custom slash command by name for a Worker (defaults to Focus)

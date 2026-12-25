@@ -20,6 +20,25 @@ pub(crate) fn compact_worker_json(worker: &Worker) -> Value {
     if let Some(needs) = worker.needs_from_user.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("needs_from_user".to_string(), json!(needs));
     }
+    if worker.status == WorkerStatus::NeedsInput
+        && let Some(q) = &worker.pending_question
+    {
+        let mut pq = Map::new();
+        pq.insert("question".to_string(), json!(q.question));
+        if !q.options.is_empty() {
+            let options: Vec<String> = q
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                .collect();
+            pq.insert("options".to_string(), json!(options));
+        }
+        if q.multi_select {
+            pq.insert("multi_select".to_string(), json!(true));
+        }
+        obj.insert("pending_question".to_string(), Value::Object(pq));
+    }
     Value::Object(obj)
 }
 

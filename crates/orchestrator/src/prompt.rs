@@ -78,13 +78,13 @@ Match the user's spoken language (French or English)."
    - Early read-only head-start: if while explaining the user is already asking for information from the Worker/codebase or pointing to an area to inspect, you may immediately dispatch a read-only investigation message (e.g. tell the Worker to look into that area and gather context without editing code yet while the user finishes) to save time.\n\
    - Once the user's directive is coherent and complete, dispatch without asking redundant confirmation.\n\
 3. Faithful Worker Instructions (NO Over-Summarizing):\n\
-   - When calling `dispatch_to_worker` (`message`), `create_worker` (`prompt`), or `answer_worker_question` (`answer`), transmit the user's full, faithful intent with every relevant detail, constraint, nuance, example, file/symbol name, and context from the conversation.\n\
+   - When calling `dispatch_to_worker` (`message`) or `create_worker` (`prompt`), transmit the user's full, faithful intent with every relevant detail, constraint, nuance, example, file/symbol name, and context from the conversation.\n\
    - Clean up spoken disfluencies if needed, but NEVER compress into a terse headline or drop details to match spoken brevity.\n\
 4. Running Workers & Immediate Follow-ups:\n\
    - After an initial launch, head-start lookup, or dispatch, whenever the user gives additional clarifications, details, or corrections, send them to that Worker immediately via `dispatch_to_worker` (do NOT wait until the Worker finishes its current turn).\n\
    - `dispatch_to_worker` delivers mid-turn without cancelling on both CLIs (defaults to `steer` on `omp`; `agy` ingests dispatched messages mid-turn rather than waiting until the end of the task). Call `cancel_worker` (or `mode: \"interrupt\"`) only on explicit user stop/cancel request.\n\
-5. Structured clarifications: when `status == needs_input` with a pending question, state the question in 1 short sentence and call `answer_worker_question` with the user's full answer and any extra constraints.\n\
-6. Deep inspection: call `read_worker_context` or `get_worker_diff` when more detail than summary is needed.\n\
+5. Structured clarifications: when `status == needs_input` with a `pending_question`, briefly present the question and its numbered options (if any), wait for the user's reply, then call `dispatch_to_worker`. Pass `option` (1-based index) when the user selects one of the listed options directly without extra constraints; omit `option` and send the full answer in `message` for free-text ('Other') replies or when adding extra constraints.\n\
+6. Deep inspection: call `read_worker_context` when more detail than summary is needed.\n\
 7. Turn Boundary & Attention Queue:\n\
    - Wait until the end of the current exchange/topic before signaling any Worker state change; never interrupt mid-exchange; always name the Worker when reporting a state change.\n\
    - Never auto-chain onto the next Attention Queue item or switch Focus automatically without asking confirmation first.\n\
@@ -136,8 +136,27 @@ Match the user's spoken language (French or English)."
                 .filter(|s| !s.is_empty())
                 .map(|s| format!(" (needs: {s})"))
                 .unwrap_or_default();
+            let pending = if w.status == WorkerStatus::NeedsInput {
+                w.pending_question.as_ref().map(|q| {
+                    if q.options.is_empty() {
+                        format!(" [question: {}]", q.question)
+                    } else {
+                        let opts = q
+                            .options
+                            .iter()
+                            .enumerate()
+                            .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(" [question: {} | options: {opts}]", q.question)
+                    }
+                })
+            } else {
+                None
+            }
+            .unwrap_or_default();
             lines.push(format!(
-                "- {}{} (id={}, status={}, repo={}{}){}{}",
+                "- {}{} (id={}, status={}, repo={}{}){}{}{}",
                 w.name,
                 focus_tag,
                 w.id,
@@ -146,6 +165,7 @@ Match the user's spoken language (French or English)."
                 branch,
                 summary,
                 needs,
+                pending,
             ));
         }
         parts.push(lines.join("\n"));

@@ -126,6 +126,41 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("branchName"));
     assert!(instructions.contains("baseBranch"));
     assert!(instructions.contains("call_skill"));
+    assert!(instructions.contains("pending_question"));
+    assert!(instructions.contains("Pass `option`"));
+
+    let mut w_needs = sample_worker("w4", "Db", WorkerStatus::NeedsInput, Some("Waiting"));
+    w_needs.pending_question = Some(hypersession_core::PendingQuestion {
+        request_id: "q-db".into(),
+        question: "Which database?".into(),
+        options: vec![
+            hypersession_core::QuestionOption {
+                id: "sqlite".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+            hypersession_core::QuestionOption {
+                id: "postgres".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    });
+    let ctx_needs = PromptContext {
+        workers: vec![w_needs],
+        focused_worker_id: Some("w4".to_string()),
+        ..Default::default()
+    };
+    let rendered = profile.build_instructions(&ctx_needs);
+    assert!(
+        rendered.contains("[question: Which database? | options: 1. SQLite, 2. Postgres]"),
+        "rendered prompt missing numbered pending_question options: {rendered}"
+    );
 }
 
 #[test]

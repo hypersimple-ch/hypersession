@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hypersession_core::ToolSpec;
-use hypersession_daemon::{DaemonError, DaemonRuntime, WorkerContext};
+use hypersession_daemon::{DaemonRuntime, WorkerContext};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{compact_worker_json, opt_str, resolve_optional_worker_id};
@@ -23,10 +23,7 @@ pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
         Arc::new(ListModelsTool {
             runtime: runtime.clone(),
         }),
-        Arc::new(ReadWorkerContextTool {
-            runtime: runtime.clone(),
-        }),
-        Arc::new(GetWorkerDiffTool { runtime }),
+        Arc::new(ReadWorkerContextTool { runtime }),
     ]
 }
 
@@ -238,45 +235,5 @@ impl Tool for ReadWorkerContextTool {
                 }
             }
         }
-    }
-}
-
-struct GetWorkerDiffTool {
-    runtime: Arc<DaemonRuntime>,
-}
-
-#[async_trait]
-impl Tool for GetWorkerDiffTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "get_worker_diff".to_string(),
-            group: GROUP_WORKERS_READ.to_string(),
-            description: "Read current uncommitted git diff for a Worker's repo or worktree."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "worker": { "type": "string", "description": "Target Worker id or name (defaults to Focus)." }
-                },
-                "required": []
-            }),
-        }
-    }
-
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
-        let worker_id = match resolve_optional_worker_id(&self.runtime, opt_str(&args, "worker"))? {
-            Some(id) => id,
-            None => self
-                .runtime
-                .store()
-                .get_focus()
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| DaemonError::WorkerNotFound("<focused>".into()).to_string())?,
-        };
-        let diff = self
-            .runtime
-            .get_worker_diff(&worker_id, 0)
-            .map_err(|e| e.to_string())?;
-        Ok(json!({ "workerId": worker_id, "diff": diff }))
     }
 }

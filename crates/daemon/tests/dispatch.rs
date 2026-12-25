@@ -371,3 +371,145 @@ async fn call_skill_dispatches_via_kitty_for_agy_and_omp_and_skips_on_ambiguous_
         other => panic!("expected NotFound, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn dispatch_to_worker_answers_pending_question_by_option_index_or_free_text_and_handles_interrupt()
+{
+    use hypersession_core::{AttentionItem, AttentionReason, PendingQuestion, QuestionOption};
+    use hypersession_terminal::AnswerDeliveryMethod;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(FakeWorkerBackend::default());
+    let (runtime, store) = setup_runtime(dir.path(), Arc::clone(&backend));
+
+    let sample_q = || PendingQuestion {
+        request_id: "q-db".to_string(),
+        question: "Which database?".to_string(),
+        options: vec![
+            QuestionOption {
+                id: "sqlite".to_string(),
+                label: "SQLite".to_string(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "postgres".to_string(),
+                label: "Postgres".to_string(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "duckdb".to_string(),
+                label: "DuckDB".to_string(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "other".to_string(),
+                label: "Other".to_string(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-12-24T00:00:00Z".to_string(),
+    };
+
+    let set_needs_input = |store: &Store, id: &str| {
+        let mut w = store.get_worker(id).unwrap().unwrap();
+        w.status = WorkerStatus::NeedsInput;
+        w.needs_from_user = Some("Which database?".to_string());
+        w.pending_question = Some(sample_q());
+        store.upsert_worker(&w).unwrap();
+        store
+            .upsert_attention(&AttentionItem {
+                id: "att-db".to_string(),
+                worker_id: id.to_string(),
+                worker_name: w.name,
+                reason: AttentionReason::NeedsInput,
+                summary: "Needs DB choice".to_string(),
+                needs_from_user: Some("Which database?".to_string()),
+                created_at: "2026-12-24T00:00:00Z".to_string(),
+                updated_at: "2026-12-24T00:00:00Z".to_string(),
+            })
+            .unwrap();
+    };
+
+    let worker = make_worker("agy-q", WorkerCli::Agy, 701, None);
+    store.upsert_worker(&worker).unwrap();
+    store.set_focus(Some("agy-q")).unwrap();
+
+    // 1. Clean option selection via 1-based option index.
+    set_needs_input(&store, "agy-q");
+    let res = runtime
+        .dispatch_to_worker_detailed(Some("agy-q"), "Postgres", DispatchMode::Steer, Some(2))
+        .await
+        .unwrap();
+    let delivery = res.answer_delivery.expect("expected answer_delivery");
+    assert_eq!(delivery.delivery_method, AnswerDeliveryMethod::OptionKeypress);
+    assert_eq!(delivery.matched_option.unwrap().index, 2);
+    assert_eq!(res.worker.status, WorkerStatus::Running);
+    assert!(res.worker.pending_question.is_none());
+    assert!(res.worker.needs_from_user.is_none());
+    assert!(store.list_attention().unwrap().is_empty());
+
+    // 2. Free-text reply with extra constraints omits option -> routes to "Other".
+    set_needs_input(&store, "agy-q");
+    let res = runtime
+        .dispatch_to_worker_detailed(
+            Some("agy-q"),
+            "Use Postgres with pgvector",
+            DispatchMode::Steer,
+            None,
+        )
+        .await
+        .unwrap();
+    let delivery = res.answer_delivery.expect("expected answer_delivery");
+    assert_eq!(
+        delivery.delivery_method,
+        AnswerDeliveryMethod::OtherBracketedPaste
+    );
+    assert!(delivery.used_other);
+
+    // 3. Matching label in message with option=None still selects option 1.
+    set_needs_input(&store, "agy-q");
+    let res = runtime
+        .dispatch_to_worker_detailed(Some("agy-q"), "SQLite", DispatchMode::Steer, None)
+        .await
+        .unwrap();
+    let delivery = res.answer_delivery.expect("expected answer_delivery");
+    assert_eq!(delivery.delivery_method, AnswerDeliveryMethod::OptionKeypress);
+    assert_eq!(delivery.matched_option.unwrap().index, 1);
+
+    // 4. Interrupt bypasses answer_question and clears pending_question.
+    set_needs_input(&store, "agy-q");
+    let res = runtime
+        .dispatch_to_worker_detailed(
+            Some("agy-q"),
+            "stop and pivot",
+            DispatchMode::Interrupt,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res.answer_delivery.is_none());
+    assert!(res.worker.pending_question.is_none());
+    assert!(res.worker.needs_from_user.is_none());
+    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().mode,
+        DispatchMode::Interrupt
+    );
+
+    // 5. Running worker (not NeedsInput) dispatches normally even if option is passed.
+    let res = runtime
+        .dispatch_to_worker_detailed(Some("agy-q"), "continue", DispatchMode::Steer, Some(1))
+        .await
+        .unwrap();
+    assert!(res.answer_delivery.is_none());
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().message,
+        "continue"
+    );
+}
