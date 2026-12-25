@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hypersession_core::{DispatchMode, ToolSpec};
+use hypersession_core::{DispatchMode, PromptRefinementMode, ToolSpec};
 use hypersession_daemon::{CallSkillResult, DaemonRuntime};
 use hypersession_terminal::{CliControlAction, QuestionAnswerInput};
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::groups::helpers::{
     compact_agent_json, opt_str, req_str, resolve_optional_agent_id, resolve_agent_id,
 };
-use crate::{Tool, ToolContext};
+use crate::{Tool, ToolContext, ToolTranscriptPolicy, default_format_tool_log, has_non_empty_str_arg};
 
 fn parse_one_based_index_value(v: &Value) -> Result<usize, String> {
     v.as_u64()
@@ -125,6 +125,41 @@ impl Tool for DispatchToAgentTool {
         }
     }
 
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn waits_for_focus_changes(&self) -> bool {
+        true
+    }
+
+    fn deduplicates_dispatch(&self) -> bool {
+        true
+    }
+
+    fn transcript_policy(&self, args: &Value) -> ToolTranscriptPolicy {
+        if args
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("interrupt")
+        {
+            return ToolTranscriptPolicy::Refine {
+                mode: PromptRefinementMode::Dispatch,
+                target_field: "message",
+            };
+        }
+        if args.get("option").is_some_and(|v| !v.is_null())
+            || args.get("options").is_some_and(|v| !v.is_null())
+            || args.get("answers").is_some_and(|v| !v.is_null())
+        {
+            return ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: false,
+            };
+        }
+        ToolTranscriptPolicy::DeferredDispatch
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let message = opt_str(&args, "message");
         let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
@@ -215,6 +250,51 @@ impl Tool for CallSkillTool {
         }
     }
 
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn waits_for_focus_changes(&self) -> bool {
+        true
+    }
+
+    fn normalize_args(&self, args: &mut Value) {
+        if !has_non_empty_str_arg(args, "prompt")
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.remove("prompt");
+        }
+    }
+
+    fn transcript_policy(&self, args: &Value) -> ToolTranscriptPolicy {
+        if has_non_empty_str_arg(args, "prompt") {
+            let skill_name = args
+                .get("skill")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            ToolTranscriptPolicy::Refine {
+                mode: PromptRefinementMode::Skill { skill_name },
+                target_field: "prompt",
+            }
+        } else {
+            ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: false,
+            }
+        }
+    }
+
+    fn format_log(&self, args: &Value, output: &Value) -> (bool, String) {
+        let extra = output
+            .get("skill")
+            .and_then(Value::as_str)
+            .or_else(|| output.get("query").and_then(Value::as_str))
+            .or_else(|| args.get("skill").and_then(Value::as_str));
+        let parts: Vec<&str> = extra.into_iter().collect();
+        default_format_tool_log("call_skill", args, output, &parts, Some("status"))
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let skill = req_str(&args, "skill")?;
         let prompt = opt_str(&args, "prompt");
@@ -268,6 +348,10 @@ impl Tool for SwitchFocusTool {
         }
     }
 
+    fn changes_focus(&self, _args: &Value) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let target = req_str(&args, "agent")?;
         let agent_id = resolve_agent_id(&self.runtime, target)?;
@@ -310,6 +394,25 @@ impl Tool for ControlAgentCliTool {
                 "required": ["action"]
             }),
         }
+    }
+
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
+        }
+    }
+
+    fn format_log(&self, args: &Value, output: &Value) -> (bool, String) {
+        let parts: Vec<&str> = args
+            .get("action")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect();
+        default_format_tool_log("control_agent_cli", args, output, &parts, None)
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {

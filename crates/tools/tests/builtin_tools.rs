@@ -4,7 +4,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use hypersession_core::{
-    AppConfig, DispatchMode, PendingQuestion, QuestionOption, Store, Agent, AgentCli, AgentStatus,
+    AppConfig, DispatchMode, PendingQuestion, PromptRefinementMode, QuestionOption, Store, Agent,
+    AgentCli, AgentStatus,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{
@@ -13,7 +14,7 @@ use hypersession_terminal::{
     AgentContext, AgentLivenessReport,
 };
 use hypersession_tools::{
-    ToolContext, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
+    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
     GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
 };
 use serde_json::json;
@@ -2061,5 +2062,145 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
             .unwrap_or_default()
             .contains("invalid 'role' 'reviewer'"),
         "unexpected error: {bad}"
+    );
+}
+
+#[test]
+fn builtin_tool_policies_match_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    let registry = builtin_tool_registry(runtime);
+
+    // Focus-change policy: restore_agent shifts Focus unless all == true or focus == false.
+    assert!(registry.changes_focus("restore_agent", &json!({ "agent": "alpha" })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "agent": "alpha", "focus": false })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "all": true })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "all": true, "focus": true })));
+
+    // Always Focus-changing tools.
+    assert!(registry.changes_focus("switch_focus", &json!({ "agent": "alpha" })));
+    assert!(registry.changes_focus("drain_attention_queue", &json!({})));
+    assert!(registry.changes_focus("create_agent", &json!({ "project": "p" })));
+    assert!(!registry.changes_focus("create_agent", &json!({ "project": "p", "focus": false })));
+
+    // Wait-on-focus and dispatch dedup policies.
+    assert!(registry.waits_for_focus_changes("dispatch_to_agent"));
+    assert!(registry.waits_for_focus_changes("call_skill"));
+    assert!(!registry.waits_for_focus_changes("list_agents"));
+    assert!(registry.deduplicates_dispatch("dispatch_to_agent"));
+    assert!(!registry.deduplicates_dispatch("call_skill"));
+
+    // Argument normalization: call_skill removes empty or whitespace-only prompt.
+    let mut skill_args = json!({ "skill": "code-review", "prompt": "   " });
+    registry.normalize_args("call_skill", &mut skill_args);
+    assert!(skill_args.get("prompt").is_none());
+    let mut skill_args_with_prompt = json!({ "skill": "code-review", "prompt": "review auth" });
+    registry.normalize_args("call_skill", &mut skill_args_with_prompt);
+    assert_eq!(skill_args_with_prompt["prompt"], "review auth");
+
+    // Transcript policies.
+    assert_eq!(
+        registry.transcript_policy("dispatch_to_agent", &json!({ "message": "go" })),
+        ToolTranscriptPolicy::DeferredDispatch
+    );
+    assert_eq!(
+        registry.transcript_policy("dispatch_to_agent", &json!({ "option": 1 })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy(
+            "dispatch_to_agent",
+            &json!({ "mode": "interrupt", "message": "stop" })
+        ),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Dispatch,
+            target_field: "message",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("create_agent", &json!({ "project": "p", "prompt": "init" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::InlineAgentCreate,
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("create_agent", &json!({ "project": "p" })),
+        ToolTranscriptPolicy::None
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "merge", "prompt": "now" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Skill {
+                skill_name: "merge".to_string()
+            },
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "merge" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("list_agents", &json!({})),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("drain_attention_queue", &json!({})),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true
+        }
+    );
+    // Dead tool names are gone and fall back to default None policy.
+    assert_eq!(
+        registry.transcript_policy("answer_agent_question", &json!({})),
+        ToolTranscriptPolicy::None
+    );
+    assert_eq!(
+        registry.transcript_policy("get_agent_diff", &json!({})),
+        ToolTranscriptPolicy::None
+    );
+
+    // Structured log formatting policies.
+    assert_eq!(
+        registry.format_log(
+            "call_skill",
+            &json!({ "agent": "alpha", "skill": "merge" }),
+            &json!({ "ok": false, "status": "ambiguous" })
+        ),
+        (false, "call_skill(alpha, merge): ambiguous".to_string())
+    );
+    assert_eq!(
+        registry.format_log(
+            "control_agent_cli",
+            &json!({ "agent": "alpha", "action": "compact" }),
+            &json!({ "ok": true })
+        ),
+        (true, "control_agent_cli(alpha, compact): ok".to_string())
+    );
+    assert_eq!(
+        registry.format_log(
+            "reset_agent_branch",
+            &json!({ "agent": "alpha", "baseBranch": "main" }),
+            &json!({ "ok": true })
+        ),
+        (true, "reset_agent_branch(alpha, main): ok".to_string())
     );
 }

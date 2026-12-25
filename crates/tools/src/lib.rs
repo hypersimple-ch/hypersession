@@ -9,4 +9,7 @@ pub use groups::{
     builtin_tool_registry, register_builtin_tools,
 };
 pub use registry::ToolRegistry;
-pub use tool::{Tool, ToolContext, ToolProgressEvent};
+pub use tool::{
+    Tool, ToolContext, ToolProgressEvent, ToolTranscriptPolicy, default_format_tool_log,
+    has_non_empty_str_arg,
+};

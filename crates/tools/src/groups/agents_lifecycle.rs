@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hypersession_core::{ToolSpec, AgentCli};
+use hypersession_core::{AgentCli, PromptRefinementMode, ToolSpec};
 use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{
     compact_agent_json, opt_str, req_str, resolve_optional_agent_id, resolve_agent_id,
 };
-use crate::{Tool, ToolContext};
+use crate::{Tool, ToolContext, ToolTranscriptPolicy, default_format_tool_log, has_non_empty_str_arg};
 
 pub const GROUP_AGENTS_LIFECYCLE: &str = "agents.lifecycle";
 
@@ -56,6 +56,21 @@ impl Tool for CreateAgentTool {
                 },
                 "required": ["project"]
             }),
+        }
+    }
+
+    fn changes_focus(&self, args: &Value) -> bool {
+        args.get("focus").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    fn transcript_policy(&self, args: &Value) -> ToolTranscriptPolicy {
+        if has_non_empty_str_arg(args, "prompt") {
+            ToolTranscriptPolicy::Refine {
+                mode: PromptRefinementMode::InlineAgentCreate,
+                target_field: "prompt",
+            }
+        } else {
+            ToolTranscriptPolicy::None
         }
     }
 
@@ -112,6 +127,16 @@ impl Tool for CancelAgentTool {
         }
     }
 
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
+        }
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
         let agent = self
@@ -142,6 +167,12 @@ impl Tool for ArchiveAgentTool {
                 },
                 "required": ["agent"]
             }),
+        }
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
         }
     }
 
@@ -182,6 +213,25 @@ impl Tool for ResetAgentBranchTool {
         }
     }
 
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
+        }
+    }
+
+    fn format_log(&self, args: &Value, output: &Value) -> (bool, String) {
+        let parts: Vec<&str> = args
+            .get("baseBranch")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect();
+        default_format_tool_log("reset_agent_branch", args, output, &parts, None)
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let base_branch = req_str(&args, "baseBranch")?;
         let agent_id = resolve_optional_agent_id(&self.runtime, opt_str(&args, "agent"))?;
@@ -219,6 +269,14 @@ impl Tool for RestoreAgentTool {
                 "required": []
             }),
         }
+    }
+
+    fn changes_focus(&self, args: &Value) -> bool {
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        if all {
+            return false;
+        }
+        args.get("focus").and_then(Value::as_bool).unwrap_or(true)
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {

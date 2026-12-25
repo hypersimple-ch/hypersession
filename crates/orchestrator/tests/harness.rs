@@ -1529,6 +1529,43 @@ impl Tool for StubTool {
         }
     }
 
+    fn format_log(&self, args: &Value, output: &Value) -> (bool, String) {
+        match self.name {
+            "call_skill" => {
+                let extra = output
+                    .get("skill")
+                    .and_then(Value::as_str)
+                    .or_else(|| output.get("query").and_then(Value::as_str))
+                    .or_else(|| args.get("skill").and_then(Value::as_str));
+                let parts: Vec<&str> = extra.into_iter().collect();
+                hypersession_tools::default_format_tool_log(
+                    self.name,
+                    args,
+                    output,
+                    &parts,
+                    Some("status"),
+                )
+            }
+            "control_agent_cli" => {
+                let parts: Vec<&str> = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect();
+                hypersession_tools::default_format_tool_log(self.name, args, output, &parts, None)
+            }
+            "reset_agent_branch" => {
+                let parts: Vec<&str> = args
+                    .get("baseBranch")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect();
+                hypersession_tools::default_format_tool_log(self.name, args, output, &parts, None)
+            }
+            _ => hypersession_tools::default_format_tool_log(self.name, args, output, &[], None),
+        }
+    }
+
     async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
         Ok(self.response.clone())
     }
@@ -3212,6 +3249,11 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
                 parameters: json!({ "type": "object" }),
             }
         }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: false,
+            }
+        }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             *self.captured.lock().unwrap() = Some(args);
             Ok(json!({ "ok": true }))
@@ -3631,6 +3673,9 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
                 }),
             }
         }
+        fn changes_focus(&self, _args: &Value) -> bool {
+            true
+        }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
             let target = args["agent"].as_str().unwrap();
@@ -3828,6 +3873,9 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
                 }),
             }
         }
+        fn changes_focus(&self, args: &Value) -> bool {
+            args.get("focus").and_then(Value::as_bool).unwrap_or(true)
+        }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
             let project = args["project"].as_str().unwrap();
@@ -3985,6 +4033,11 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
                 parameters: json!({ "type": "object" }),
             }
         }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: true,
+            }
+        }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
             Ok(json!({ "ok": true, "diff": "" }))
         }
@@ -4003,6 +4056,11 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
                 group: "agents.read".into(),
                 description: "Delayed list_agents wrapper".into(),
                 parameters: json!({ "type": "object" }),
+            }
+        }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: true,
             }
         }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
