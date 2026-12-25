@@ -687,6 +687,18 @@ fn ultra_brief_profile_emits_live_clarification_and_shared_prompt_hygiene_rules(
     assert_ne!(live, sup);
     assert!(sup.contains("exploratory"), "{sup}");
     assert!(sup.contains("back-reference"), "{sup}");
+    assert!(
+        sup.to_ascii_lowercase().contains("do not ask your own clarifying questions"),
+        "supervisor instructions must stay passive on clarification: {sup}"
+    );
+    assert!(
+        sup.contains("needs_clarification"),
+        "supervisor instructions must handle needs_clarification payload: {sup}"
+    );
+    assert!(
+        sup.contains("defaultSuggestion") || sup.contains("default_suggestion"),
+        "supervisor instructions must speak returned default suggestion aloud: {sup}"
+    );
 
     // build_session_config reads mode from SQLite settings; build_session_config_with_mode overrides.
     let store = Store::open_in_memory().unwrap();

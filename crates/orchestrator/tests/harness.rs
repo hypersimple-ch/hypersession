@@ -2253,7 +2253,30 @@ async fn spawn_refiner_mock(
 fn refiner_ok_body(text: &str) -> String {
     serde_json::json!({
         "choices": [{
-            "message": { "content": text }
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "ready",
+                    "prompt": text,
+                    "question": null,
+                    "default_suggestion": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string()
+}
+
+fn gate_needs_clarification_body(question: &str, default_suggestion: Option<&str>) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "needs_clarification",
+                    "prompt": null,
+                    "question": question,
+                    "default_suggestion": default_suggestion
+                }).to_string()
+            }
         }]
     })
     .to_string()
@@ -2526,7 +2549,7 @@ async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_a
     model1.emit(ModelEvent::ToolCallRequested {
         call_id: "c-nokey".into(),
         name: "dispatch_to_agent".into(),
-        arguments: json!({ "message": "short paraphrase" }),
+        arguments: json!({ "message": "   " }),
     });
     wait_for("missing-key dispatch", || {
         state1
@@ -2540,7 +2563,7 @@ async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_a
     assert_eq!(backend1.dispatches.lock().unwrap()[0].message, expected);
     handle1.shutdown().await;
 
-    // Case 2: HTTP 500 error.
+    // Case 2: HTTP 500 error prefers non-empty orchestrator_draft on fail-open.
     let (err_url, _cap, _srv) = spawn_refiner_mock(vec![(
         "500 Internal Server Error",
         "{}".into(),
@@ -2579,7 +2602,10 @@ async fn harness_dispatch_refiner_fallbacks_preserve_user_turns_on_missing_key_a
             .any(|(id, _, _)| id == "c-500")
     })
     .await;
-    assert_eq!(backend2.dispatches.lock().unwrap()[0].message, expected);
+    assert_eq!(
+        backend2.dispatches.lock().unwrap()[0].message,
+        "short paraphrase"
+    );
     handle2.shutdown().await;
 }
 
@@ -2942,7 +2968,11 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
         let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
-        assert!(user_prompt.starts_with("Dialogue:\n"), "{user_prompt}");
+        assert!(
+            user_prompt.contains("allow_clarification: false"),
+            "{user_prompt}"
+        );
+        assert!(user_prompt.contains("Dialogue:\n"), "{user_prompt}");
         assert!(user_prompt.contains("DEFAULT_IDLE_SLEEP_MS"), "{user_prompt}");
     }
 
@@ -3056,9 +3086,14 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
         let payload: Value = serde_json::from_str(body).unwrap();
         let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
         assert!(
-            user_prompt.starts_with("Target skill: grill-me\n\nDialogue:\n"),
+            user_prompt.starts_with("Target skill: grill-me\n\n"),
             "{user_prompt}"
         );
+        assert!(
+            user_prompt.contains("allow_clarification: false"),
+            "{user_prompt}"
+        );
+        assert!(user_prompt.contains("Dialogue:\n"), "{user_prompt}");
     }
 
     // 3. Buffer was cleared by prompted call_skill: next dispatch bypasses refiner.
@@ -6019,6 +6054,177 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
     assert_eq!(backend.dispatches.lock().unwrap()[4].agent_id, "w-stopped");
     assert_eq!(backend.dispatches.lock().unwrap()[4].message, "resume work");
     assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_dispatch_gate_needs_clarification_holds_dispatch_and_preserves_buffer()
+{
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    auth.branch_name = Some("feat/auth".into());
+    auth.last_summary = Some("JWT middleware ready".into());
+    auth.needs_from_user = Some("Pick retry strategy".into());
+    store.upsert_agent(&auth).unwrap();
+    store.set_focus(Some("w-auth")).unwrap();
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Use fixed delay or exponential backoff?",
+                Some("Exponential backoff capped at 250ms."),
+            ),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body(
+                "Refactor retry logic in reconnect.rs using exponential backoff capped at 250ms.",
+            ),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    cfg.prompt_clarification_mode = hypersession_core::PromptClarificationMode::Supervisor;
+    cfg.summarizer_api_url = gate_url;
+    cfg.summarizer_api_key = Some("sk-gate".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connection", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // First turn: ambiguous directive returns needs_clarification, holds dispatch, keeps buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-1".into()),
+        transcript: "Refactor retry logic in reconnect.rs.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Refactor retry logic in reconnect.rs" }),
+    });
+    wait_for("first dispatch_to_agent tool output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-1")
+    })
+    .await;
+
+    assert!(
+        backend.dispatches.lock().unwrap().is_empty(),
+        "AgentBackend must not be called on needs_clarification"
+    );
+    let first_json = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-dp-1")
+        .map(|(_, _, out)| out.clone())
+        .unwrap();
+    assert_eq!(first_json["ok"], true);
+    assert_eq!(first_json["status"], "needs_clarification");
+    assert_eq!(
+        first_json["question"],
+        "Use fixed delay or exponential backoff?"
+    );
+    assert_eq!(
+        first_json["defaultSuggestion"],
+        "Exponential backoff capped at 250ms."
+    );
+    assert_eq!(first_json["round"], 1);
+    assert_eq!(first_json["maxRounds"], 2);
+    assert_eq!(first_json["agent"]["id"], "w-auth");
+    assert_eq!(first_json["agent"]["name"], "Auth");
+
+    // Second turn: user answers; buffer preserved so both turns are sent to the Gate.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-2".into()),
+        transcript: "Exponential backoff capped at 250ms.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-2".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Refactor retry logic with exponential backoff capped at 250ms" }),
+    });
+    wait_for("second dispatch_to_agent tool output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-2")
+    })
+    .await;
+
+    let dispatches = backend.dispatches.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].agent_id, "w-auth");
+    assert_eq!(
+        dispatches[0].message,
+        "Refactor retry logic in reconnect.rs using exponential backoff capped at 250ms."
+    );
+
+    gate_server.await.unwrap();
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 2);
+
+    let (_, req1_body) = reqs[0].split_once("\r\n\r\n").unwrap();
+    let req1_json: Value = serde_json::from_str(req1_body).unwrap();
+    let req1_user = req1_json["messages"][1]["content"].as_str().unwrap();
+    assert!(req1_user.contains("orchestrator_draft:\nRefactor retry logic in reconnect.rs"));
+    assert!(req1_user.contains("name: Auth"));
+    assert!(req1_user.contains("branch_name: feat/auth"));
+    assert!(req1_user.contains("last_summary: JWT middleware ready"));
+    assert!(req1_user.contains("needs_from_user: Pick retry strategy"));
+    assert!(req1_user.contains("allow_clarification: true"));
+    assert!(req1_user.contains("clarification_round: 0 / 2"));
+
+    let (_, req2_body) = reqs[1].split_once("\r\n\r\n").unwrap();
+    let req2_json: Value = serde_json::from_str(req2_body).unwrap();
+    let req2_user = req2_json["messages"][1]["content"].as_str().unwrap();
+    assert!(req2_user.contains("clarification_round: 1 / 2"));
+    assert!(
+        req2_user.contains("Refactor retry logic in reconnect.rs."),
+        "preserved first user turn must be sent on second gate call: {req2_user}"
+    );
+    assert!(
+        req2_user.contains("Exponential backoff capped at 250ms."),
+        "second user answer must be included on second gate call: {req2_user}"
+    );
 
     handle.shutdown().await;
 }

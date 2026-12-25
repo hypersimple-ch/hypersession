@@ -42,6 +42,19 @@ Dialogue:
 Output:
 Refactor compute_backoff_ms in reconnect.rs, keep jitter capped at 250ms, and leave DEFAULT_IDLE_SLEEP_MS alone.";
 const PROMPT_REFINEMENT_REASONING_EFFORT: &str = "low";
+pub const DEFAULT_MAX_CLARIFICATION_ROUNDS: u8 = 2;
+pub const PROMPT_GATE_SYSTEM_PROMPT: &str = "\
+You are a prompt Sufficiency Gate for a voice-first coding-agent Orchestrator.
+Given `orchestrator_draft` (the scope anchor), optional target Agent metadata, clarification control flags, and recent spoken dialogue turns, decide whether the task is ready to dispatch to the coding Agent or requires one concise high-level clarification question.
+
+Rules:
+- Treat `orchestrator_draft` as the scope anchor: discard prior exploratory Q&A and setup chatter (creating/spawning an Agent, choosing project, model, provider, branch, name, or focus). Selectively resolve explicit user back-references into self-contained prose.
+- Write strictly in the user's original language (never translate).
+- Preserve all technical terms, domain words, identifiers, file and symbol names, examples, and constraints from the user's words without inventing requirements or dropping detail.
+- Format output adaptively: use one clean sentence for simple directives or short follow-ups; use a lightweight structured prompt (goal, expected behavior, and concise bullet constraints) for multi-requirement or clarified directives.
+- When `allow_clarification` is `true` and `clarification_round < max_clarification_rounds`, return `outcome: \"needs_clarification\"` ONLY for genuine high-level blocking ambiguities around user intent, expected behavior, or key constraints. Never ask about low-level codebase details the coding Agent can inspect directly. Ask at most 1 short spoken question and include a concise `default_suggestion` when helpful.
+- When `allow_clarification` is `false` or the request is sufficiently clear, always return `outcome: \"ready\"` with the self-contained prompt and null `question` and `default_suggestion`.
+- Respond strictly according to the JSON schema.";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -97,6 +110,46 @@ pub enum PromptRefinementMode {
 pub struct PromptRefinementInput {
     pub mode: PromptRefinementMode,
     pub dialogue: Vec<PromptDialogueTurn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PromptAgentContext {
+    pub name: String,
+    pub status: String,
+    pub branch_name: Option<String>,
+    pub last_summary: Option<String>,
+    pub needs_from_user: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PromptGateOutcome {
+    Ready {
+        prompt: String,
+    },
+    NeedsClarification {
+        question: String,
+        default_suggestion: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptGateInput {
+    pub mode: PromptRefinementMode,
+    pub orchestrator_draft: Option<String>,
+    pub target_agent: Option<PromptAgentContext>,
+    pub dialogue: Vec<PromptDialogueTurn>,
+    pub allow_clarification: bool,
+    pub clarification_round: u8,
+    pub max_clarification_rounds: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPromptGatePayload {
+    outcome: String,
+    prompt: Option<String>,
+    question: Option<String>,
+    default_suggestion: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -708,6 +761,233 @@ impl TurnSummarizer {
 
         self.post_chat_completion_text(cfg, &body).await
     }
+
+    pub async fn evaluate_prompt_gate(&self, input: &PromptGateInput) -> PromptGateOutcome {
+        let mode = refinement_mode_label(&input.mode);
+        let turns = input.dialogue.len();
+        let fallback = deterministic_fallback_gate_prompt(input);
+
+        let cfg = self.snapshot_config();
+        if cfg.api_key.is_none() {
+            info!(
+                mode,
+                turns,
+                used_fallback = true,
+                reason = "missing_api_key",
+                allow_clarification = input.allow_clarification,
+                "prompt sufficiency gate skipped; failing open"
+            );
+            return PromptGateOutcome::Ready { prompt: fallback };
+        }
+
+        let started = Instant::now();
+        let guard = self.tracker.begin_request();
+        match self.call_prompt_gate_api(&cfg, input).await {
+            Ok(raw_outcome) => {
+                guard.finish(true);
+                let resolved = resolve_gate_outcome(raw_outcome, input, &fallback);
+                info!(
+                    mode,
+                    model = %cfg.model,
+                    turns,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    allow_clarification = input.allow_clarification,
+                    outcome = match &resolved {
+                        PromptGateOutcome::Ready { .. } => "ready",
+                        PromptGateOutcome::NeedsClarification { .. } => "needs_clarification",
+                    },
+                    "prompt sufficiency gate completed"
+                );
+                resolved
+            }
+            Err(err) => {
+                guard.finish(false);
+                warn!(
+                    mode,
+                    model = %cfg.model,
+                    turns,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    used_fallback = true,
+                    err = %err,
+                    "prompt sufficiency gate failed; failing open"
+                );
+                PromptGateOutcome::Ready { prompt: fallback }
+            }
+        }
+    }
+
+    async fn call_prompt_gate_api(
+        &self,
+        cfg: &SummarizerRuntimeConfig,
+        input: &PromptGateInput,
+    ) -> Result<RawPromptGatePayload, String> {
+        let user_prompt = build_prompt_gate_user_prompt(input);
+        let mut body = json!({
+            "model": cfg.model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": PROMPT_GATE_SYSTEM_PROMPT },
+                { "role": "user", "content": user_prompt }
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "prompt_sufficiency_gate",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "outcome": {
+                                "type": "string",
+                                "enum": ["ready", "needs_clarification"]
+                            },
+                            "prompt": {
+                                "type": ["string", "null"]
+                            },
+                            "question": {
+                                "type": ["string", "null"]
+                            },
+                            "default_suggestion": {
+                                "type": ["string", "null"]
+                            }
+                        },
+                        "required": ["outcome", "prompt", "question", "default_suggestion"]
+                    }
+                }
+            }
+        });
+        if supports_reasoning_effort(&cfg.model) {
+            body["reasoning_effort"] = json!(PROMPT_REFINEMENT_REASONING_EFFORT);
+        }
+
+        let content = self.post_chat_completion_text(cfg, &body).await?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err("empty gate JSON content".to_string());
+        }
+        serde_json::from_str::<RawPromptGatePayload>(trimmed)
+            .map_err(|e| format!("invalid gate JSON: {e}"))
+    }
+}
+
+fn resolve_gate_outcome(
+    raw: RawPromptGatePayload,
+    input: &PromptGateInput,
+    fallback: &str,
+) -> PromptGateOutcome {
+    let outcome = raw.outcome.trim();
+    match outcome {
+        "needs_clarification" if input.allow_clarification => {
+            let question = raw.question.unwrap_or_default().trim().to_string();
+            if question.is_empty() {
+                PromptGateOutcome::Ready {
+                    prompt: fallback.to_string(),
+                }
+            } else {
+                let default_suggestion = raw
+                    .default_suggestion
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                PromptGateOutcome::NeedsClarification {
+                    question,
+                    default_suggestion,
+                }
+            }
+        }
+        "ready" => {
+            let prompt = raw.prompt.unwrap_or_default().trim().to_string();
+            if prompt.is_empty() {
+                PromptGateOutcome::Ready {
+                    prompt: fallback.to_string(),
+                }
+            } else {
+                PromptGateOutcome::Ready { prompt }
+            }
+        }
+        _ => PromptGateOutcome::Ready {
+            prompt: fallback.to_string(),
+        },
+    }
+}
+
+fn build_prompt_gate_user_prompt(input: &PromptGateInput) -> String {
+    let mut parts = Vec::new();
+    if let PromptRefinementMode::Skill { skill_name } = &input.mode {
+        let trimmed = skill_name.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("Target skill: {trimmed}"));
+        }
+    }
+
+    let max_rounds = input.max_clarification_rounds.max(1);
+    parts.push(format!(
+        "Control:\nallow_clarification: {}\nclarification_round: {} / {}",
+        input.allow_clarification, input.clarification_round, max_rounds
+    ));
+
+    if let Some(agent) = &input.target_agent {
+        let mut meta = vec![
+            format!("name: {}", agent.name.trim()),
+            format!("status: {}", agent.status.trim()),
+        ];
+        if let Some(branch) = agent
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(format!("branch_name: {branch}"));
+        }
+        if let Some(summary) = agent
+            .last_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(format!("last_summary: {summary}"));
+        }
+        if let Some(needs) = agent
+            .needs_from_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(format!("needs_from_user: {needs}"));
+        }
+        parts.push(format!("Target Agent:\n{}", meta.join("\n")));
+    }
+
+    if let Some(draft) = input
+        .orchestrator_draft
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("orchestrator_draft:\n{draft}"));
+    }
+
+    let lines: Vec<String> = input
+        .dialogue
+        .iter()
+        .filter_map(|turn| {
+            let text = turn.text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                let label = match turn.role {
+                    PromptDialogueRole::User => "User",
+                    PromptDialogueRole::Orchestrator => "Orchestrator",
+                };
+                Some(format!("[{label}] {text}"))
+            }
+        })
+        .collect();
+    if !lines.is_empty() {
+        parts.push(format!("Dialogue:\n{}", lines.join("\n")));
+    }
+
+    parts.join("\n\n")
 }
 
 fn supports_reasoning_effort(model: &str) -> bool {
@@ -932,6 +1212,24 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
 }
 
 pub fn deterministic_fallback_refined_prompt(input: &PromptRefinementInput) -> String {
+    input
+        .dialogue
+        .iter()
+        .filter(|turn| turn.role == PromptDialogueRole::User)
+        .flat_map(|turn| turn.text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn deterministic_fallback_gate_prompt(input: &PromptGateInput) -> String {
+    if let Some(draft) = input
+        .orchestrator_draft
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return draft.to_string();
+    }
     input
         .dialogue
         .iter()

@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionReason, HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
-    OrchestratorMessage, OrchestratorRole, PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole,
-    PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, Store, SummaryInput,
+    OrchestratorMessage, OrchestratorRole, PROMPT_GATE_SYSTEM_PROMPT,
+    PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptAgentContext, PromptDialogueRole,
+    PromptDialogueTurn, PromptGateInput, PromptGateOutcome, PromptRefinementInput,
+    PromptRefinementMode, Store, SummaryInput,
     TranscriptExcerpt, TurnSummarizer, VoiceProvider, deterministic_compact_history,
     deterministic_fallback_refined_prompt,
 };
@@ -966,4 +968,274 @@ async fn summarizer_state_tracks_config_working_success_error_and_cancellation()
     cleared.insert("summarizer_api_key".into(), None);
     summarizer.apply_settings_entries(&cleared);
     assert_eq!(summarizer.state(), SummarizerState::Down);
+}
+
+#[tokio::test]
+async fn evaluate_prompt_gate_sends_strict_json_schema_and_parses_outcomes() {
+    let sys_lower = PROMPT_GATE_SYSTEM_PROMPT.to_ascii_lowercase();
+    for needle in [
+        "orchestrator_draft",
+        "original language",
+        "technical",
+        "exploratory",
+        "high-level",
+        "needs_clarification",
+    ] {
+        assert!(
+            sys_lower.contains(needle),
+            "PROMPT_GATE_SYSTEM_PROMPT missing '{needle}'"
+        );
+    }
+
+    let sample_input = PromptGateInput {
+        mode: PromptRefinementMode::Dispatch,
+        orchestrator_draft: Some("Refactor retry logic in reconnect.rs".into()),
+        target_agent: Some(PromptAgentContext {
+            name: "Auth".into(),
+            status: "idle".into(),
+            branch_name: Some("feat/auth".into()),
+            last_summary: Some("JWT tests green".into()),
+            needs_from_user: Some("Clarify retry cap".into()),
+        }),
+        dialogue: vec![
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: "What was Auth doing?".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::Orchestrator,
+                text: "JWT tests are green.".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: "Okay refactor retry logic in reconnect.rs".into(),
+            },
+        ],
+        allow_clarification: true,
+        clarification_round: 0,
+        max_clarification_rounds: 2,
+    };
+
+    // 1. Ready outcome + verify strict JSON schema request payload.
+    let ready_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "ready",
+                    "prompt": "Refactor the retry logic in reconnect.rs keeping existing backoff behavior.",
+                    "question": null,
+                    "default_suggestion": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, captured, handle) = spawn_http_server("200 OK", ready_body).await;
+    let summarizer =
+        TurnSummarizer::new(url, Some("sk-gate".into()), "gemini-3.5-flash-lite".into());
+    let outcome = summarizer.evaluate_prompt_gate(&sample_input).await;
+    handle.await.unwrap();
+
+    assert_eq!(
+        outcome,
+        PromptGateOutcome::Ready {
+            prompt: "Refactor the retry logic in reconnect.rs keeping existing backoff behavior."
+                .into()
+        }
+    );
+
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+    assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+    assert_eq!(payload["reasoning_effort"], "low");
+    assert_eq!(payload["response_format"]["type"], "json_schema");
+    assert_eq!(
+        payload["response_format"]["json_schema"]["name"],
+        "prompt_sufficiency_gate"
+    );
+    assert_eq!(payload["response_format"]["json_schema"]["strict"], true);
+    let schema = &payload["response_format"]["json_schema"]["schema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["outcome"]["enum"],
+        serde_json::json!(["ready", "needs_clarification"])
+    );
+    let user_content = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(user_content.contains("Refactor retry logic in reconnect.rs"));
+    assert!(user_content.contains("Auth"));
+    assert!(user_content.contains("feat/auth"));
+    assert!(user_content.contains("JWT tests green"));
+    assert!(user_content.contains("Clarify retry cap"));
+    assert!(user_content.contains("allow_clarification: true"));
+    assert!(user_content.contains("clarification_round: 0 / 2"));
+
+    // 2. NeedsClarification outcome.
+    let clarify_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "needs_clarification",
+                    "prompt": null,
+                    "question": "Should retries use a fixed delay or exponential backoff?",
+                    "default_suggestion": "Exponential backoff capped at 250ms."
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, _, handle) = spawn_http_server("200 OK", clarify_body).await;
+    let summarizer =
+        TurnSummarizer::new(url, Some("sk-gate".into()), "gemini-3.5-flash-lite".into());
+    let outcome = summarizer.evaluate_prompt_gate(&sample_input).await;
+    handle.await.unwrap();
+    assert_eq!(
+        outcome,
+        PromptGateOutcome::NeedsClarification {
+            question: "Should retries use a fixed delay or exponential backoff?".into(),
+            default_suggestion: Some("Exponential backoff capped at 250ms.".into()),
+        }
+    );
+
+    // 3. When allow_clarification is false, NeedsClarification from LLM is coerced to Ready.
+    let forced_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "needs_clarification",
+                    "prompt": null,
+                    "question": "Should I still ask?",
+                    "default_suggestion": "No."
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, captured, handle) = spawn_http_server("200 OK", forced_body).await;
+    let summarizer =
+        TurnSummarizer::new(url, Some("sk-gate".into()), "gemini-3.5-flash-lite".into());
+    let mut no_clarify = sample_input.clone();
+    no_clarify.allow_clarification = false;
+    let outcome = summarizer.evaluate_prompt_gate(&no_clarify).await;
+    handle.await.unwrap();
+    assert_eq!(
+        outcome,
+        PromptGateOutcome::Ready {
+            prompt: "Refactor retry logic in reconnect.rs".into()
+        }
+    );
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+    let user_content = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(user_content.contains("allow_clarification: false"));
+}
+
+#[tokio::test]
+async fn evaluate_prompt_gate_fails_open_preferring_draft_then_user_dialogue() {
+    use std::time::Duration;
+
+    let input_with_draft = PromptGateInput {
+        mode: PromptRefinementMode::Dispatch,
+        orchestrator_draft: Some("Fix reconnect backoff cap".into()),
+        target_agent: None,
+        dialogue: vec![
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: "Exploratory question before task".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::Orchestrator,
+                text: "Chatter".into(),
+            },
+        ],
+        allow_clarification: true,
+        clarification_round: 0,
+        max_clarification_rounds: 2,
+    };
+
+    // Missing API key prefers non-empty orchestrator_draft.
+    let no_key = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gemini-3.5-flash-lite".into(),
+    );
+    assert_eq!(
+        no_key.evaluate_prompt_gate(&input_with_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Fix reconnect backoff cap".into()
+        }
+    );
+
+    // HTTP 500.
+    let (url, _, handle) = spawn_http_server("500 Internal Server Error", "{}".into()).await;
+    let s = TurnSummarizer::new(url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(
+        s.evaluate_prompt_gate(&input_with_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Fix reconnect backoff cap".into()
+        }
+    );
+    handle.await.unwrap();
+
+    // Invalid JSON.
+    let bad_body = serde_json::json!({
+        "choices": [{ "message": { "content": "not json" } }]
+    })
+    .to_string();
+    let (url, _, handle) = spawn_http_server("200 OK", bad_body).await;
+    let s = TurnSummarizer::new(url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(
+        s.evaluate_prompt_gate(&input_with_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Fix reconnect backoff cap".into()
+        }
+    );
+    handle.await.unwrap();
+
+    // Empty JSON content.
+    let empty_body = serde_json::json!({
+        "choices": [{ "message": { "content": "" } }]
+    })
+    .to_string();
+    let (url, _, handle) = spawn_http_server("200 OK", empty_body).await;
+    let s = TurnSummarizer::new(url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(
+        s.evaluate_prompt_gate(&input_with_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Fix reconnect backoff cap".into()
+        }
+    );
+    handle.await.unwrap();
+
+    // Timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h_to = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let timed_out = TurnSummarizer::new(
+        format!("http://{addr}/v1/chat/completions"),
+        Some("sk-test".into()),
+        "gemini-3.5-flash-lite".into(),
+    )
+    .with_timeout(Duration::from_millis(50));
+    assert_eq!(
+        timed_out.evaluate_prompt_gate(&input_with_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Fix reconnect backoff cap".into()
+        }
+    );
+    h_to.await.unwrap();
+
+    // Blank draft falls back to joined User dialogue turns only.
+    let mut input_no_draft = input_with_draft.clone();
+    input_no_draft.orchestrator_draft = Some("   ".into());
+    assert_eq!(
+        no_key.evaluate_prompt_gate(&input_no_draft).await,
+        PromptGateOutcome::Ready {
+            prompt: "Exploratory question before task".into()
+        }
+    );
 }
