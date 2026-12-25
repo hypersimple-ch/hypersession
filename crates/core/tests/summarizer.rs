@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use hypersession_core::{
     AppConfig, AttentionReason, HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
-    OrchestratorMessage, OrchestratorRole, Store, SummaryInput, TranscriptExcerpt, TurnSummarizer,
-    VoiceProvider, deterministic_compact_history,
+    OrchestratorMessage, OrchestratorRole, PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole,
+    PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode, Store, SummaryInput,
+    TranscriptExcerpt, TurnSummarizer, VoiceProvider, deterministic_compact_history,
+    deterministic_fallback_refined_prompt,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -510,4 +512,203 @@ async fn summarizer_applies_config_and_settings_entries_live_across_clones() {
 
     let fb = clone.summarize(&input).await;
     assert!(fb.used_fallback);
+}
+
+#[tokio::test]
+async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_output() {
+    let sys_lower = PROMPT_REFINEMENT_SYSTEM_PROMPT.to_ascii_lowercase();
+    for needle in [
+        "raw spoken",
+        "self-contained",
+        "original language",
+        "never translate",
+        "domain term",
+        "identifier",
+        "constraint",
+        "hint",
+        "filler",
+        "repetition",
+        "dis lui de",
+        "transmets au worker",
+        "tell the worker to",
+        "without inventing",
+        "dispatch",
+        "skill",
+    ] {
+        assert!(
+            sys_lower.contains(needle),
+            "PROMPT_REFINEMENT_SYSTEM_PROMPT missing '{needle}': {PROMPT_REFINEMENT_SYSTEM_PROMPT}"
+        );
+    }
+
+    let long_refined = format!(
+        "Refactor `compute_backoff_ms` in `crates/voice/src/reconnect.rs` to keep jitter bounded at 250ms while preserving exponential growth. Constraints: keep `DEFAULT_IDLE_SLEEP_MS` untouched and add a regression test for zero retries. {}",
+        "Keep symbol names and domain hints intact. ".repeat(10)
+    );
+    assert!(
+        long_refined.chars().count() > 320,
+        "test output must exceed MAX_SUMMARY_CHARS (320)"
+    );
+
+    let cases = [
+        (PromptRefinementMode::Dispatch, "dispatch"),
+        (
+            PromptRefinementMode::Skill {
+                skill_name: "grill-me".into(),
+            },
+            "grill-me",
+        ),
+        (PromptRefinementMode::InlineWorkerCreate, "inline worker creation"),
+    ];
+
+    for (mode, expected_mode_hint) in cases {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": { "content": long_refined }
+            }]
+        })
+        .to_string();
+        let (url, captured, handle) = spawn_http_server("200 OK", body).await;
+        let summarizer =
+            TurnSummarizer::new(url, Some("sk-refine".into()), "gemini-3.5-flash-lite".into());
+
+        let input = PromptRefinementInput {
+            mode,
+            dialogue: vec![
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: "Euh dis lui de refactorer compute_backoff_ms dans reconnect.rs".into(),
+                },
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::Orchestrator,
+                    text: "Tu veux garder le jitter borné à 250ms ?".into(),
+                },
+                PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: "Oui, et ne touche pas à DEFAULT_IDLE_SLEEP_MS, ajoute un test pour zero retries.".into(),
+                },
+            ],
+        };
+
+        let result = summarizer.refine_prompt(&input).await;
+        handle.await.unwrap();
+
+        assert_eq!(result, long_refined.trim());
+        assert!(
+            result.chars().count() > 320,
+            "refined prompt must not be truncated to MAX_SUMMARY_CHARS"
+        );
+
+        let raw_req = captured.lock().await.clone().expect("request captured");
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-refine")
+        );
+        let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+        assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+        assert_eq!(
+            payload["messages"][0]["content"],
+            PROMPT_REFINEMENT_SYSTEM_PROMPT
+        );
+        let user_content = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            user_content
+                .to_ascii_lowercase()
+                .contains(expected_mode_hint),
+            "expected mode hint '{expected_mode_hint}' in user prompt: {user_content}"
+        );
+        assert!(user_content.contains("compute_backoff_ms"));
+        assert!(user_content.contains("Tu veux garder le jitter borné à 250ms ?"));
+        assert!(user_content.contains("DEFAULT_IDLE_SLEEP_MS"));
+        assert!(
+            user_content.find("compute_backoff_ms").unwrap()
+                < user_content.find("Tu veux garder").unwrap()
+                && user_content.find("Tu veux garder").unwrap()
+                    < user_content.find("DEFAULT_IDLE_SLEEP_MS").unwrap(),
+            "dialogue turns must stay ordered: {user_content}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refine_prompt_falls_back_deterministically_to_user_turns_only_without_truncation() {
+    use std::time::Duration;
+
+    let long_user_tail = "preserve_this_constraint_".repeat(18);
+    let input = PromptRefinementInput {
+        mode: PromptRefinementMode::Dispatch,
+        dialogue: vec![
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: "  Fix   reconnect.rs\n\twith bounded jitter  ".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::Orchestrator,
+                text: "Should I keep DEFAULT_IDLE_SLEEP_MS unchanged?".into(),
+            },
+            PromptDialogueTurn {
+                role: PromptDialogueRole::User,
+                text: format!("Yes,   and keep {long_user_tail}"),
+            },
+        ],
+    };
+
+    let expected = format!("Fix reconnect.rs with bounded jitter Yes, and keep {long_user_tail}");
+    assert!(expected.chars().count() > 320);
+    assert_eq!(deterministic_fallback_refined_prompt(&input), expected);
+
+    // Missing API key.
+    let no_key = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gemini-3.5-flash-lite".into(),
+    );
+    assert_eq!(no_key.refine_prompt(&input).await, expected);
+
+    // HTTP 500.
+    let (err_url, _, h_err) = spawn_http_server("500 Internal Server Error", "{}".into()).await;
+    let http_err = TurnSummarizer::new(err_url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(http_err.refine_prompt(&input).await, expected);
+    h_err.await.unwrap();
+
+    // Empty content response.
+    let empty_body = serde_json::json!({
+        "choices": [{ "message": { "content": "   " } }]
+    })
+    .to_string();
+    let (empty_url, _, h_empty) = spawn_http_server("200 OK", empty_body).await;
+    let empty_resp =
+        TurnSummarizer::new(empty_url, Some("sk-test".into()), "gemini-3.5-flash-lite".into());
+    assert_eq!(empty_resp.refine_prompt(&input).await, expected);
+    h_empty.await.unwrap();
+
+    // Timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let slow_server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let timed_out = TurnSummarizer::new(
+        format!("http://{addr}/v1/chat/completions"),
+        Some("sk-test".into()),
+        "gemini-3.5-flash-lite".into(),
+    )
+    .with_timeout(Duration::from_millis(50));
+    assert_eq!(timed_out.refine_prompt(&input).await, expected);
+    let _ = slow_server.await;
+
+    // Orchestrator-only or empty dialogue returns empty string without hitting HTTP.
+    let orch_only = PromptRefinementInput {
+        mode: PromptRefinementMode::Dispatch,
+        dialogue: vec![PromptDialogueTurn {
+            role: PromptDialogueRole::Orchestrator,
+            text: "Ready when you are.".into(),
+        }],
+    };
+    assert_eq!(deterministic_fallback_refined_prompt(&orch_only), "");
+    assert_eq!(no_key.refine_prompt(&orch_only).await, "");
 }
