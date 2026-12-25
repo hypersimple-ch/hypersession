@@ -35,7 +35,7 @@ impl Tool for CreateWorkerTool {
         ToolSpec {
             name: "create_worker".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn immediately using configured SQLite defaults (do not ask for a model first). Returns the created Worker and resolved baseBranch.".to_string(),
+            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn using configured SQLite defaults (never ask for a model first). Call once the project and request are clear enough (or for an early read-only lookup). Returns the created Worker and resolved baseBranch.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -43,7 +43,7 @@ impl Tool for CreateWorkerTool {
                     "name": { "type": "string", "description": "Optional Worker display name (auto-assigned if omitted)." },
                     "model": { "type": "string", "description": "Optional model identifier override (defaults to configured SQLite default)." },
                     "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
-                    "prompt": { "type": "string", "description": "Initial task prompt." },
+                    "prompt": { "type": "string", "description": "Full, faithful initial task prompt (or early read-only investigation prompt). Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity. Omit if launching an idle Worker before instructions are finalized." },
                     "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
                     "branchName": { "type": "string", "description": "Optional branch name to check out (defaults to a new worker/<name> branch). Pass an existing branch like 'main' to work directly on that branch." },
                     "baseBranch": { "type": "string", "description": "Optional local base branch or ref to branch from when creating a new branch (defaults to local main, master, then HEAD)." },

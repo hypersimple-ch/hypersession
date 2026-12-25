@@ -204,6 +204,43 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     }
 
     // Verify exact group assignments.
+    let spec_by_name: HashMap<String, _> = active_specs
+        .iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    let dispatch_spec = spec_by_name["dispatch_to_worker"];
+    assert!(
+        dispatch_spec.parameters["properties"]["message"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("do NOT over-summarize")
+    );
+    assert!(
+        dispatch_spec.parameters["properties"]["mode"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("delivers mid-turn to agy")
+    );
+    let create_spec = spec_by_name["create_worker"];
+    assert!(
+        create_spec
+            .description
+            .contains("once the project and request are clear enough")
+    );
+    assert!(
+        create_spec.parameters["properties"]["prompt"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("do NOT over-summarize")
+    );
+    let answer_spec = spec_by_name["answer_worker_question"];
+    assert!(
+        answer_spec.parameters["properties"]["answer"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("preserving any additional details")
+    );
+
     let group_of: HashMap<String, String> = active_specs
         .iter()
         .map(|s| (s.name.clone(), s.group.clone()))

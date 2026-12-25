@@ -96,6 +96,18 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
 
     let instructions = profile.build_instructions(&ctx);
     assert!(instructions.contains("Voice & Brevity (STRICT):"));
+    assert!(instructions.contains("NEVER to prompts or messages sent to Workers"));
+    assert!(instructions.contains("quick back-and-forth coordination turns brief aloud (~10–15 words"));
+    assert!(instructions.contains("summarizing a Worker's conversation state or progress"));
+    assert!(instructions.contains("explain something in depth or clear up confusion"));
+    assert!(instructions.contains("Do NOT dispatch or launch prematurely"));
+    assert!(instructions.contains("high-level clarifying question"));
+    assert!(instructions.contains("Early read-only head-start"));
+    assert!(instructions.contains("without editing code yet"));
+    assert!(instructions.contains("NO Over-Summarizing"));
+    assert!(instructions.contains("NEVER compress"));
+    assert!(instructions.contains("do NOT wait until the Worker finishes"));
+    assert!(instructions.contains("agy` ingests dispatched messages mid-turn"));
     assert!(instructions.contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
     assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
     assert!(instructions.contains("Current Focus: Auth (w1)"));
