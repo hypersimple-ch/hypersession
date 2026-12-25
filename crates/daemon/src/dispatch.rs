@@ -88,6 +88,7 @@ impl DaemonRuntime {
         }
         self.store().set_focus(Some(&agent.id))?;
         self.notify_changed();
+        self.hide_browser_best_effort().await;
         self.backend().present_agent(agent).await?;
         Ok(())
     }

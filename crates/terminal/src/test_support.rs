@@ -8,7 +8,7 @@ use hypersession_core::{
     Agent, AgentContext, AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction,
     DispatchMode, PendingQuestion, QuestionAnswerInput, TranscriptEntry,
 };
-pub use hypersession_core::test_support::sample_agent;
+pub use hypersession_core::test_support::{FakeBrowserBackend, FakeBrowserCall, sample_agent};
 
 use crate::backend::{
     AgentBackend, AgentLivenessReport, RestoreAgentRequest, SpawnAgentRequest, SpawnedAgentHandle,

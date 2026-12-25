@@ -11,8 +11,8 @@ use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{SkillEntry, SkillKind, SkillSource, SlashCommandBehavior};
 use hypersession_terminal::test_support::{ControlCall, FakeAgentBackend};
 use hypersession_tools::{
-    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
-    GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
+    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION,
+    GROUP_AGENTS_CONTROL, GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ, GROUP_BROWSER,
 };
 use serde_json::json;
 
@@ -70,9 +70,9 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
-    // Verify all 14 built-in tool specs are active with valid descriptions and schemas.
+    // Verify all 15 built-in tool specs are active with valid descriptions and schemas.
     let active_specs = registry.active_specs();
-    assert_eq!(active_specs.len(), 14);
+    assert_eq!(active_specs.len(), 15);
     for spec in &active_specs {
         assert!(!spec.description.is_empty(), "empty description for {}", spec.name);
         assert_eq!(spec.parameters["type"], "object", "non-object schema for {}", spec.name);
@@ -187,6 +187,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         ("archive_agent", GROUP_AGENTS_LIFECYCLE),
         ("reset_agent_branch", GROUP_AGENTS_LIFECYCLE),
         ("drain_attention_queue", GROUP_ATTENTION),
+        ("browser", GROUP_BROWSER),
     ]
     .into_iter()
     .collect();
