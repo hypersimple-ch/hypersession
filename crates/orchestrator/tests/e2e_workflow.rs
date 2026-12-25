@@ -14,9 +14,6 @@
 //! - `ctl` socket commands syncing live mute/PTT/voice/provider state into OrchestratorHarness & DaemonStatus
 //! - Single-entry SQLite tool logging
 
-#[path = "support/fake_backend.rs"]
-mod fake_backend;
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -24,7 +21,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fake_backend::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 use futures_util::{SinkExt, StreamExt};
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, OrchestratorRole, PendingQuestion, QuestionOption, Store,

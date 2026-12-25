@@ -5,7 +5,7 @@ use hypersession_core::ToolSpec;
 use hypersession_daemon::DaemonRuntime;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolContext};
+use crate::{Tool, ToolContext, ToolTranscriptPolicy};
 
 pub const GROUP_ATTENTION: &str = "attention";
 
@@ -29,6 +29,16 @@ impl Tool for DrainAttentionQueueTool {
                 "properties": {},
                 "required": []
             }),
+        }
+    }
+
+    fn changes_focus(&self, _args: &Value) -> bool {
+        true
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
         }
     }
 

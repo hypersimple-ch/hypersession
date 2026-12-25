@@ -1,200 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, DispatchMode, PendingQuestion, QuestionOption, Store, Agent, AgentCli, AgentStatus,
+    Agent, AgentCli, AgentStatus, AppConfig, CliControlAction, DispatchMode, PendingQuestion,
+    PromptRefinementMode, QuestionOption, Store,
 };
 use hypersession_daemon::DaemonRuntime;
-use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, RestoreAgentRequest, SkillEntry,
-    SkillKind, SkillSource, SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend,
-    AgentContext, AgentLivenessReport,
-};
+use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+use hypersession_terminal::test_support::{ControlCall, FakeAgentBackend};
 use hypersession_tools::{
-    ToolContext, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
+    ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
     GROUP_AGENTS_LIFECYCLE, GROUP_AGENTS_READ,
 };
 use serde_json::json;
 
-#[derive(Default)]
-struct FakeAgentBackend {
-    models: Mutex<Vec<String>>,
-    skills: Mutex<Vec<SkillEntry>>,
-    screen_text: Mutex<String>,
-    transcript: Mutex<Option<(std::path::PathBuf, Vec<hypersession_terminal::TranscriptEntry>)>>,
-    next_spawn_pid: Mutex<u32>,
-    dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
-    slash_dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
-    cancels: Mutex<Vec<String>>,
-    controls: Mutex<Vec<(String, CliControlAction)>>,
-    answers: Mutex<Vec<(String, String, String)>>,
-    presented: Mutex<Vec<String>>,
-    restores: Mutex<Vec<RestoreAgentRequest>>,
-}
-
-impl FakeAgentBackend {
-    fn with_defaults() -> Self {
-        Self {
-            models: Mutex::new(vec![
-                "anthropic/claude-sonnet-live".into(),
-                "gemini-2.5-pro".into(),
-            ]),
-            screen_text: Mutex::new("recent screen text".into()),
-            next_spawn_pid: Mutex::new(5100),
-            ..Default::default()
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl AgentBackend for FakeAgentBackend {
-    async fn discover_for_reconcile(
-        &self,
-        _existing: &[Agent],
-    ) -> Result<AgentLivenessReport, TransportError> {
-        Ok(AgentLivenessReport {
-            discovered: vec![],
-            dead_agent_ids: vec![],
-            cleanly_exited_agent_ids: vec![],
-        })
-    }
-
-    async fn spawn_agent(
-        &self,
-        _request: &SpawnAgentRequest,
-    ) -> Result<SpawnedAgentHandle, TransportError> {
-        let mut next = self.next_spawn_pid.lock().unwrap();
-        let pid = *next;
-        *next += 1;
-        Ok(SpawnedAgentHandle {
-            pid,
-            proc_start_time: Some(100),
-            kitty_socket: Some("unix:/tmp/fake-kitty".into()),
-            kitty_window_id: Some((pid - 5000) as u64),
-            session_id: None,
-            transcript_path: None,
-        })
-    }
-
-    async fn restore_agent(
-        &self,
-        request: &RestoreAgentRequest,
-    ) -> Result<SpawnedAgentHandle, TransportError> {
-        self.restores.lock().unwrap().push(request.clone());
-        let mut next = self.next_spawn_pid.lock().unwrap();
-        let pid = *next;
-        *next += 1;
-        Ok(SpawnedAgentHandle {
-            pid,
-            proc_start_time: Some(200),
-            kitty_socket: Some("unix:/tmp/fake-kitty".into()),
-            kitty_window_id: Some((pid - 5000) as u64),
-            session_id: request.session_id.clone(),
-            transcript_path: None,
-        })
-    }
-
-    async fn dispatch(
-        &self,
-        agent: &Agent,
-        message: &str,
-        mode: DispatchMode,
-    ) -> Result<(), TransportError> {
-        self.dispatches
-            .lock()
-            .unwrap()
-            .push((agent.id.clone(), message.to_string(), mode));
-        Ok(())
-    }
-
-    async fn list_skills(&self, _agent: &Agent) -> Result<Vec<SkillEntry>, TransportError> {
-        Ok(self.skills.lock().unwrap().clone())
-    }
-
-    async fn dispatch_slash_command(
-        &self,
-        agent: &Agent,
-        command_text: &str,
-        mode: DispatchMode,
-    ) -> Result<(), TransportError> {
-        self.slash_dispatches
-            .lock()
-            .unwrap()
-            .push((agent.id.clone(), command_text.to_string(), mode));
-        Ok(())
-    }
-
-    async fn answer_question(
-        &self,
-        agent: &Agent,
-        question: &PendingQuestion,
-        answer: &str,
-    ) -> Result<AnswerQuestionResult, TransportError> {
-        self.answers.lock().unwrap().push((
-            agent.id.clone(),
-            question.request_id.clone(),
-            answer.to_string(),
-        ));
-        Ok(AnswerQuestionResult {
-            matched_option: hypersession_terminal::match_question_option(question, answer),
-            matched_options: Vec::new(),
-            used_other: false,
-            used_fallback: false,
-            delivery_method: AnswerDeliveryMethod::OptionKeypress,
-            answered_count: 1,
-            remaining_count: question.remaining_count().saturating_sub(1),
-            confirmed_submit: false,
-        })
-    }
-
-    async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {
-        self.cancels.lock().unwrap().push(agent.id.clone());
-        Ok(())
-    }
-
-    async fn control(
-        &self,
-        agent: &Agent,
-        action: &CliControlAction,
-    ) -> Result<(), TransportError> {
-        self.controls
-            .lock()
-            .unwrap()
-            .push((agent.id.clone(), action.clone()));
-        Ok(())
-    }
-
-    async fn list_models(&self, _agents: &[Agent]) -> Result<Vec<String>, TransportError> {
-        Ok(self.models.lock().unwrap().clone())
-    }
-
-    async fn read_context(
-        &self,
-        _agent: &Agent,
-        _max_turns: usize,
-    ) -> Result<AgentContext, TransportError> {
-        if let Some((path, entries)) = self.transcript.lock().unwrap().clone() {
-            return Ok(AgentContext::Transcript { path, entries });
-        }
-        Ok(AgentContext::ScreenText {
-            text: self.screen_text.lock().unwrap().clone(),
-        })
-    }
-
-    async fn present_agent(&self, agent: &Agent) -> Result<(), TransportError> {
-        self.presented.lock().unwrap().push(agent.id.clone());
-        Ok(())
-    }
-
-    async fn close_agent(&self, _agent: &Agent) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    async fn is_agent_focused(&self, _agent: &Agent) -> Option<bool> {
-        Some(false)
-    }
+fn fake_backend_with_defaults() -> FakeAgentBackend {
+    let backend = FakeAgentBackend::with_screen_text("recent screen text").with_kitty_spawn();
+    *backend.models.lock().unwrap() = vec![
+        "anthropic/claude-sonnet-live".into(),
+        "gemini-2.5-pro".into(),
+    ];
+    backend
 }
 
 fn init_git_repo(path: &Path) {
@@ -238,7 +66,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
@@ -449,7 +277,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["mode"], "steer");
     assert_eq!(
-        backend.dispatches.lock().unwrap().last().unwrap().2,
+        backend.dispatches.lock().unwrap().last().unwrap().mode,
         DispatchMode::Steer
     );
 
@@ -467,7 +295,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["mode"], "queue");
     assert_eq!(
-        backend.dispatches.lock().unwrap().last().unwrap().2,
+        backend.dispatches.lock().unwrap().last().unwrap().mode,
         DispatchMode::Queue
     );
 
@@ -693,7 +521,7 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
     let store = Arc::new(Store::open(&db).unwrap());
     store.save_settings(&cfg).unwrap();
 
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
@@ -779,7 +607,7 @@ async fn reset_agent_branch_tool_handles_clean_dirty_and_force_and_dispatches_cl
     cfg.project_roots = vec![projects_root];
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -826,7 +654,7 @@ async fn reset_agent_branch_tool_handles_clean_dirty_and_force_and_dispatches_cl
             .lock()
             .unwrap()
             .iter()
-            .any(|(id, act)| id == &agent_id && matches!(act, CliControlAction::Clear))
+            .any(|c| c.agent_id == agent_id && matches!(c.action, CliControlAction::Clear))
     );
 
     // Dirty reset refused without force.
@@ -861,7 +689,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     let sock = dir.path().join("hs.sock");
     let cfg = AppConfig::defaults(db.clone(), sock);
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -935,7 +763,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     assert_eq!(ok_default["ok"], true, "{ok_default}");
     assert_eq!(ok_default["mode"], "steer");
     assert_eq!(
-        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        backend.slash_dispatches.lock().unwrap().last().unwrap().mode,
         DispatchMode::Steer
     );
 
@@ -954,7 +782,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     assert_eq!(ok["mode"], "queue");
     assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
     assert_eq!(
-        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        backend.slash_dispatches.lock().unwrap().last().unwrap().mode,
         DispatchMode::Queue
     );
 
@@ -1037,7 +865,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     *backend.skills.lock().unwrap() = vec![SkillEntry {
         name: "review".into(),
         slash_command: "/review".into(),
@@ -1222,7 +1050,7 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
     let sock = dir.path().join("hs.sock");
     let cfg = AppConfig::defaults(db.clone(), sock);
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     *backend.screen_text.lock().unwrap() = "x".repeat(6_000);
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
@@ -1345,7 +1173,7 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let registry = builtin_tool_registry(runtime);
 
@@ -1518,7 +1346,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     *backend.skills.lock().unwrap() = vec![SkillEntry {
         name: "code-review".into(),
         slash_command: "/code-review".into(),
@@ -1583,7 +1411,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-beta".to_string()]
     );
     assert!(
@@ -1608,12 +1436,12 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         .await;
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-beta".to_string()]
     );
 
     // 2. cancel_agent targeting Alpha shifts Focus + presents Alpha, keeps Alpha queued.
-    backend.presented.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     let res = registry
         .execute(
             "cancel_agent",
@@ -1624,7 +1452,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-alpha".to_string()]
     );
     assert!(
@@ -1636,7 +1464,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     );
 
     // 3. control_agent_cli targeting Beta shifts Focus + presents Beta, keeps Beta queued.
-    backend.presented.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     let res = registry
         .execute(
             "control_agent_cli",
@@ -1647,7 +1475,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-beta".to_string()]
     );
     assert!(
@@ -1659,7 +1487,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     );
 
     // 4. reset_agent_branch targeting Alpha shifts Focus + presents Alpha once, keeps Alpha queued.
-    backend.presented.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     let res = registry
         .execute(
             "reset_agent_branch",
@@ -1670,7 +1498,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-alpha".to_string()]
     );
     assert!(
@@ -1682,7 +1510,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     );
 
     // 5. dispatch_to_agent targeting Beta shifts Focus + presents Beta, removes Beta from queue (now Running).
-    backend.presented.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     let res = registry
         .execute(
             "dispatch_to_agent",
@@ -1693,7 +1521,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-beta".to_string()]
     );
     assert!(
@@ -1705,7 +1533,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     );
 
     // 6. call_skill targeting Alpha shifts Focus + presents Alpha, removes Alpha from queue (now Running).
-    backend.presented.lock().unwrap().clear();
+    backend.presented_agent_ids.lock().unwrap().clear();
     let res = registry
         .execute(
             "call_skill",
@@ -1716,7 +1544,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
     assert_eq!(
-        *backend.presented.lock().unwrap(),
+        *backend.presented_agent_ids.lock().unwrap(),
         vec!["agent-alpha".to_string()]
     );
     assert!(
@@ -1743,7 +1571,7 @@ async fn list_agents_includes_previous_status_for_interrupted_agents() {
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
     let registry = builtin_tool_registry(runtime);
 
@@ -1834,7 +1662,7 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
@@ -1941,7 +1769,7 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
     // Focus preserved because focus: false.
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("a-two"));
     {
-        let reqs = backend.restores.lock().unwrap();
+        let reqs = backend.restored.lock().unwrap();
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].resume_turn);
         assert_eq!(reqs[0].prompt.as_deref(), Some("Continue auth refactor"));
@@ -1965,7 +1793,7 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
     assert_eq!(failed[0]["agent_id"], "a-bad");
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("a-two"));
     {
-        let reqs = backend.restores.lock().unwrap();
+        let reqs = backend.restored.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(!reqs[1].resume_turn);
         assert!(reqs[1].prompt.is_none());
@@ -1987,7 +1815,7 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
     );
     let cfg = AppConfig::from_map(&env).unwrap();
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    let backend = Arc::new(fake_backend_with_defaults());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
@@ -2036,10 +1864,10 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(
         *backend.controls.lock().unwrap(),
-        vec![(
-            "a-eff".to_string(),
-            CliControlAction::SetEffort("executor:low".to_string())
-        )]
+        vec![ControlCall {
+            agent_id: "a-eff".to_string(),
+            action: CliControlAction::SetEffort("executor:low".to_string()),
+        }]
     );
 
     let bad = registry
@@ -2061,5 +1889,145 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
             .unwrap_or_default()
             .contains("invalid 'role' 'reviewer'"),
         "unexpected error: {bad}"
+    );
+}
+
+#[test]
+fn builtin_tool_policies_match_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend_with_defaults());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    let registry = builtin_tool_registry(runtime);
+
+    // Focus-change policy: restore_agent shifts Focus unless all == true or focus == false.
+    assert!(registry.changes_focus("restore_agent", &json!({ "agent": "alpha" })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "agent": "alpha", "focus": false })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "all": true })));
+    assert!(!registry.changes_focus("restore_agent", &json!({ "all": true, "focus": true })));
+
+    // Always Focus-changing tools.
+    assert!(registry.changes_focus("switch_focus", &json!({ "agent": "alpha" })));
+    assert!(registry.changes_focus("drain_attention_queue", &json!({})));
+    assert!(registry.changes_focus("create_agent", &json!({ "project": "p" })));
+    assert!(!registry.changes_focus("create_agent", &json!({ "project": "p", "focus": false })));
+
+    // Wait-on-focus and dispatch dedup policies.
+    assert!(registry.waits_for_focus_changes("dispatch_to_agent"));
+    assert!(registry.waits_for_focus_changes("call_skill"));
+    assert!(!registry.waits_for_focus_changes("list_agents"));
+    assert!(registry.deduplicates_dispatch("dispatch_to_agent"));
+    assert!(!registry.deduplicates_dispatch("call_skill"));
+
+    // Argument normalization: call_skill removes empty or whitespace-only prompt.
+    let mut skill_args = json!({ "skill": "code-review", "prompt": "   " });
+    registry.normalize_args("call_skill", &mut skill_args);
+    assert!(skill_args.get("prompt").is_none());
+    let mut skill_args_with_prompt = json!({ "skill": "code-review", "prompt": "review auth" });
+    registry.normalize_args("call_skill", &mut skill_args_with_prompt);
+    assert_eq!(skill_args_with_prompt["prompt"], "review auth");
+
+    // Transcript policies.
+    assert_eq!(
+        registry.transcript_policy("dispatch_to_agent", &json!({ "message": "go" })),
+        ToolTranscriptPolicy::DeferredDispatch
+    );
+    assert_eq!(
+        registry.transcript_policy("dispatch_to_agent", &json!({ "option": 1 })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy(
+            "dispatch_to_agent",
+            &json!({ "mode": "interrupt", "message": "stop" })
+        ),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Dispatch,
+            target_field: "message",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("create_agent", &json!({ "project": "p", "prompt": "init" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::InlineAgentCreate,
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("create_agent", &json!({ "project": "p" })),
+        ToolTranscriptPolicy::None
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "merge", "prompt": "now" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Skill {
+                skill_name: "merge".to_string()
+            },
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "merge" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("list_agents", &json!({})),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("drain_attention_queue", &json!({})),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true
+        }
+    );
+    // Dead tool names are gone and fall back to default None policy.
+    assert_eq!(
+        registry.transcript_policy("answer_agent_question", &json!({})),
+        ToolTranscriptPolicy::None
+    );
+    assert_eq!(
+        registry.transcript_policy("get_agent_diff", &json!({})),
+        ToolTranscriptPolicy::None
+    );
+
+    // Structured log formatting policies.
+    assert_eq!(
+        registry.format_log(
+            "call_skill",
+            &json!({ "agent": "alpha", "skill": "merge" }),
+            &json!({ "ok": false, "status": "ambiguous" })
+        ),
+        (false, "call_skill(alpha, merge): ambiguous".to_string())
+    );
+    assert_eq!(
+        registry.format_log(
+            "control_agent_cli",
+            &json!({ "agent": "alpha", "action": "compact" }),
+            &json!({ "ok": true })
+        ),
+        (true, "control_agent_cli(alpha, compact): ok".to_string())
+    );
+    assert_eq!(
+        registry.format_log(
+            "reset_agent_branch",
+            &json!({ "agent": "alpha", "baseBranch": "main" }),
+            &json!({ "ok": true })
+        ),
+        (true, "reset_agent_branch(alpha, main): ok".to_string())
     );
 }

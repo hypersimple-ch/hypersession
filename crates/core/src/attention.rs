@@ -112,6 +112,45 @@ fn build_running_summary(agent: &Agent) -> RunningAgentSummary {
     }
 }
 
+/// Derives the urgency-ordered Attention Queue directly from an `Agent` slice,
+/// backed by [`cmp_agents_by_attention_priority`].
+pub fn derive_attention_items(agents: &[Agent]) -> Vec<AttentionItem> {
+    let mut waiting: Vec<(&Agent, AttentionReason)> = agents
+        .iter()
+        .filter_map(|a| attention_reason_for_status(a.status).map(|reason| (a, reason)))
+        .collect();
+    waiting.sort_by(|(a, _), (b, _)| cmp_agents_by_attention_priority(a, b));
+    waiting
+        .into_iter()
+        .map(|(agent, reason)| {
+            let queue_since = agent
+                .attention_since
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(agent.updated_at.as_str())
+                .to_string();
+            let summary = agent
+                .last_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_attention_summary(&agent.name, reason));
+            AttentionItem {
+                id: format!("att-{}", agent.id),
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                reason,
+                summary,
+                needs_from_user: agent.needs_from_user.clone(),
+                created_at: queue_since,
+                updated_at: agent.updated_at.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Evaluates the pull-based Attention Queue while excluding the currently focused
 /// Agent from the "next" candidates (keeping it queued if unarchived and not `Running`):
 /// - 0 other candidates -> `TurnBoundaryDecision::None` with running Agent summaries
@@ -119,9 +158,10 @@ fn build_running_summary(agent: &Agent) -> RunningAgentSummary {
 /// - 1 or more other candidates -> `TurnBoundaryDecision::FocusNext` with the
 ///   highest-priority (first) waiting Agent ordered by urgency
 pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, StoreError> {
-    let items = store.list_attention()?;
-    let focused_id = store.get_focus()?;
-    let agents = store.list_agents(false)?;
+    let snapshot = store.snapshot(0)?;
+    let focused_id = snapshot.focused_agent_id;
+    let agents = snapshot.agents;
+    let items = snapshot.attention;
     let agents_by_id: HashMap<&str, &Agent> = agents.iter().map(|a| (a.id.as_str(), a)).collect();
 
     let mut focused_candidate = None;
@@ -293,21 +333,6 @@ pub fn format_turn_boundary_prompt_with_questions(
             Some(text)
         }
     }
-}
-
-/// Formats a silent context sync update for a keyboard-initiated normal completion
-/// in a focused Kitty window (injected without triggering a voice response).
-pub fn format_silent_context_sync(
-    agent_name: &str,
-    summary: &str,
-    needs_from_user: Option<&str>,
-) -> String {
-    let needs = needs_from_user
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(" (needs: {s})"))
-        .unwrap_or_default();
-    format!("[CONTEXT_SYNC] {agent_name} completed in focused window: {summary}{needs}")
 }
 
 /// Convenience helper for converting an `AttentionItem` slice without mutating DB.

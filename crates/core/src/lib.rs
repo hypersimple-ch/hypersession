@@ -5,11 +5,13 @@ pub mod logging;
 pub mod projects;
 pub mod store;
 pub mod summarizer;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod types;
 
 pub use attention::{
     agent_priority_rank, attention_reason_for_status, cmp_agents_by_attention_priority,
-    default_attention_summary, evaluate_turn_boundary, format_silent_context_sync,
+    default_attention_summary, derive_attention_items, evaluate_turn_boundary,
     format_turn_boundary_prompt, format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
 pub use config::{
@@ -26,7 +28,9 @@ pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     project_name, resolve_project, resolve_recent_project_names,
 };
-pub use store::{Store, StoreError, StoreSnapshot};
+pub use store::{
+    ArchiveOutcome, LiveHandle, ResolveMode, RestoreHandle, Store, StoreError, StoreSnapshot,
+};
 pub use summarizer::{
     HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
     PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole, PromptDialogueTurn,

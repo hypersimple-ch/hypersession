@@ -6,7 +6,7 @@ use hypersession_daemon::{DaemonRuntime, AgentContext};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{compact_agent_json, opt_str, resolve_optional_agent_id};
-use crate::{Tool, ToolContext};
+use crate::{Tool, ToolContext, ToolTranscriptPolicy, has_non_empty_str_arg};
 
 pub const GROUP_AGENTS_READ: &str = "agents.read";
 pub const MAX_CONTEXT_ENTRY_CHARS: usize = 600;
@@ -45,6 +45,12 @@ impl Tool for ListAgentsTool {
                 },
                 "required": []
             }),
+        }
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
         }
     }
 
@@ -91,6 +97,12 @@ impl Tool for ListProjectsTool {
         }
     }
 
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
+        }
+    }
+
     async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
         let projects = self
             .runtime
@@ -119,6 +131,12 @@ impl Tool for ListModelsTool {
                 },
                 "required": []
             }),
+        }
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
         }
     }
 
@@ -160,6 +178,16 @@ impl Tool for ReadAgentContextTool {
                 },
                 "required": []
             }),
+        }
+    }
+
+    fn changes_focus(&self, args: &Value) -> bool {
+        has_non_empty_str_arg(args, "agent")
+    }
+
+    fn transcript_policy(&self, _args: &Value) -> ToolTranscriptPolicy {
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: true,
         }
     }
 

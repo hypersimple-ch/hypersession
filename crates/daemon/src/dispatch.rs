@@ -1,12 +1,14 @@
 use chrono::Utc;
-use hypersession_core::{Agent, AgentCli, AgentStatus, DispatchMode, TurnSource};
+use hypersession_core::{
+    Agent, AgentCli, AgentStatus, AnswerQuestionResult, CliControlAction, DispatchMode,
+    QuestionAnswerInput, ResolveMode,
+};
 use hypersession_terminal::{
-    AnswerQuestionResult, CliControlAction, QuestionAnswerInput, SkillEntry, SkillMatchOutcome,
-    format_skill_invocation, is_other_option, match_skill,
+    SkillEntry, SkillMatchOutcome, format_skill_invocation, is_other_option, match_skill,
 };
 use serde::{Deserialize, Serialize};
 
-pub use hypersession_terminal::AgentContext;
+pub use hypersession_core::AgentContext;
 
 use crate::questions::apply_question_answers;
 use crate::{DaemonError, DaemonRuntime};
@@ -70,19 +72,6 @@ pub(crate) fn ensure_agent_live(agent: &Agent) -> Result<(), DaemonError> {
 }
 
 impl DaemonRuntime {
-    pub(crate) fn resolve_target_agent(&self, agent_id: Option<&str>) -> Result<Agent, DaemonError> {
-        let target_id = match agent_id {
-            Some(id) => id.to_string(),
-            None => self
-                .store()
-                .get_focus()?
-                .ok_or_else(|| DaemonError::AgentNotFound("<focused>".to_string()))?,
-        };
-        self.store()
-            .get_agent(&target_id)?
-            .ok_or(DaemonError::AgentNotFound(target_id))
-    }
-
     /// Updates logical Focus and calls `present_agent` when an explicit Agent ID
     /// differs from the current logical Focus. Keeps Attention Queue membership
     /// governed strictly by Agent status.
@@ -105,28 +94,10 @@ impl DaemonRuntime {
 
     /// Resolves a target Agent by optional exact ID, exact live name, unique
     /// live substring, or current Focus when omitted/blank.
+    /// Delegates to the canonical [`hypersession_core::Store::resolve_agent`].
     pub fn find_target_agent(&self, agent_id: Option<&str>) -> Option<Agent> {
-        let trimmed = agent_id.map(str::trim).filter(|s| !s.is_empty());
-        let Some(query) = trimmed else {
-            return self.resolve_target_agent(None).ok();
-        };
-        if let Ok(Some(exact)) = self.store().get_agent(query) {
-            return Some(exact);
-        }
-        let lower = query.to_lowercase();
-        let agents = self.store().list_agents(false).ok()?;
-        if let Some(w) = agents.iter().find(|w| w.name.to_lowercase() == lower) {
-            return Some(w.clone());
-        }
-        let mut matches = agents.into_iter().filter(|w| {
-            w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower)
-        });
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            None
-        } else {
-            Some(first)
-        }
+        let query = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        self.store().resolve_agent(query, ResolveMode::LiveOnly).ok()
     }
 
     /// Dispatches a message to an Agent (defaults to focused Agent).
@@ -173,7 +144,7 @@ impl DaemonRuntime {
         options: Option<Vec<usize>>,
         answers: Option<Vec<QuestionAnswerInput>>,
     ) -> Result<DispatchResult, DaemonError> {
-        let mut agent = self.resolve_target_agent(agent_id)?;
+        let mut agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         ensure_agent_live(&agent)?;
         if agent.status == AgentStatus::NeedsInput
             && let Some(question) = agent.pending_question.clone()
@@ -225,19 +196,16 @@ impl DaemonRuntime {
         self.backend()
             .dispatch(&agent, trimmed_message, mode)
             .await?;
-        if mode == DispatchMode::Interrupt && agent.status == AgentStatus::NeedsInput {
-            agent.pending_question = None;
-            agent.needs_from_user = None;
-        }
-
-        self.bump_turn_generation(&agent.id);
-        agent.last_turn_source = Some(TurnSource::Voice);
-        agent.status = AgentStatus::Running;
-        agent.updated_at = Utc::now().to_rfc3339();
-        self.store().upsert_agent(&agent)?;
+        let clear_question =
+            mode == DispatchMode::Interrupt && agent.status == AgentStatus::NeedsInput;
+        let now = Utc::now().to_rfc3339();
+        let updated = self
+            .store()
+            .record_dispatch_started(&agent.id, clear_question, &now)?
+            .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
         self.notify_changed();
         Ok(DispatchResult {
-            agent,
+            agent: updated,
             answer_delivery: None,
         })
     }
@@ -252,7 +220,7 @@ impl DaemonRuntime {
         prompt: Option<&str>,
         mode: DispatchMode,
     ) -> Result<CallSkillResult, DaemonError> {
-        let mut agent = self.resolve_target_agent(agent_id)?;
+        let agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         let skills = self.backend().list_skills(&agent).await?;
@@ -264,15 +232,15 @@ impl DaemonRuntime {
                     .dispatch_slash_command(&agent, &dispatched_text, mode)
                     .await?;
 
-                self.bump_turn_generation(&agent.id);
-                agent.last_turn_source = Some(TurnSource::Voice);
-                agent.status = AgentStatus::Running;
-                agent.updated_at = Utc::now().to_rfc3339();
-                self.store().upsert_agent(&agent)?;
+                let now = Utc::now().to_rfc3339();
+                let updated = self
+                    .store()
+                    .record_dispatch_started(&agent.id, false, &now)?
+                    .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
                 self.notify_changed();
 
                 Ok(CallSkillResult::Dispatched {
-                    agent: Box::new(agent),
+                    agent: Box::new(updated),
                     skill: entry.name,
                     slash_command: entry.slash_command,
                     dispatched_text,
@@ -296,7 +264,7 @@ impl DaemonRuntime {
 
     /// Cancels a running Agent turn (defaults to focused Agent).
     pub async fn cancel_agent(&self, agent_id: Option<&str>) -> Result<Agent, DaemonError> {
-        let agent = self.resolve_target_agent(agent_id)?;
+        let agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().cancel(&agent).await?;
@@ -309,7 +277,7 @@ impl DaemonRuntime {
         agent_id: Option<&str>,
         max_turns: usize,
     ) -> Result<AgentContext, DaemonError> {
-        let agent = self.resolve_target_agent(agent_id)?;
+        let agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         Ok(self.backend().read_context(&agent, max_turns).await?)
     }
@@ -321,16 +289,19 @@ impl DaemonRuntime {
         agent_id: Option<&str>,
         action: CliControlAction,
     ) -> Result<Agent, DaemonError> {
-        let mut agent = self.resolve_target_agent(agent_id)?;
+        let agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         ensure_agent_live(&agent)?;
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().control(&agent, &action).await?;
 
         if let CliControlAction::SetModel(model) = action {
-            agent.model = Some(model);
-            agent.updated_at = Utc::now().to_rfc3339();
-            self.store().upsert_agent(&agent)?;
+            let now = Utc::now().to_rfc3339();
+            let updated = self
+                .store()
+                .update_agent_model(&agent.id, &model, &now)?
+                .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
             self.notify_changed();
+            return Ok(updated);
         }
         Ok(agent)
     }

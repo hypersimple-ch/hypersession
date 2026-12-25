@@ -87,10 +87,6 @@ impl OrchestratorController {
             }
         }))
     }
-
-    fn notify_changed(&self) {
-        self.revision_tx.send_modify(|r| *r += 1);
-    }
 }
 
 impl Drop for OrchestratorController {
@@ -122,13 +118,10 @@ impl RuntimeFrontend for OrchestratorController {
     async fn execute(&self, command: FrontendCommand) -> Result<FrontendOutcome, FrontendError> {
         match command {
             FrontendCommand::Ctl { request } => {
-                let response = self.runtime.handle_request(request);
+                let response = self.runtime.execute_ctl(request).await;
                 match &response {
                     CtlResponse::Err { error } => return Err(FrontendError::new(error.clone())),
-                    CtlResponse::Ok { .. } => {
-                        self.notify_changed();
-                        Ok(FrontendOutcome::Ctl { response })
-                    }
+                    CtlResponse::Ok { .. } => Ok(FrontendOutcome::Ctl { response }),
                 }
             }
             FrontendCommand::SwitchFocus { agent_id } => {
@@ -136,7 +129,6 @@ impl RuntimeFrontend for OrchestratorController {
                     .switch_focus(&agent_id)
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
             FrontendCommand::SpawnAgent {
@@ -165,21 +157,18 @@ impl RuntimeFrontend for OrchestratorController {
                     })
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
                 Ok(FrontendOutcome::AgentSpawned { agent })
             }
             FrontendCommand::SetToolEnabled { name, enabled } => {
                 self.registry
                     .set_tool_enabled(&name, enabled)
                     .map_err(FrontendError::new)?;
-                self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
             FrontendCommand::SetToolGroupEnabled { group, enabled } => {
                 self.registry
                     .set_group_enabled(&group, enabled)
                     .map_err(FrontendError::new)?;
-                self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
             FrontendCommand::LoadSettings => {
@@ -211,7 +200,6 @@ impl RuntimeFrontend for OrchestratorController {
                         .sync_tui_focus_shortcut(&config.tui_focus_shortcut)
                         .map_err(FrontendError::new)?;
                 }
-                self.notify_changed();
                 Ok(FrontendOutcome::Ack)
             }
             FrontendCommand::RestoreAgent {
@@ -230,7 +218,6 @@ impl RuntimeFrontend for OrchestratorController {
                     })
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
                 Ok(FrontendOutcome::AgentRestored { agent })
             }
             FrontendCommand::RestoreAllAgents {
@@ -242,7 +229,6 @@ impl RuntimeFrontend for OrchestratorController {
                     .restore_all_interrupted(resume_turn, prompt.as_deref())
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
                 Ok(FrontendOutcome::AgentsRestored {
                     restored: result.restored,
                     failed: result.failed,
@@ -254,7 +240,6 @@ impl RuntimeFrontend for OrchestratorController {
                     .archive_agent(&agent_id, force)
                     .await
                     .map_err(|err| FrontendError::new(err.to_string()))?;
-                self.notify_changed();
                 Ok(FrontendOutcome::AgentArchived { agent })
             }
             FrontendCommand::TuiFocusLost => {

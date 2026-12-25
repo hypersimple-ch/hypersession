@@ -5,7 +5,7 @@ use hypersession_core::{ToolSpec, ToolSummary};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{Tool, ToolContext};
+use crate::{Tool, ToolContext, ToolTranscriptPolicy, default_format_tool_log};
 
 struct RegisteredTool {
     spec: ToolSpec,
@@ -190,6 +190,46 @@ impl ToolRegistry {
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let inner = self.inner.read().expect("tool registry lock poisoned");
         inner.tools.get(name).map(|entry| entry.tool.clone())
+    }
+
+    /// Normalizes tool arguments using the registered tool's policy hook.
+    pub fn normalize_args(&self, name: &str, args: &mut Value) {
+        if let Some(tool) = self.get(name) {
+            tool.normalize_args(args);
+        }
+    }
+
+    /// Returns `true` if invoking `name` with `args` may shift logical Focus.
+    pub fn changes_focus(&self, name: &str, args: &Value) -> bool {
+        self.get(name)
+            .is_some_and(|tool| tool.changes_focus(args))
+    }
+
+    /// Returns `true` if invoking `name` must wait for in-flight Focus-changing tools.
+    pub fn waits_for_focus_changes(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|tool| tool.waits_for_focus_changes())
+    }
+
+    /// Returns `true` if invoking `name` participates in dispatch deduplication.
+    pub fn deduplicates_dispatch(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|tool| tool.deduplicates_dispatch())
+    }
+
+    /// Returns the transcript handling policy declared by `name` for `args`.
+    pub fn transcript_policy(&self, name: &str, args: &Value) -> ToolTranscriptPolicy {
+        self.get(name)
+            .map_or(ToolTranscriptPolicy::None, |tool| tool.transcript_policy(args))
+    }
+
+    /// Formats a structured `(ok, log_text)` summary using `name`'s log policy hook.
+    pub fn format_log(&self, name: &str, args: &Value, output: &Value) -> (bool, String) {
+        if let Some(tool) = self.get(name) {
+            tool.format_log(args, output)
+        } else {
+            default_format_tool_log(name, args, output, &[], None)
+        }
     }
 
     pub fn active_specs(&self) -> Vec<ToolSpec> {

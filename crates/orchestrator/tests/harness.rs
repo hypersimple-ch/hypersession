@@ -15,7 +15,7 @@ use hypersession_orchestrator::{
     HarnessConfig, HarnessEvent, OrchestratorHarness, OrchestratorHarnessHandle, PromptProfile,
     UltraBriefBilingualProfile,
 };
-use hypersession_terminal::DiscoveryPaths;
+use hypersession_terminal::{DiscoveryPaths, KittyAgentBackend};
 use hypersession_tools::{Tool, ToolContext, builtin_tool_registry};
 use hypersession_voice::{
     AudioError, AudioIo, ModelEvent, RealtimeModel, RealtimeSession, SessionConfig,
@@ -24,8 +24,6 @@ use hypersession_voice::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
-#[path = "support/fake_backend.rs"]
-mod fake_backend;
 mod support;
 
 // --- Fake RealtimeModel / RealtimeSession ---
@@ -272,11 +270,10 @@ fn test_runtime() -> (Arc<DaemonRuntime>, Arc<Store>) {
         proc_root: PathBuf::from("/proc"),
         agy_summaries_db_path: None,
     };
-    let runtime = Arc::new(DaemonRuntime::with_transport(
+    let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),
-        transport,
-        paths,
+        Arc::new(KittyAgentBackend::new(transport, paths)),
     ));
     (runtime, store)
 }
@@ -828,7 +825,7 @@ async fn harness_never_announces_or_wakes_on_agent_lifecycle_events() {
 
     // Wake manually via PTT -> connected session must receive ZERO synthetic prompts
     // and live instructions already contain Alpha.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("manual wake connect", || {
         state.lock().unwrap().connect_calls.len() == 1
     })
@@ -917,7 +914,7 @@ async fn harness_wakes_on_local_speech_flushes_preroll_and_sleeps_when_idle() {
     assert_eq!(runtime.status().voice_state, VoiceState::Standby);
 
     // Wake via PTT.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("wake on PTT", || {
         state.lock().unwrap().connect_calls.len() >= 2
     })
@@ -1318,7 +1315,7 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
     store.upsert_agent(&w).unwrap();
     store.set_focus(Some("w1")).unwrap();
 
-    // Connected focused keyboard turn -> refreshed silently in place AND exactly 1 SQLite row.
+    // Connected focused keyboard turn -> refreshed silently in place with NO [CONTEXT_SYNC] SQLite row.
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -1353,10 +1350,9 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
         .into_iter()
         .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
         .collect();
-    assert_eq!(
-        sync_rows.len(),
-        1,
-        "DaemonRuntime must be the sole SQLite writer for SilentContextSync"
+    assert!(
+        sync_rows.is_empty(),
+        "TurnCompleted must not write obsolete [CONTEXT_SYNC] system messages to SQLite"
     );
 
     // Wait for idle sleep into Standby.
@@ -1383,20 +1379,19 @@ async fn harness_deduplicates_silent_context_sync_in_sqlite_and_on_wake() {
         .await
         .unwrap();
 
-    wait_for("standby sync persisted", || {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
         store
             .list_orchestrator_messages(20)
             .unwrap()
             .iter()
             .filter(|m| m.role == OrchestratorRole::System && m.text.contains("[CONTEXT_SYNC]"))
             .count()
-            == 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+            == 0
+    );
 
     // Wake via PTT -> resumed session must NOT inject any synthetic silent context messages.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("resumed reconnect", || {
         state.lock().unwrap().connect_calls.len() == 2
     })
@@ -1526,6 +1521,43 @@ impl Tool for StubTool {
             group: "test".to_string(),
             description: "stub tool for harness log tests".to_string(),
             parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+        }
+    }
+
+    fn format_log(&self, args: &Value, output: &Value) -> (bool, String) {
+        match self.name {
+            "call_skill" => {
+                let extra = output
+                    .get("skill")
+                    .and_then(Value::as_str)
+                    .or_else(|| output.get("query").and_then(Value::as_str))
+                    .or_else(|| args.get("skill").and_then(Value::as_str));
+                let parts: Vec<&str> = extra.into_iter().collect();
+                hypersession_tools::default_format_tool_log(
+                    self.name,
+                    args,
+                    output,
+                    &parts,
+                    Some("status"),
+                )
+            }
+            "control_agent_cli" => {
+                let parts: Vec<&str> = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect();
+                hypersession_tools::default_format_tool_log(self.name, args, output, &parts, None)
+            }
+            "reset_agent_branch" => {
+                let parts: Vec<&str> = args
+                    .get("baseBranch")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect();
+                hypersession_tools::default_format_tool_log(self.name, args, output, &parts, None)
+            }
+            _ => hypersession_tools::default_format_tool_log(self.name, args, output, &[], None),
         }
     }
 
@@ -1731,7 +1763,7 @@ async fn harness_compacts_orchestrator_history_asynchronously_on_sleep() {
     assert_eq!(cursor, "hm-08");
 
     // Waking again sends the rolling summary and only post-cursor recent messages.
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after sleep", || {
         state.lock().unwrap().connect_calls.len() >= 2
     })
@@ -2077,7 +2109,7 @@ async fn harness_idle_create_agent_without_prompt_launches_idle_and_shifts_focus
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2233,7 +2265,7 @@ fn setup_dispatch_harness(
 ) -> (
     Arc<DaemonRuntime>,
     Arc<Store>,
-    Arc<fake_backend::FakeAgentBackend>,
+    Arc<hypersession_terminal::test_support::FakeAgentBackend>,
     Arc<FakeRealtimeModel>,
     Arc<Mutex<FakeModelState>>,
     OrchestratorHarnessHandle,
@@ -2250,7 +2282,7 @@ fn setup_dispatch_harness(
     store.upsert_agent(&agent).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -2782,7 +2814,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3191,7 +3223,7 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
     db.pending_question = Some(sample_pending_question("q-db-1"));
     store.upsert_agent(&db).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3210,6 +3242,11 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
                 group: "agents.control".into(),
                 description: "Legacy test stub".into(),
                 parameters: json!({ "type": "object" }),
+            }
+        }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: false,
             }
         }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
@@ -3436,7 +3473,7 @@ async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subse
     let store = Arc::new(Store::open(&db).unwrap());
     assert_eq!(store.get_focus().unwrap(), None);
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3605,7 +3642,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
     auth.session_id = Some("s-auth".into());
     store.upsert_agent(&auth).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3630,6 +3667,9 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
                     "required": ["agent"]
                 }),
             }
+        }
+        fn changes_focus(&self, _args: &Value) -> bool {
+            true
         }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
@@ -3802,7 +3842,7 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     let cfg = AppConfig::from_map(&env).unwrap();
 
     let store = Arc::new(Store::open(&db).unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3827,6 +3867,9 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
                     "required": ["project"]
                 }),
             }
+        }
+        fn changes_focus(&self, args: &Value) -> bool {
+            args.get("focus").and_then(Value::as_bool).unwrap_or(true)
         }
         async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
             tokio::time::sleep(self.delay).await;
@@ -3966,7 +4009,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     archive_me.session_id = Some("s-archive".into());
     store.upsert_agent(&archive_me).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -3983,6 +4026,11 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
                 group: "agents.read".into(),
                 description: "Legacy test stub".into(),
                 parameters: json!({ "type": "object" }),
+            }
+        }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: true,
             }
         }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
@@ -4003,6 +4051,11 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
                 group: "agents.read".into(),
                 description: "Delayed list_agents wrapper".into(),
                 parameters: json!({ "type": "object" }),
+            }
+        }
+        fn transcript_policy(&self, _args: &Value) -> hypersession_tools::ToolTranscriptPolicy {
+            hypersession_tools::ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: true,
             }
         }
         async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
@@ -4204,7 +4257,7 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4248,12 +4301,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         gemini_state.lock().unwrap().close_count >= 1
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after idle sleep", || {
         gemini_state.lock().unwrap().connect_calls.len() == 2
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-sleep".into(),
@@ -4279,8 +4332,8 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     let mut long_cfg = cfg.clone();
     long_cfg.voice_idle_sleep_ms = 60_000;
     store.save_settings(&long_cfg).unwrap();
-    let _ = runtime.handle_request(CtlRequest::PttDown);
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // 2. Voice disable clears buffered speech.
@@ -4289,12 +4342,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         transcript: "Stale before voice disable.".into(),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
     wait_for("voice disabled", || {
         gemini_state.lock().unwrap().close_count >= 2
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+    let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
     wait_for("reconnect after voice enable", || {
         gemini_state.lock().unwrap().connect_calls.len() == 3
     })
@@ -4339,12 +4392,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     })
     .await;
     assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_disc);
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after disconnect", || {
         gemini_state.lock().unwrap().connect_calls.len() == 4
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-disc".into(),
@@ -4383,12 +4436,12 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
     })
     .await;
     assert_eq!(gemini_state.lock().unwrap().close_count, closes_before_eof);
-    let _ = runtime.handle_request(CtlRequest::PttDown);
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
     wait_for("reconnect after EOF", || {
         gemini_state.lock().unwrap().connect_calls.len() == 5
     })
     .await;
-    let _ = runtime.handle_request(CtlRequest::PttUp);
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     gemini_model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-after-eof".into(),
@@ -4416,9 +4469,11 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
         transcript: "Stale before provider switch.".into(),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = runtime.handle_request(CtlRequest::SwitchProvider {
-        provider: Some(VoiceProvider::Openai),
-    });
+    let _ = runtime
+        .execute_ctl(CtlRequest::SwitchProvider {
+            provider: Some(VoiceProvider::Openai),
+        })
+        .await;
     wait_for("openai connected after switch", || {
         openai_state.lock().unwrap().connect_calls.len() == 1
     })
@@ -4493,7 +4548,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4576,7 +4631,7 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
     store.upsert_agent(&nav).unwrap();
     store.set_focus(Some("w-nav")).unwrap();
 
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
         store.clone(),
@@ -4684,11 +4739,11 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
 fn test_runtime_with_fake_backend() -> (
     Arc<DaemonRuntime>,
     Arc<Store>,
-    Arc<fake_backend::FakeAgentBackend>,
+    Arc<hypersession_terminal::test_support::FakeAgentBackend>,
 ) {
     let config = AppConfig::from_map(&HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(fake_backend::FakeAgentBackend::default());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &config,
         store.clone(),
@@ -5071,7 +5126,7 @@ async fn harness_cancels_pending_visual_focus_on_barge_in_disconnect_and_sleep()
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         // Disabling voice enters standby via `sleep()`, which must cancel pending visual switches.
-        let _ = runtime.handle_request(CtlRequest::ToggleVoice);
+        let _ = runtime.execute_ctl(CtlRequest::ToggleVoice).await;
         wait_for("entered standby sleep", || {
             matches!(
                 events.try_recv(),
@@ -5122,7 +5177,7 @@ async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
     ring.push(&vec![0.1_f32; 48_000 / 10]);
     assert!(ring.buffered_ms() > 0);
 
-    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
     wait_for("paused close and mute", || {
         state.lock().unwrap().close_count >= 1 && gates.is_muted()
     })
@@ -5135,7 +5190,7 @@ async fn toggle_pause_mutes_closes_session_and_resumes_connected() {
     // Drain events prior to resume.
     while events.try_recv().is_ok() {}
 
-    let _ = runtime.handle_request(CtlRequest::TogglePause);
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
     wait_for("resumed reconnect and unmute", || {
         state.lock().unwrap().connect_calls.len() == 2 && !gates.is_muted()
     })

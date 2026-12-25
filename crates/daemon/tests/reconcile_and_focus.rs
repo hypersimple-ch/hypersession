@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +6,7 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{DescriptorSource, DiscoveredAgent};
-use support::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 
 #[tokio::test]
 async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
@@ -156,7 +153,7 @@ async fn logical_focus_works_for_non_kitty_agent_with_noop_present_agent() {
     let rev_before = *rev_rx.borrow();
 
     // Non-Kitty agent: kitty_socket = None, kitty_window_id = None.
-    let mut agent = support::sample_agent("headless-1", AgentCli::Omp, 9001);
+    let mut agent = hypersession_core::test_support::sample_agent("headless-1", AgentCli::Omp, 9001);
     agent.status = AgentStatus::Completed;
     agent.last_summary = Some("Finished cleanly".into());
     agent.updated_at = "2026-12-24T00:00:00Z".into();
@@ -305,7 +302,7 @@ async fn reconcile_does_not_readopt_archived_agent_still_tearing_down() {
     let store = Arc::new(Store::open(&db).unwrap());
     let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
 
-    let mut archived = support::sample_agent("agy-milou", AgentCli::Agy, 4242);
+    let mut archived = hypersession_core::test_support::sample_agent("agy-milou", AgentCli::Agy, 4242);
     archived.name = "Milou".into();
     archived.proc_start_time = Some(77777);
     archived.kitty_socket = Some("unix:/tmp/k1".into());
@@ -357,7 +354,7 @@ async fn reconcile_updates_session_name_on_spawned_and_adopted_agents() {
     let store = Arc::new(Store::open(&db).unwrap());
     let runtime = DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone());
 
-    let mut spawned = support::sample_agent("agy-spawned", AgentCli::Agy, 3001);
+    let mut spawned = hypersession_core::test_support::sample_agent("agy-spawned", AgentCli::Agy, 3001);
     spawned.name = "Milou".into();
     spawned.adopted = false;
     spawned.proc_start_time = Some(10101);
@@ -453,9 +450,9 @@ async fn single_agent_runtime_operations_auto_focus_explicit_target() {
         backend.clone(),
     ));
 
-    let mut a = support::sample_agent("a-1", AgentCli::Omp, 7001);
+    let mut a = hypersession_core::test_support::sample_agent("a-1", AgentCli::Omp, 7001);
     a.status = AgentStatus::Completed;
-    let mut b = support::sample_agent("b-2", AgentCli::Omp, 7002);
+    let mut b = hypersession_core::test_support::sample_agent("b-2", AgentCli::Omp, 7002);
     b.status = AgentStatus::Completed;
     store.upsert_agent(&a).unwrap();
     store.upsert_agent(&b).unwrap();
@@ -716,10 +713,6 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
         Err(DaemonError::AgentInterrupted(_))
     ));
     assert!(matches!(
-        runtime.answer_agent_question(Some(&a.id), "yes").await,
-        Err(DaemonError::AgentInterrupted(_))
-    ));
-    assert!(matches!(
         runtime
             .control_agent_cli(Some(&a.id), CliControlAction::Clear)
             .await,
@@ -790,25 +783,25 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
     let failed_since = "2026-12-25T10:01:00Z";
     let needs_input_since = "2026-12-25T10:02:00Z";
 
-    let mut completed = support::sample_agent("a-completed", AgentCli::Omp, 5001);
+    let mut completed = hypersession_core::test_support::sample_agent("a-completed", AgentCli::Omp, 5001);
     completed.status = AgentStatus::Completed;
     completed.attention_since = Some(completed_since.into());
     completed.updated_at = completed_since.into();
     completed.proc_start_time = Some(5111);
 
-    let mut failed = support::sample_agent("a-failed", AgentCli::Omp, 5002);
+    let mut failed = hypersession_core::test_support::sample_agent("a-failed", AgentCli::Omp, 5002);
     failed.status = AgentStatus::Failed;
     failed.attention_since = Some(failed_since.into());
     failed.updated_at = failed_since.into();
     failed.proc_start_time = Some(5222);
 
-    let mut needs_input = support::sample_agent("a-needs-input", AgentCli::Agy, 5003);
+    let mut needs_input = hypersession_core::test_support::sample_agent("a-needs-input", AgentCli::Agy, 5003);
     needs_input.status = AgentStatus::NeedsInput;
     needs_input.attention_since = Some(needs_input_since.into());
     needs_input.updated_at = needs_input_since.into();
     needs_input.proc_start_time = Some(5333);
 
-    let mut idle = support::sample_agent("a-idle", AgentCli::Omp, 5004);
+    let mut idle = hypersession_core::test_support::sample_agent("a-idle", AgentCli::Omp, 5004);
     idle.status = AgentStatus::Idle;
     idle.attention_since = Some("2026-12-25T10:03:00Z".into());
     idle.updated_at = "2026-12-25T10:03:00Z".into();
@@ -957,7 +950,7 @@ async fn registered_event_promotes_spawned_wrapper_pid_by_kitty_window_without_d
         backend.clone(),
     ));
 
-    let mut spawned = support::sample_agent("agy-milou", AgentCli::Agy, 5100);
+    let mut spawned = hypersession_core::test_support::sample_agent("agy-milou", AgentCli::Agy, 5100);
     spawned.name = "Milou".into();
     spawned.adopted = false;
     spawned.proc_start_time = Some(1111);
@@ -1085,7 +1078,7 @@ async fn reconcile_promotes_wrapper_pid_by_kitty_window_and_skips_stale_dead_ver
         backend.clone(),
     ));
 
-    let mut spawned = support::sample_agent("agy-dumbo", AgentCli::Agy, 5200);
+    let mut spawned = hypersession_core::test_support::sample_agent("agy-dumbo", AgentCli::Agy, 5200);
     spawned.name = "Dumbo".into();
     spawned.adopted = false;
     spawned.proc_start_time = Some(1111);
@@ -1206,7 +1199,7 @@ async fn archive_agent_marks_archived_before_closing_and_ignores_sighup_shutdown
         })
     }));
 
-    let mut wrapper = support::sample_agent("agy-jack", AgentCli::Agy, 6000);
+    let mut wrapper = hypersession_core::test_support::sample_agent("agy-jack", AgentCli::Agy, 6000);
     wrapper.name = "Jack".into();
     wrapper.kitty_socket = Some("unix:/tmp/k1".into());
     wrapper.kitty_window_id = Some(60);
@@ -1214,7 +1207,7 @@ async fn archive_agent_marks_archived_before_closing_and_ignores_sighup_shutdown
     store.upsert_agent(&wrapper).unwrap();
 
     // Simulate a pre-existing duplicate sibling row from an older DB on the same Kitty window.
-    let mut sibling = support::sample_agent("agy-jack-dup", AgentCli::Agy, 6099);
+    let mut sibling = hypersession_core::test_support::sample_agent("agy-jack-dup", AgentCli::Agy, 6099);
     sibling.adopted = true;
     sibling.kitty_socket = Some("unix:/tmp/k1".into());
     sibling.kitty_window_id = Some(60);
@@ -1256,7 +1249,7 @@ async fn reconcile_does_not_overwrite_concurrently_archived_agent_to_interrupted
     *backend.reconcile_release.lock().unwrap() = Some(release.clone());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
 
-    let mut dobby = support::sample_agent("agy-dobby", AgentCli::Agy, 7000);
+    let mut dobby = hypersession_core::test_support::sample_agent("agy-dobby", AgentCli::Agy, 7000);
     dobby.name = "Dobby".into();
     dobby.kitty_socket = Some("unix:/tmp/k1".into());
     dobby.kitty_window_id = Some(70);
@@ -1300,7 +1293,7 @@ async fn fresh_agy_in_same_kitty_window_after_clean_exit_is_adopted() {
         backend.clone(),
     ));
 
-    let mut old = support::sample_agent("agy-old", AgentCli::Agy, 8001);
+    let mut old = hypersession_core::test_support::sample_agent("agy-old", AgentCli::Agy, 8001);
     old.proc_start_time = Some(1001);
     old.kitty_socket = Some("unix:/tmp/k1".into());
     old.kitty_window_id = Some(81);
@@ -1398,13 +1391,13 @@ async fn archive_agent_on_already_archived_row_is_noop_and_preserves_live_siblin
         backend.clone(),
     ));
 
-    let mut archived = support::sample_agent("agy-old", AgentCli::Agy, 8101);
+    let mut archived = hypersession_core::test_support::sample_agent("agy-old", AgentCli::Agy, 8101);
     archived.kitty_socket = Some("unix:/tmp/k1".into());
     archived.kitty_window_id = Some(82);
     archived.status = AgentStatus::Archived;
     store.upsert_agent(&archived).unwrap();
 
-    let mut live_sibling = support::sample_agent("agy-new", AgentCli::Agy, 8102);
+    let mut live_sibling = hypersession_core::test_support::sample_agent("agy-new", AgentCli::Agy, 8102);
     live_sibling.kitty_socket = Some("unix:/tmp/k1".into());
     live_sibling.kitty_window_id = Some(82);
     live_sibling.status = AgentStatus::Running;
@@ -1455,7 +1448,7 @@ async fn reconcile_does_not_reattach_concurrently_archived_interrupted_agent() {
     *backend.reconcile_release.lock().unwrap() = Some(release.clone());
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
 
-    let mut interrupted = support::sample_agent("agy-int", AgentCli::Agy, 8201);
+    let mut interrupted = hypersession_core::test_support::sample_agent("agy-int", AgentCli::Agy, 8201);
     interrupted.session_id = Some("sess-int".into());
     interrupted.status = AgentStatus::Interrupted;
     store.upsert_agent(&interrupted).unwrap();

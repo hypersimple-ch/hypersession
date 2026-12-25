@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use hypersession_core::{AppConfig, Store};
 use hypersession_daemon::DaemonRuntime;
+use hypersession_terminal::test_support::FakeAgentBackend;
 
 fn init_real_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
@@ -47,7 +48,11 @@ fn runtime_reads_project_roots_live_from_sqlite() {
     let store = Arc::new(Store::open(&db).unwrap());
     store.save_settings(&cfg).unwrap();
 
-    let runtime = DaemonRuntime::new(&cfg, store.clone());
+    let runtime = DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        Arc::new(FakeAgentBackend::default()),
+    );
 
     let initial = runtime.list_projects(None).unwrap();
     assert_eq!(initial.len(), 1);
@@ -137,7 +142,11 @@ async fn runtime_apply_settings_config_updates_summarizer_live_and_notifies() {
     let sock = dir.path().join("daemon.sock");
     let mut cfg = AppConfig::defaults(db.clone(), sock);
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = DaemonRuntime::new(&cfg, store);
+    let runtime = DaemonRuntime::with_backend(
+        &cfg,
+        store,
+        Arc::new(FakeAgentBackend::default()),
+    );
     let rev_rx = runtime.subscribe();
 
     cfg.summarizer_api_url = format!("http://{addr}/v1/chat/completions");
@@ -235,7 +244,11 @@ async fn runtime_status_exposes_live_summarizer_state_and_notifies() {
     let sock = dir.path().join("daemon.sock");
     let mut cfg = AppConfig::defaults(db.clone(), sock);
     let store = Arc::new(Store::open(&db).unwrap());
-    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store,
+        Arc::new(FakeAgentBackend::default()),
+    ));
     let mut rev_rx = runtime.subscribe();
 
     assert_eq!(runtime.status().summarizer_state, SummarizerState::Down);

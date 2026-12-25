@@ -20,7 +20,8 @@ use hypersession_orchestrator::{
 };
 use hypersession_terminal::{
     AgentBackend, DiscoveryPaths, HookEnv, InstallOptions, KittyAgentBackend, KittyOmpTransport,
-    RunAgentEnv, TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook, install, run_agent,
+    RunAgentEnv, TuiFocusController, TuiWindowTarget, apply_tui_focus_shortcut, handle_agy_hook,
+    install, run_agent,
 };
 use hypersession_tools::builtin_tool_registry;
 use hypersession_tui::run_tui;
@@ -342,13 +343,15 @@ async fn run_daemon(db_path: PathBuf, socket_path: PathBuf, headless: bool) -> R
         &process_env,
     )
     .context("failed to bootstrap configuration from SQLite")?;
+    let transport = Arc::new(KittyOmpTransport::new());
     let backend: Arc<dyn AgentBackend> = Arc::new(KittyAgentBackend::new(
-        Arc::new(KittyOmpTransport::new()),
+        transport.clone(),
         DiscoveryPaths::default_paths(),
     ));
     let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
     if !headless {
         runtime.set_tui_window(Some(TuiWindowTarget::from_env()));
+        runtime.set_tui_focus_controller(Some(Arc::new(TuiFocusController::new(transport))));
         runtime.set_shortcut_sync(Arc::new(|shortcut| {
             apply_tui_focus_shortcut(shortcut, None)
                 .map(|_| ())

@@ -1,6 +1,6 @@
 use hypersession_core::{
-    Agent, AgentStatus, AttentionItem, OrchestratorMessage, OrchestratorRole, Store, StoreError,
-    ToolSpec, TurnSummarizer, cmp_agents_by_attention_priority, resolve_recent_project_names,
+    Agent, AgentStatus, OrchestratorMessage, OrchestratorRole, Store, StoreError, ToolSpec,
+    TurnSummarizer, cmp_agents_by_attention_priority, resolve_recent_project_names,
 };
 use hypersession_voice::SessionConfig;
 
@@ -17,9 +17,6 @@ pub const COMPACT_MIN_UNCOMPACTED_CHARS: usize = 2_000;
 pub struct PromptContext {
     pub agents: Vec<Agent>,
     pub focused_agent_id: Option<String>,
-    /// Retained for `PromptProfile` trait compatibility; `UltraBriefBilingualProfile`
-    /// derives attention priority directly from `agents` rather than reading this field.
-    pub attention_queue: Vec<AttentionItem>,
     pub history_summary: Option<String>,
     pub history_text: Option<String>,
     pub resumed_from_sleep: bool,
@@ -150,36 +147,9 @@ Match the user's spoken language (French or English)."
                 .map(|s| format!(" (needs: {s})"))
                 .unwrap_or_default();
             let pending = if w.status == AgentStatus::NeedsInput {
-                w.pending_question.as_ref().map(|q| {
-                    if q.is_multi_question() {
-                        format!(
-                            " [questions ({}/{}):\n{}\n]",
-                            q.current_index + 1,
-                            q.total_questions(),
-                            q.format_remaining_for_context()
-                        )
-                    } else if q.options.is_empty() {
-                        let multi = if q.multi_select { " [multi-select]" } else { "" };
-                        format!(" [question: {}{multi}]", q.question)
-                    } else {
-                        let item = q.current_item();
-                        let opts = match &item {
-                            Some(it) => (0..it.options.len())
-                                .map(|i| hypersession_core::PendingQuestion::format_option_label(it, i))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            None => q
-                                .options
-                                .iter()
-                                .enumerate()
-                                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        };
-                        let multi = if q.multi_select { " [multi-select]" } else { "" };
-                        format!(" [question: {}{multi} | options: {opts}]", q.question)
-                    }
-                })
+                w.pending_question
+                    .as_ref()
+                    .map(|q| format!(" {}", q.format_prompt_tag()))
             } else {
                 None
             }
@@ -248,31 +218,9 @@ pub fn format_conversation_history(
     messages: &[OrchestratorMessage],
     char_budget: usize,
 ) -> Option<String> {
-    format_conversation_history_with_agents(messages, char_budget, &[])
-}
-
-/// Formats SQLite `OrchestratorMessage` history entries (oldest to newest),
-/// filtering out stale per-Agent `[CONTEXT_SYNC]` lines when the `Active Agents`
-/// snapshot already renders that Agent's latest non-empty summary.
-pub fn format_conversation_history_with_agents(
-    messages: &[OrchestratorMessage],
-    char_budget: usize,
-    agents: &[Agent],
-) -> Option<String> {
     if messages.is_empty() || char_budget == 0 {
         return None;
     }
-
-    let agents_with_summary: std::collections::HashSet<&str> = agents
-        .iter()
-        .filter(|w| {
-            w.status != AgentStatus::Archived
-                && w.last_summary
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
-        .map(|w| w.name.as_str())
-        .collect();
 
     let slice_start = messages.len().saturating_sub(MAX_HISTORY_ENTRIES);
     let mut formatted_reversed = Vec::new();
@@ -281,11 +229,6 @@ pub fn format_conversation_history_with_agents(
     for msg in messages[slice_start..].iter().rev() {
         let text = sanitize_history_text(&msg.text, MAX_HISTORY_ENTRY_CHARS);
         if text.is_empty() {
-            continue;
-        }
-        if msg.role == OrchestratorRole::System
-            && is_superseded_silent_context_sync(&text, &agents_with_summary)
-        {
             continue;
         }
         let label = match msg.role {
@@ -311,20 +254,13 @@ pub fn format_conversation_history_with_agents(
     Some(formatted_reversed.join("\n"))
 }
 
-fn is_superseded_silent_context_sync(
-    text: &str,
-    agents_with_summary: &std::collections::HashSet<&str>,
-) -> bool {
-    if agents_with_summary.is_empty() {
-        return false;
-    }
-    let Some(rest) = text.strip_prefix("[CONTEXT_SYNC] ") else {
-        return false;
-    };
-    let Some((agent_name, _)) = rest.split_once(" completed in focused window:") else {
-        return false;
-    };
-    agents_with_summary.contains(agent_name.trim())
+/// Kept for API compatibility; delegates directly to [`format_conversation_history`].
+pub fn format_conversation_history_with_agents(
+    messages: &[OrchestratorMessage],
+    char_budget: usize,
+    _agents: &[Agent],
+) -> Option<String> {
+    format_conversation_history(messages, char_budget)
 }
 
 fn sanitize_history_text(raw: &str, max_chars: usize) -> String {
@@ -383,7 +319,6 @@ pub fn build_session_config(
 ) -> SessionConfig {
     let agents = store.list_agents(false).unwrap_or_default();
     let focused_agent_id = store.get_focus().unwrap_or(None);
-    let attention_queue = Vec::new();
     let (history_summary, cursor) = match store.get_orchestrator_history_summary().unwrap_or(None) {
         Some((summary, cursor)) => (Some(summary), Some(cursor)),
         None => (None, None),
@@ -391,8 +326,7 @@ pub fn build_session_config(
     let messages = store
         .list_orchestrator_messages_since(cursor.as_deref(), MAX_HISTORY_ENTRIES)
         .unwrap_or_default();
-    let history_text =
-        format_conversation_history_with_agents(&messages, DEFAULT_HISTORY_CHAR_BUDGET, &agents);
+    let history_text = format_conversation_history(&messages, DEFAULT_HISTORY_CHAR_BUDGET);
     let recent_projects = store
         .list_recent_project_paths(None)
         .map(|paths| resolve_recent_project_names(&paths, MAX_RECENT_PROJECTS))
@@ -401,7 +335,6 @@ pub fn build_session_config(
     let ctx = PromptContext {
         agents,
         focused_agent_id,
-        attention_queue,
         history_summary,
         history_text,
         resumed_from_sleep,
