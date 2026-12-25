@@ -20,6 +20,7 @@ pub struct KittyOmpTransport {
     command_timeout: Duration,
     ipc_timeout: Duration,
     ipc_socket_dir: Option<PathBuf>,
+    shell_override: Option<Option<String>>,
 }
 
 impl Default for KittyOmpTransport {
@@ -35,6 +36,7 @@ impl KittyOmpTransport {
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             ipc_timeout: DEFAULT_IPC_TIMEOUT,
             ipc_socket_dir: None,
+            shell_override: None,
         }
     }
 
@@ -51,6 +53,11 @@ impl KittyOmpTransport {
 
     pub fn with_ipc_socket_dir(mut self, dir: PathBuf) -> Self {
         self.ipc_socket_dir = Some(dir);
+        self
+    }
+
+    pub fn with_shell(mut self, shell: Option<String>) -> Self {
+        self.shell_override = Some(shell);
         self
     }
 
@@ -261,6 +268,40 @@ pub fn format_send_text_payload(text: &str, bracketed_paste: bool) -> Vec<u8> {
     }
 }
 
+/// Wraps `cmd` in an interactive shell invocation for supported shells (`zsh`, `bash`, `fish`)
+/// so spawned agents inherit shell-initialized tools (`nvm`, `pnpm`, `deno`, `nix`, etc.)
+/// and exported variables instead of Kitty's bare desktop-session environment.
+pub fn wrap_command_in_interactive_shell(cmd: &[String], shell: Option<&str>) -> Vec<String> {
+    if cmd.is_empty() {
+        return Vec::new();
+    }
+    let Some(shell_path) = shell.map(str::trim).filter(|s| !s.is_empty()) else {
+        return cmd.to_vec();
+    };
+    let shell_name = Path::new(shell_path).file_name().and_then(|n| n.to_str());
+    match shell_name {
+        Some("zsh") | Some("bash") => {
+            let mut wrapped = Vec::with_capacity(cmd.len() + 4);
+            wrapped.push(shell_path.to_string());
+            wrapped.push("-ic".to_string());
+            wrapped.push("exec -- \"$@\"".to_string());
+            wrapped.push("_".to_string());
+            wrapped.extend(cmd.iter().cloned());
+            wrapped
+        }
+        Some("fish") => {
+            let mut wrapped = Vec::with_capacity(cmd.len() + 4);
+            wrapped.push(shell_path.to_string());
+            wrapped.push("-ic".to_string());
+            wrapped.push("exec $argv".to_string());
+            wrapped.push("--".to_string());
+            wrapped.extend(cmd.iter().cloned());
+            wrapped
+        }
+        _ => cmd.to_vec(),
+    }
+}
+
 #[async_trait::async_trait]
 impl TerminalTransport for KittyOmpTransport {
     async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> {
@@ -374,7 +415,22 @@ impl TerminalTransport for KittyOmpTransport {
             args.push("--tab-title".to_string());
             args.push(t.to_string());
         }
-        args.extend(cmd.iter().cloned());
+        let shell = match &self.shell_override {
+            Some(override_shell) => override_shell.clone(),
+            None => std::env::var("SHELL").ok(),
+        };
+        let effective_cmd = wrap_command_in_interactive_shell(cmd, shell.as_deref());
+        if effective_cmd == cmd
+            && let Ok(path) = std::env::var("PATH")
+            && !path.is_empty()
+        {
+            args.push("--env".to_string());
+            args.push(format!("PATH={path}"));
+        }
+        if !effective_cmd.is_empty() {
+            args.push("--".to_string());
+            args.extend(effective_cmd);
+        }
         let stdout = self.run_kitty(socket, &args, None, None).await?;
         let trimmed = stdout.trim();
         trimmed.parse::<u64>().map_err(|err| {

@@ -6,6 +6,7 @@ use hypersession_core::DispatchMode;
 use hypersession_terminal::{
     KittyOmpTransport, OmpIpcRequest, OmpIpcResponse, TerminalTransport, TransportError,
     discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,
+    wrap_command_in_interactive_shell,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -738,4 +739,136 @@ process.exit(0);
             assert_eq!(marker_count, 0, "mode {mode} expected 0 markers: {parsed}");
         }
     }
+}
+
+#[test]
+fn wrap_command_in_interactive_shell_supports_zsh_bash_fish_and_fallbacks() {
+    let cmd = vec![
+        "/home/user/.local/bin/hypersession".to_string(),
+        "run-agent".to_string(),
+        "--cli".to_string(),
+        "agy".to_string(),
+        "--".to_string(),
+        "agy".to_string(),
+    ];
+
+    for shell in ["/usr/bin/zsh", "/bin/bash"] {
+        assert_eq!(
+            wrap_command_in_interactive_shell(&cmd, Some(shell)),
+            vec![
+                shell.to_string(),
+                "-ic".to_string(),
+                "exec -- \"$@\"".to_string(),
+                "_".to_string(),
+                cmd[0].clone(),
+                cmd[1].clone(),
+                cmd[2].clone(),
+                cmd[3].clone(),
+                cmd[4].clone(),
+                cmd[5].clone(),
+            ]
+        );
+    }
+
+    assert_eq!(
+        wrap_command_in_interactive_shell(&cmd, Some("/usr/bin/fish")),
+        vec![
+            "/usr/bin/fish".to_string(),
+            "-ic".to_string(),
+            "exec $argv".to_string(),
+            "--".to_string(),
+            cmd[0].clone(),
+            cmd[1].clone(),
+            cmd[2].clone(),
+            cmd[3].clone(),
+            cmd[4].clone(),
+            cmd[5].clone(),
+        ]
+    );
+
+    assert_eq!(wrap_command_in_interactive_shell(&cmd, None), cmd);
+    assert_eq!(wrap_command_in_interactive_shell(&cmd, Some("")), cmd);
+    assert_eq!(wrap_command_in_interactive_shell(&cmd, Some("/bin/sh")), cmd);
+    assert!(wrap_command_in_interactive_shell(&[], Some("/usr/bin/zsh")).is_empty());
+}
+
+#[tokio::test]
+async fn launch_tab_wraps_supported_shell_and_falls_back_to_env_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_path = dir.path().join("launch_args.txt");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+echo "99"
+"#,
+        args = args_path.display(),
+    );
+    let fake_kitty = write_executable_script(dir.path(), "fake-kitty-launch", &script);
+
+    let cmd = vec![
+        "hypersession".to_string(),
+        "run-agent".to_string(),
+        "--cli".to_string(),
+        "agy".to_string(),
+        "--".to_string(),
+        "agy".to_string(),
+    ];
+
+    // Supported shell: wraps via interactive shell and does not pass --env.
+    let zsh_transport = KittyOmpTransport::new()
+        .with_kitty_bin(fake_kitty.clone())
+        .with_shell(Some("/usr/bin/zsh".to_string()));
+    let wid = zsh_transport
+        .launch_tab("unix:/tmp/ok", dir.path(), Some("demo"), &cmd)
+        .await
+        .unwrap();
+    assert_eq!(wid, 99);
+    let zsh_args: Vec<String> = std::fs::read_to_string(&args_path)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !zsh_args.iter().any(|a| a == "--env"),
+        "did not expect --env when shell wraps command: {zsh_args:?}"
+    );
+    let sep = zsh_args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        &zsh_args[sep + 1..],
+        &[
+            "/usr/bin/zsh",
+            "-ic",
+            "exec -- \"$@\"",
+            "_",
+            "hypersession",
+            "run-agent",
+            "--cli",
+            "agy",
+            "--",
+            "agy",
+        ]
+    );
+
+    // Unsupported shell (or None): forwards --env PATH=... when set, then -- and raw cmd.
+    let sh_transport = KittyOmpTransport::new()
+        .with_kitty_bin(fake_kitty)
+        .with_shell(Some("/bin/sh".to_string()));
+    let wid = sh_transport
+        .launch_tab("unix:/tmp/ok", dir.path(), Some("demo"), &cmd)
+        .await
+        .unwrap();
+    assert_eq!(wid, 99);
+    let sh_args: Vec<String> = std::fs::read_to_string(&args_path)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if let Ok(path) = std::env::var("PATH")
+        && !path.is_empty()
+    {
+        let env_idx = sh_args.iter().position(|a| a == "--env").unwrap();
+        assert_eq!(sh_args[env_idx + 1], format!("PATH={path}"));
+    }
+    let sep = sh_args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(&sh_args[sep + 1..], cmd.as_slice());
 }

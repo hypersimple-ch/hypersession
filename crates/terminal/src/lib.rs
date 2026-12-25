@@ -51,6 +51,7 @@ pub use installer::{
 };
 pub use kitty::{
     KittyOmpTransport, discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,
+    wrap_command_in_interactive_shell,
 };
 pub use proc::{
     ProcError, ProcStat, is_pid_alive_with_start_time, parse_proc_stat, read_proc_stat,
