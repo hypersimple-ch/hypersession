@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
-    OrchestratorRole, RuntimeFrontend, StreamingMessage, ToolSummary, VoiceProvider, VoiceState,
-    Agent, AgentCli, AgentStatus,
+    OrchestratorRole, RuntimeFrontend, StreamingMessage, SummarizerState, ToolSummary,
+    VoiceProvider, VoiceState, Agent, AgentCli, AgentStatus,
 };
 use tokio::sync::watch;
 
@@ -79,6 +79,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             muted: false,
             ptt_active: false,
             aec_enabled: true,
+            summarizer_state: SummarizerState::Up,
             focused_agent_id: Some("w-1".into()),
             agent_count: 1,
             attention_count: 1,

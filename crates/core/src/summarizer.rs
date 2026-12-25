@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::AttentionReason;
+use crate::{AttentionReason, SummarizerState};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Agent turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Agent names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
@@ -97,10 +98,130 @@ struct SummarizerRuntimeConfig {
     model: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SummarizerTrackerInner {
+    has_api_key: bool,
+    in_flight: usize,
+    last_failed: bool,
+}
+
+fn compute_summarizer_state(inner: &SummarizerTrackerInner) -> SummarizerState {
+    if inner.in_flight > 0 {
+        SummarizerState::Working
+    } else if !inner.has_api_key {
+        SummarizerState::Down
+    } else if inner.last_failed {
+        SummarizerState::Error
+    } else {
+        SummarizerState::Up
+    }
+}
+
+struct SummarizerStatusTracker {
+    inner: Mutex<SummarizerTrackerInner>,
+    state_tx: watch::Sender<SummarizerState>,
+}
+
+impl SummarizerStatusTracker {
+    fn new(has_api_key: bool) -> Self {
+        let inner = SummarizerTrackerInner {
+            has_api_key,
+            in_flight: 0,
+            last_failed: false,
+        };
+        let initial = compute_summarizer_state(&inner);
+        let (state_tx, _) = watch::channel(initial);
+        Self {
+            inner: Mutex::new(inner),
+            state_tx,
+        }
+    }
+
+    fn publish(&self, next: SummarizerState) {
+        self.state_tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn set_has_api_key(&self, has_api_key: bool) {
+        let next = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.has_api_key = has_api_key;
+            inner.last_failed = false;
+            compute_summarizer_state(&inner)
+        };
+        self.publish(next);
+    }
+
+    fn begin_request(self: &Arc<Self>) -> InFlightGuard {
+        let next = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.in_flight = inner.in_flight.saturating_add(1);
+            compute_summarizer_state(&inner)
+        };
+        self.publish(next);
+        InFlightGuard {
+            tracker: Arc::clone(self),
+            finished: false,
+        }
+    }
+}
+
+struct InFlightGuard {
+    tracker: Arc<SummarizerStatusTracker>,
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, succeeded: bool) {
+        self.finished = true;
+        let next = {
+            let mut inner = self
+                .tracker
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+            inner.last_failed = !succeeded;
+            compute_summarizer_state(&inner)
+        };
+        self.tracker.publish(next);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let next = {
+                let mut inner = self
+                    .tracker
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inner.in_flight = inner.in_flight.saturating_sub(1);
+                compute_summarizer_state(&inner)
+            };
+            self.tracker.publish(next);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TurnSummarizer {
     client: Client,
     config: Arc<RwLock<SummarizerRuntimeConfig>>,
+    tracker: Arc<SummarizerStatusTracker>,
 }
 
 impl TurnSummarizer {
@@ -109,14 +230,25 @@ impl TurnSummarizer {
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .unwrap_or_else(|_| Client::new());
+        let normalized_key = normalize_api_key(api_key);
+        let tracker = Arc::new(SummarizerStatusTracker::new(normalized_key.is_some()));
         Self {
             client,
             config: Arc::new(RwLock::new(SummarizerRuntimeConfig {
                 api_url,
-                api_key: normalize_api_key(api_key),
+                api_key: normalized_key,
                 model,
             })),
+            tracker,
         }
+    }
+
+    pub fn state(&self) -> SummarizerState {
+        *self.tracker.state_tx.borrow()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<SummarizerState> {
+        self.tracker.state_tx.subscribe()
     }
 
     pub fn from_config(config: &crate::AppConfig) -> Self {
@@ -151,13 +283,18 @@ impl TurnSummarizer {
     }
 
     fn store_runtime_config(&self, api_url: String, api_key: Option<String>, model: String) {
-        let mut guard = self
-            .config
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.api_url = api_url;
-        guard.api_key = normalize_api_key(api_key);
-        guard.model = model;
+        let normalized_key = normalize_api_key(api_key);
+        let has_key = normalized_key.is_some();
+        {
+            let mut guard = self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.api_url = api_url;
+            guard.api_key = normalized_key;
+            guard.model = model;
+        }
+        self.tracker.set_has_api_key(has_key);
     }
 
     fn snapshot_config(&self) -> SummarizerRuntimeConfig {
@@ -181,9 +318,16 @@ impl TurnSummarizer {
             return deterministic_fallback_summary(input);
         }
 
+        let guard = self.tracker.begin_request();
         match self.call_api(&cfg, input).await {
-            Ok(res) => res,
-            Err(_) => deterministic_fallback_summary(input),
+            Ok(res) => {
+                guard.finish(true);
+                res
+            }
+            Err(_) => {
+                guard.finish(false);
+                deterministic_fallback_summary(input)
+            }
         }
     }
 
@@ -302,54 +446,43 @@ impl TurnSummarizer {
             );
         }
 
-        match self.call_compact_api(&cfg, previous_summary, messages).await {
-            Ok(summary) if !summary.is_empty() => summary,
-            _ => deterministic_compact_history(
+        let Some(user_prompt) = build_compact_history_user_prompt(previous_summary, messages)
+        else {
+            return deterministic_compact_history(
                 previous_summary,
                 messages,
                 MAX_COMPACTED_HISTORY_CHARS,
-            ),
+            );
+        };
+
+        let guard = self.tracker.begin_request();
+        match self.call_compact_api(&cfg, &user_prompt).await {
+            Ok(summary) if !summary.is_empty() => {
+                guard.finish(true);
+                summary
+            }
+            _ => {
+                guard.finish(false);
+                deterministic_compact_history(
+                    previous_summary,
+                    messages,
+                    MAX_COMPACTED_HISTORY_CHARS,
+                )
+            }
         }
     }
 
     async fn call_compact_api(
         &self,
         cfg: &SummarizerRuntimeConfig,
-        previous_summary: Option<&str>,
-        messages: &[crate::OrchestratorMessage],
+        user_prompt: &str,
     ) -> Result<String, ()> {
-        let mut user_parts = Vec::new();
-        if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
-            user_parts.push(format!("Previous summary:\n{prev}"));
-        }
-        let lines: Vec<String> = messages
-            .iter()
-            .filter_map(|m| {
-                let text = compact_text(&m.text, 240);
-                if text.is_empty() {
-                    None
-                } else {
-                    let label = match m.role {
-                        crate::OrchestratorRole::User => "User",
-                        crate::OrchestratorRole::Assistant => "Orchestrator",
-                        crate::OrchestratorRole::Tool => "Tool",
-                        crate::OrchestratorRole::System => "Context",
-                    };
-                    Some(format!("[{label}] {text}"))
-                }
-            })
-            .collect();
-        if lines.is_empty() {
-            return Err(());
-        }
-        user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
-
         let body = json!({
             "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": HISTORY_COMPACTION_SYSTEM_PROMPT },
-                { "role": "user", "content": user_parts.join("\n\n") }
+                { "role": "user", "content": user_prompt }
             ]
         });
 
@@ -368,9 +501,16 @@ impl TurnSummarizer {
             return fallback;
         }
 
+        let guard = self.tracker.begin_request();
         match self.call_refine_prompt_api(&cfg, input).await {
-            Ok(refined) if !refined.is_empty() => refined,
-            _ => fallback,
+            Ok(refined) if !refined.is_empty() => {
+                guard.finish(true);
+                refined
+            }
+            _ => {
+                guard.finish(false);
+                fallback
+            }
         }
     }
 
@@ -391,6 +531,38 @@ impl TurnSummarizer {
 
         self.post_chat_completion_text(cfg, &body).await
     }
+}
+
+fn build_compact_history_user_prompt(
+    previous_summary: Option<&str>,
+    messages: &[crate::OrchestratorMessage],
+) -> Option<String> {
+    let mut user_parts = Vec::new();
+    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        user_parts.push(format!("Previous summary:\n{prev}"));
+    }
+    let lines: Vec<String> = messages
+        .iter()
+        .filter_map(|m| {
+            let text = compact_text(&m.text, 240);
+            if text.is_empty() {
+                None
+            } else {
+                let label = match m.role {
+                    crate::OrchestratorRole::User => "User",
+                    crate::OrchestratorRole::Assistant => "Orchestrator",
+                    crate::OrchestratorRole::Tool => "Tool",
+                    crate::OrchestratorRole::System => "Context",
+                };
+                Some(format!("[{label}] {text}"))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
+    Some(user_parts.join("\n\n"))
 }
 
 fn build_prompt_refinement_user_prompt(input: &PromptRefinementInput) -> Result<String, ()> {

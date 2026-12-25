@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AppConfig, CtlRequest, CtlResponse, DaemonStatus, DispatchMode, PendingQuestion,
-    QuestionOption, TurnSource, VoiceProvider, VoiceState, AgentCli, AgentEvent, default_db_path,
+    QuestionOption, SummarizerState, TurnSource, VoiceProvider, VoiceState, AgentCli, AgentEvent,
+    default_db_path,
 };
 
 #[test]
@@ -51,6 +52,7 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
             muted: true,
             ptt_active: false,
             aec_enabled: true,
+            summarizer_state: SummarizerState::Up,
             focused_agent_id: Some("w-1".into()),
             agent_count: 2,
             attention_count: 1,
@@ -72,6 +74,33 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
         serde_json::to_string(&TurnSource::Keyboard).unwrap(),
         "\"keyboard\""
     );
+    for (state, expected) in [
+        (SummarizerState::Up, "\"up\""),
+        (SummarizerState::Working, "\"working\""),
+        (SummarizerState::Down, "\"down\""),
+        (SummarizerState::Error, "\"error\""),
+    ] {
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(json, expected);
+        assert_eq!(serde_json::from_str::<SummarizerState>(&json).unwrap(), state);
+    }
+
+    // Legacy DaemonStatus payloads omitting summarizer_state default to Down.
+    let legacy_status_json = r#"{
+        "pid": 123,
+        "socket_path": "/tmp/hs.sock",
+        "voice_state": "standby",
+        "voice_enabled": true,
+        "provider": "openai",
+        "muted": false,
+        "ptt_active": false,
+        "aec_enabled": true,
+        "focused_agent_id": null,
+        "agent_count": 0,
+        "attention_count": 0
+    }"#;
+    let legacy_status: DaemonStatus = serde_json::from_str(legacy_status_json).unwrap();
+    assert_eq!(legacy_status.summarizer_state, SummarizerState::Down);
 }
 
 #[test]
