@@ -229,7 +229,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
     });
 
     let frontend = FakeFrontend::new(snap);
-    let backend = TestBackend::new(100, 30);
+    let backend = TestBackend::new(120, 30);
     let mut terminal = Terminal::new(backend).unwrap();
 
     terminal
@@ -454,7 +454,7 @@ async fn tui_supports_quick_spawn_modal_space_ptt_and_voice_toggle() {
 #[test]
 fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
     let mut snap = empty_snapshot(VoiceProvider::Elevenlabs);
-    for i in 1..=20 {
+    for i in 1..=35 {
         snap.messages.push(OrchestratorMessage {
             id: format!("m-{i}"),
             role: OrchestratorRole::Assistant,
@@ -476,7 +476,7 @@ fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
         .unwrap();
     let bottom = buffer_text(&terminal);
     assert!(
-        bottom.contains("LOG_LINE_20"),
+        bottom.contains("LOG_LINE_35"),
         "expected newest line at bottom:\n{bottom}"
     );
     assert!(
@@ -502,7 +502,7 @@ fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
     );
 
     for _ in 0..10 {
-        state.scroll_log_up(20, 6);
+        state.scroll_log_up(35, 10);
     }
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
@@ -513,19 +513,19 @@ fn tui_orchestrator_log_defaults_to_bottom_and_scrolls_with_keys() {
         "expected earliest line after scrolling up:\n{top}"
     );
     assert!(
-        !top.contains("LOG_LINE_20"),
+        !top.contains("LOG_LINE_35"),
         "expected newest line out of view when scrolled to top:\n{top}"
     );
 
     for _ in 0..10 {
-        state.scroll_log_down(20, 6);
+        state.scroll_log_down(35, 10);
     }
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
     let bottom_again = buffer_text(&terminal);
     assert!(
-        bottom_again.contains("LOG_LINE_20"),
+        bottom_again.contains("LOG_LINE_35"),
         "expected newest line after scrolling back down:\n{bottom_again}"
     );
 }
@@ -606,11 +606,21 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention
         .draw(|frame| render_snapshot_with_state(frame, &initial_snap, &state))
         .unwrap();
     let initial = buffer_text(&terminal);
-    assert!(initial.contains("api-refactor (running) [feat/api]"), "{initial}");
-    assert!(initial.contains("ui-polish (running) [fix/theme]"), "{initial}");
-    assert!(initial.contains("* api-refactor"), "{initial}");
+    assert!(initial.contains("🚀"), "missing running emoji:\n{initial}");
+    assert!(initial.contains("★ api-refactor"), "{initial}");
+    assert!(initial.contains("[feat/api]"), "{initial}");
+    assert!(initial.contains("ui-polish"), "{initial}");
+    assert!(initial.contains("[fix/theme]"), "{initial}");
     assert!(!initial.contains("[omp]"), "should not show [omp] prefix:\n{initial}");
     assert!(!initial.contains("[agy]"), "should not show [agy] prefix:\n{initial}");
+
+    let agents_header_row = find_row_of(&terminal, "Agents (2)").expect("Agents header");
+    let (api_x, api_y) = find_text_cell_origin_below(&terminal, "api-refactor", agents_header_row)
+        .expect("api-refactor cell");
+    let (ui_x, ui_y) = find_text_cell_origin_below(&terminal, "ui-polish", agents_header_row)
+        .expect("ui-polish cell");
+    assert_eq!(api_y, ui_y, "expected 2 cards on the same row:\n{initial}");
+    assert!(api_x < ui_x, "expected api-refactor left of ui-polish:\n{initial}");
 
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
@@ -626,6 +636,22 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention
     );
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+        KeyAction::SelectNextAgent
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        KeyAction::SelectPrevAgent
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        KeyAction::SelectNextAgent
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)),
+        KeyAction::SelectPrevAgent
+    );
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
         KeyAction::SelectNextAgent
     );
     state.move_down(initial_snap.agents.len());
@@ -655,7 +681,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention
         .draw(|frame| render_snapshot_with_state(frame, &after, &state))
         .unwrap();
     let rendered_after = buffer_text(&terminal);
-    assert!(rendered_after.contains("* ui-polish"), "{rendered_after}");
+    assert!(rendered_after.contains("★ ui-polish"), "{rendered_after}");
     assert!(
         !rendered_after.contains("Attention Queue"),
         "unexpected separate Attention Queue pane:\n{rendered_after}"
@@ -670,7 +696,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention
 fn tui_renders_live_streaming_user_and_assistant_messages_until_finalized() {
     let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
     let mut rev_rx = frontend.subscribe();
-    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(130, 24)).unwrap();
 
     let _ = rev_rx.borrow_and_update();
     frontend.update(|snap| {
@@ -1441,33 +1467,24 @@ fn tui_agents_pane_shows_session_name_hides_cli_and_dims_branch() {
 
     assert!(!text.contains("[agy]"), "unexpected [agy] prefix:\n{text}");
     assert!(!text.contains("[omp]"), "unexpected [omp] prefix:\n{text}");
-    assert!(
-        text.contains("Milou (running) · Improve TUI [feat/auth]"),
-        "missing expected Milou row:\n{text}"
-    );
-    assert!(
-        text.contains("Billing audit (idle)"),
-        "missing expected Billing audit row:\n{text}"
-    );
-    assert!(
-        !text.contains("Billing audit (idle) · Billing audit"),
+    assert!(text.contains("🚀"), "missing running emoji:\n{text}");
+    assert!(text.contains("★ Milou"), "missing expected focused Milou header:\n{text}");
+    assert!(text.contains("Improve TUI"), "missing session_name inside card body:\n{text}");
+    assert!(text.contains("Updating layout"), "missing summary inside card body:\n{text}");
+    assert!(text.contains("[feat/auth]"), "missing branch label:\n{text}");
+    assert!(text.contains("💤"), "missing idle emoji:\n{text}");
+    assert!(text.contains("Billing audit"), "missing expected Billing audit card:\n{text}");
+    assert_eq!(
+        text.matches("Billing audit").count(),
+        1,
         "session_name should not duplicate name:\n{text}"
     );
 
     let buf = terminal.backend().buffer();
     let needle = "[feat/auth]";
-    let mut found_dark_gray = false;
-    for y in 0..buf.area.height {
-        let row: String = (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect();
-        if let Some(byte_idx) = row.find(needle) {
-            let x = row[..byte_idx].chars().count() as u16;
-            found_dark_gray = (0..needle.chars().count() as u16)
-                .all(|dx| buf[(x + dx, y)].fg == Color::DarkGray);
-            break;
-        }
-    }
+    let (x, y) = find_text_cell_origin(&terminal, needle).expect("branch [feat/auth] cell");
+    let found_dark_gray = (0..needle.chars().count() as u16)
+        .all(|dx| buf[(x + dx, y)].fg == Color::DarkGray);
     assert!(found_dark_gray, "branch [feat/auth] should be styled Color::DarkGray");
 }
 
@@ -1566,6 +1583,7 @@ fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
     let mut wide = Terminal::new(TestBackend::new(140, 24)).unwrap();
     wide.draw(|frame| render_snapshot(frame, &snap)).unwrap();
     let wide_text = buffer_text(&wide);
+    assert!(wide_text.contains("🛑"), "missing interrupted emoji:\n{wide_text}");
     assert!(
         wide_text.contains("INTERRUPTED"),
         "missing INTERRUPTED badge:\n{wide_text}"
@@ -1584,20 +1602,11 @@ fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
     );
 
     let buf = wide.backend().buffer();
-    let mut badge_styled = false;
-    for y in 0..buf.area.height {
-        let row: String = (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect();
-        if let Some(byte_idx) = row.find("INTERRUPTED") {
-            let x = row[..byte_idx].chars().count() as u16;
-            badge_styled = (0.."INTERRUPTED".len() as u16).all(|dx| {
-                let cell = &buf[(x + dx, y)];
-                cell.fg == Color::Magenta && cell.modifier.contains(Modifier::BOLD)
-            });
-            break;
-        }
-    }
+    let (x, y) = find_text_cell_origin(&wide, "INTERRUPTED").expect("INTERRUPTED badge cell");
+    let badge_styled = (0.."INTERRUPTED".len() as u16).all(|dx| {
+        let cell = &buf[(x + dx, y)];
+        cell.fg == Color::Magenta && cell.modifier.contains(Modifier::BOLD)
+    });
     assert!(
         badge_styled,
         "INTERRUPTED badge should be bold Color::Magenta"
@@ -1753,6 +1762,40 @@ fn make_agent(
     }
 }
 
+fn find_text_cell_origin(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    find_text_cell_origin_below(terminal, needle, 0)
+}
+
+fn find_text_cell_origin_below(
+    terminal: &Terminal<TestBackend>,
+    needle: &str,
+    min_y: u16,
+) -> Option<(u16, u16)> {
+    let chars: Vec<char> = needle.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let buf = terminal.backend().buffer();
+    let max_x = buf.area.width.saturating_sub(chars.len() as u16);
+    for y in min_y..buf.area.height {
+        for x in 0..=max_x {
+            let mut matched = true;
+            for (i, ch) in chars.iter().enumerate() {
+                if buf[(x + i as u16, y)].symbol().chars().next() != Some(*ch)
+                    || buf[(x + i as u16, y)].symbol().chars().count() != 1
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
 fn find_row_of(terminal: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
     let buf = terminal.backend().buffer();
     for y in 0..buf.area.height {
@@ -1761,24 +1804,6 @@ fn find_row_of(terminal: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
             .collect();
         if row.contains(needle) {
             return Some(y);
-        }
-    }
-    None
-}
-
-fn badge_style_at(
-    terminal: &Terminal<TestBackend>,
-    needle: &str,
-) -> Option<(ratatui::style::Color, ratatui::style::Modifier)> {
-    let buf = terminal.backend().buffer();
-    for y in 0..buf.area.height {
-        let row: String = (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect();
-        if let Some(byte_idx) = row.find(needle) {
-            let x = row[..byte_idx].chars().count() as u16;
-            let cell = &buf[(x + 1, y)];
-            return Some((cell.fg, cell.modifier));
         }
     }
     None
@@ -1807,49 +1832,139 @@ fn tui_unified_agents_pane_is_full_width_priority_ordered_and_color_unified() {
     terminal.draw(|frame| render_snapshot(frame, &snap)).unwrap();
     let rendered = buffer_text(&terminal);
 
-    // Single full-width Agents pane, no Attention Queue pane.
+    // 60% / 40% side-by-side split: Agents on left (0..72), Orchestrator on right (72..120).
     assert!(!rendered.contains("Attention Queue"), "unexpected Attention Queue pane:\n{rendered}");
     assert!(rendered.contains("A:7"), "missing A:7 counter:\n{rendered}");
     assert!(rendered.contains("Q:6"), "missing Q:6 counter:\n{rendered}");
     assert!(rendered.contains("Agents (7)"), "missing Agents (7) title:\n{rendered}");
-    assert!(rendered.contains("● 1 running"), "missing running count:\n{rendered}");
+    assert!(
+        rendered.contains("🚀") && rendered.contains("1 running"),
+        "missing running count:\n{rendered}"
+    );
 
     let header_row = find_row_of(&terminal, "Agents (7)").expect("Agents title row");
+    let orch_header_row = find_row_of(&terminal, "Orchestrator (0)").expect("Orchestrator title row");
+    assert_eq!(header_row, orch_header_row, "Agents and Orchestrator should share the top row");
     let buf = terminal.backend().buffer();
     assert_eq!(buf[(0, header_row)].symbol(), "╭", "Agents pane should start at x=0");
-    assert_eq!(buf[(119, header_row)].symbol(), "╮", "Agents pane should span full width to x=119");
+    assert_eq!(buf[(71, header_row)].symbol(), "╮", "Agents pane should end at x=71 (60%)");
+    assert_eq!(buf[(72, header_row)].symbol(), "╭", "Orchestrator pane should start at x=72 (40%)");
+    assert_eq!(buf[(119, header_row)].symbol(), "╮", "Orchestrator pane should end at x=119");
 
-    // Verify exact priority ordering including attention_since ASC tie-break.
-    let expected_order = [
-        "NeedEarly",
-        "NeedLate",
-        "FailOne",
-        "IntOne",
-        "DoneOne",
-        "RunOne",
-        "IdleOne",
-    ];
-    let rows: Vec<u16> = expected_order
-        .iter()
-        .map(|name| find_row_of(&terminal, name).unwrap_or_else(|| panic!("missing {name}:\n{rendered}")))
-        .collect();
-    for pair in rows.windows(2) {
-        assert!(
-            pair[0] < pair[1],
-            "expected priority order {expected_order:?}, got rows {rows:?}:\n{rendered}"
-        );
+    // Verify all 6 status emojis are present.
+    for emoji in ["🔔", "❌", "🛑", "✅", "🚀", "💤"] {
+        assert!(rendered.contains(emoji), "missing status emoji {emoji}:\n{rendered}");
     }
 
-    // Verify unified status badge colors.
-    assert_eq!(badge_style_at(&terminal, "(needs_input)").map(|(c, _)| c), Some(Color::Yellow));
-    assert_eq!(badge_style_at(&terminal, "(failed)").map(|(c, _)| c), Some(Color::Red));
-    assert_eq!(
-        badge_style_at(&terminal, "INTERRUPTED"),
-        Some((Color::Magenta, Modifier::BOLD))
+    // Verify exact 2-column priority grid ordering.
+    let (ne_x, ne_y) = find_text_cell_origin(&terminal, "NeedEarly").expect("NeedEarly");
+    let (nl_x, nl_y) = find_text_cell_origin(&terminal, "NeedLate").expect("NeedLate");
+    let (fo_x, fo_y) = find_text_cell_origin(&terminal, "FailOne").expect("FailOne");
+    let (io_x, io_y) = find_text_cell_origin(&terminal, "IntOne").expect("IntOne");
+    let (do_x, do_y) = find_text_cell_origin(&terminal, "DoneOne").expect("DoneOne");
+    let (ro_x, ro_y) = find_text_cell_origin(&terminal, "RunOne").expect("RunOne");
+    let (_id_x, id_y) = find_text_cell_origin(&terminal, "IdleOne").expect("IdleOne");
+
+    assert_eq!(ne_y, nl_y, "NeedEarly and NeedLate should share row 0");
+    assert!(ne_x < nl_x, "NeedEarly should be left of NeedLate");
+    assert_eq!(fo_y, io_y, "FailOne and IntOne should share row 1");
+    assert!(fo_x < io_x, "FailOne should be left of IntOne");
+    assert_eq!(do_y, ro_y, "DoneOne and RunOne should share row 2");
+    assert!(do_x < ro_x, "DoneOne should be left of RunOne");
+    assert!(ne_y < fo_y && fo_y < do_y && do_y < id_y, "rows should increase vertically");
+
+    // Verify selected card uses thick bold Cyan border; unselected cards use urgency-colored rounded borders.
+    let sel_corner = &buf[(2, ne_y)];
+    assert_eq!(sel_corner.symbol(), "┏", "selected card should have thick border");
+    assert_eq!(sel_corner.fg, Color::Cyan);
+    assert!(sel_corner.modifier.contains(Modifier::BOLD));
+
+    let right_col_x = 36;
+    assert_eq!(buf[(right_col_x, nl_y)].symbol(), "╭");
+    assert_eq!(buf[(right_col_x, nl_y)].fg, Color::Yellow);
+
+    assert_eq!(buf[(2, fo_y)].symbol(), "╭");
+    assert_eq!(buf[(2, fo_y)].fg, Color::Red);
+
+    assert_eq!(buf[(right_col_x, io_y)].symbol(), "╭");
+    assert_eq!(buf[(right_col_x, io_y)].fg, Color::Magenta);
+    let (int_x, int_y) = find_text_cell_origin(&terminal, "INTERRUPTED").expect("INTERRUPTED badge");
+    assert_eq!(buf[(int_x, int_y)].fg, Color::Magenta);
+    assert!(buf[(int_x, int_y)].modifier.contains(Modifier::BOLD));
+
+    assert_eq!(buf[(2, do_y)].symbol(), "╭");
+    assert_eq!(buf[(2, do_y)].fg, Color::Cyan);
+
+    assert_eq!(buf[(right_col_x, ro_y)].symbol(), "╭");
+    assert_eq!(buf[(right_col_x, ro_y)].fg, Color::Green);
+
+    assert_eq!(buf[(2, id_y)].symbol(), "╭");
+    assert_eq!(buf[(2, id_y)].fg, Color::DarkGray);
+}
+
+#[test]
+fn tui_narrow_terminal_falls_back_to_vertical_layout() {
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    snap.agents = vec![
+        make_agent("a-1", "Alpha", AgentStatus::Running, None, "2026-12-24T00:00:01Z", None, None),
+        make_agent("a-2", "Beta", AgentStatus::Idle, None, "2026-12-24T00:00:02Z", None, None),
+    ];
+    snap.status.agent_count = 2;
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    terminal.draw(|frame| render_snapshot(frame, &snap)).unwrap();
+    let rendered = buffer_text(&terminal);
+
+    let agents_row = find_row_of(&terminal, "Agents (2)").expect("Agents title row");
+    let orch_row = find_row_of(&terminal, "Orchestrator (0)").expect("Orchestrator title row");
+    assert!(
+        agents_row < orch_row,
+        "narrow terminal should stack Agents above Orchestrator:\n{rendered}"
     );
-    assert_eq!(badge_style_at(&terminal, "(completed)").map(|(c, _)| c), Some(Color::Cyan));
-    assert_eq!(badge_style_at(&terminal, "(running)").map(|(c, _)| c), Some(Color::Green));
-    assert_eq!(badge_style_at(&terminal, "(idle)").map(|(c, _)| c), Some(Color::DarkGray));
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(0, agents_row)].symbol(), "╭");
+    assert_eq!(buf[(79, agents_row)].symbol(), "╮");
+    assert_eq!(buf[(0, orch_row)].symbol(), "╭");
+    assert_eq!(buf[(79, orch_row)].symbol(), "╮");
+}
+
+#[test]
+fn tui_agents_card_grid_scrolls_to_keep_selected_card_visible() {
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    for i in 0..10 {
+        snap.agents.push(make_agent(
+            &format!("a-{i:02}"),
+            &format!("Agent{i:02}"),
+            AgentStatus::Running,
+            None,
+            &format!("2026-12-24T00:00:{i:02}Z"),
+            Some("Working on tasks"),
+            None,
+        ));
+    }
+    snap.status.agent_count = 10;
+
+    let mut state = TuiState::default();
+    for _ in 0..9 {
+        state.move_down(snap.agents.len());
+    }
+    assert_eq!(state.selected_agent_id(&snap), Some("a-09"));
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &snap, &state))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(
+        rendered.contains("Agent09"),
+        "expected selected last card Agent09 to be visible:\n{rendered}"
+    );
+    assert!(rendered.contains("┏"), "expected thick selection border:\n{rendered}");
+    assert!(rendered.contains("▸"), "expected selection arrow:\n{rendered}");
+    assert!(
+        !rendered.contains("Agent00"),
+        "expected first card Agent00 to be scrolled out:\n{rendered}"
+    );
 }
 
 #[test]

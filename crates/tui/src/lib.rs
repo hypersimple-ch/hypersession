@@ -26,8 +26,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use tokio::signal::unix::{SignalKind, signal};
@@ -256,10 +256,14 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
         (KeyCode::PageDown, _) | (KeyCode::Char(']'), KeyModifiers::NONE) => {
             KeyAction::ScrollLogDown
         }
-        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => KeyAction::SelectPrevAgent,
-        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
-            KeyAction::SelectNextAgent
-        }
+        (KeyCode::Up, _)
+        | (KeyCode::Left, _)
+        | (KeyCode::Char('k'), KeyModifiers::NONE)
+        | (KeyCode::Char('h'), KeyModifiers::NONE) => KeyAction::SelectPrevAgent,
+        (KeyCode::Down, _)
+        | (KeyCode::Right, _)
+        | (KeyCode::Char('j'), KeyModifiers::NONE)
+        | (KeyCode::Char('l'), KeyModifiers::NONE) => KeyAction::SelectNextAgent,
         (KeyCode::Enter, KeyModifiers::NONE) => KeyAction::FocusSelectedAgent,
         _ => KeyAction::None,
     }
@@ -529,9 +533,13 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                             let log_visible_rows = terminal
                                 .size()
                                 .map(|s| {
-                                    ((s.height.saturating_sub(5) as usize * 66) / 100)
-                                        .saturating_sub(2)
-                                        .max(4)
+                                    let body_h = s.height.saturating_sub(5) as usize;
+                                    let log_h = if s.width >= SIDE_BY_SIDE_MIN_WIDTH {
+                                        body_h
+                                    } else {
+                                        body_h / 2
+                                    };
+                                    log_h.saturating_sub(2).max(4)
                                 })
                                 .unwrap_or(16);
                             if dispatch_main_key_event(
@@ -576,46 +584,54 @@ pub fn render_snapshot(frame: &mut Frame<'_>, snapshot: &FrontendSnapshot) {
     render_snapshot_with_state(frame, snapshot, &default_state);
 }
 
+const SIDE_BY_SIDE_MIN_WIDTH: u16 = 100;
+const TWO_COL_CARD_MIN_INNER_WIDTH: u16 = 54;
+
 pub fn render_snapshot_with_state(
     frame: &mut Frame<'_>,
     snapshot: &FrontendSnapshot,
     state: &TuiState,
 ) {
-    let chunks = Layout::default()
+    let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Length(1),
-            Constraint::Percentage(34),
-            Constraint::Percentage(66),
+            Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
-    render_status_bar(frame, chunks[0], snapshot);
-    render_telemetry_bar(frame, chunks[1], snapshot);
+    render_status_bar(frame, outer[0], snapshot);
+    render_telemetry_bar(frame, outer[1], snapshot);
 
     if let Some(settings) = &state.settings {
-        let body = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1)])
-            .split(Rect::new(
-                chunks[1].x,
-                chunks[1].y,
-                chunks[1].width,
-                chunks[1]
-                    .height
-                    .saturating_add(chunks[2].height)
-                    .saturating_add(chunks[3].height),
-            ));
-        render_settings_screen(frame, body[0], settings);
-        render_footer(frame, chunks[4], snapshot, state);
+        let body = Rect::new(
+            outer[1].x,
+            outer[1].y,
+            outer[1].width,
+            outer[1].height.saturating_add(outer[2].height),
+        );
+        render_settings_screen(frame, body, settings);
+        render_footer(frame, outer[3], snapshot, state);
         return;
     }
 
-    render_agents_pane(frame, chunks[2], snapshot, state);
-    render_orchestrator_pane(frame, chunks[3], snapshot, state);
-    render_footer(frame, chunks[4], snapshot, state);
+    let body = if frame.area().width >= SIDE_BY_SIDE_MIN_WIDTH {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(outer[2])
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(outer[2])
+    };
+
+    render_agents_pane(frame, body[0], snapshot, state);
+    render_orchestrator_pane(frame, body[1], snapshot, state);
+    render_footer(frame, outer[3], snapshot, state);
 
     if let Some(form) = &state.spawn_form {
         render_spawn_modal(frame, form);
@@ -1089,6 +1105,195 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
+fn agent_status_emoji(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::NeedsInput => "🔔",
+        AgentStatus::Failed => "❌",
+        AgentStatus::Interrupted => "🛑",
+        AgentStatus::Completed => "✅",
+        AgentStatus::Running => "🚀",
+        AgentStatus::Idle => "💤",
+        AgentStatus::Archived => "📦",
+    }
+}
+
+fn agent_status_color(status: AgentStatus) -> Color {
+    match status {
+        AgentStatus::NeedsInput => Color::Yellow,
+        AgentStatus::Failed => Color::Red,
+        AgentStatus::Interrupted => Color::Magenta,
+        AgentStatus::Completed => Color::Cyan,
+        AgentStatus::Running => Color::Green,
+        AgentStatus::Idle | AgentStatus::Archived => Color::DarkGray,
+    }
+}
+
+fn agent_status_fallback_label(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::NeedsInput => "needs input",
+        AgentStatus::Failed => "failed",
+        AgentStatus::Interrupted => "interrupted",
+        AgentStatus::Completed => "completed",
+        AgentStatus::Running => "running",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Archived => "archived",
+    }
+}
+
+fn build_agent_card<'a>(
+    agent: &'a Agent,
+    is_focused: bool,
+    is_selected: bool,
+    card_width: u16,
+) -> (Block<'a>, Vec<Line<'a>>, u16) {
+    let (border_type, border_style) = if is_selected {
+        (
+            BorderType::Thick,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (
+            BorderType::Rounded,
+            Style::default().fg(agent_status_color(agent.status)),
+        )
+    };
+
+    let name_style = if is_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let mut left_spans = vec![Span::raw(" ")];
+    if is_selected {
+        left_spans.push(Span::styled(
+            "▸ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    left_spans.push(Span::raw(format!("{} ", agent_status_emoji(agent.status))));
+    if is_focused {
+        left_spans.push(Span::styled(
+            "★ ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    left_spans.push(Span::styled(agent.name.as_str(), name_style));
+
+    if agent.status == AgentStatus::Interrupted {
+        left_spans.push(Span::styled(
+            " INTERRUPTED",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some(prev) = agent.previous_status {
+            let prior_text = format!(" (was {})", prev.as_str());
+            let current_w = Line::from(left_spans.clone()).width();
+            if current_w + prior_text.len() + 1 <= card_width.saturating_sub(2) as usize {
+                left_spans.push(Span::styled(
+                    prior_text,
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+    }
+    left_spans.push(Span::raw(" "));
+    let left_line = Line::from(left_spans);
+
+    let mut card_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(border_style)
+        .padding(Padding::horizontal(1))
+        .title_top(left_line.clone());
+
+    if let Some(branch) = agent.branch_name.as_deref().filter(|b| !b.is_empty()) {
+        let branch_label = format!(" [{branch}] ");
+        let branch_span = Span::styled(branch_label.clone(), Style::default().fg(Color::DarkGray));
+        let branch_line = Line::from(branch_span).alignment(Alignment::Right);
+        if left_line.width() + branch_label.len() <= card_width.saturating_sub(2) as usize {
+            card_block = card_block.title_top(branch_line);
+        } else {
+            card_block = card_block.title_bottom(branch_line);
+        }
+    }
+
+    let body_width = card_width.saturating_sub(4).max(1) as usize;
+    let mut body_lines: Vec<Line<'a>> = Vec::new();
+
+    if let Some(session_name) = agent
+        .session_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != agent.name)
+    {
+        for wrapped in wrap_text(session_name, body_width) {
+            body_lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
+
+    if let Some(summary) = agent
+        .last_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for wrapped in wrap_text(summary, body_width) {
+            body_lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+
+    if let Some(needs) = agent
+        .needs_from_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needs_width = body_width.saturating_sub(2).max(1);
+        let needs_color = if agent.status == AgentStatus::NeedsInput {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
+        for (idx, wrapped) in wrap_text(needs, needs_width).into_iter().enumerate() {
+            let prefix = if idx == 0 { "↳ " } else { "  " };
+            body_lines.push(Line::from(Span::styled(
+                format!("{prefix}{wrapped}"),
+                Style::default().fg(needs_color),
+            )));
+        }
+    }
+
+    if body_lines.is_empty() {
+        body_lines.push(Line::from(Span::styled(
+            agent_status_fallback_label(agent.status),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        )));
+    }
+
+    let card_height = (body_lines.len() as u16).saturating_add(2);
+    (card_block, body_lines, card_height)
+}
+
 fn render_agents_pane(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1097,140 +1302,11 @@ fn render_agents_pane(
 ) {
     let focused_id = snapshot.status.focused_agent_id.as_deref();
     let ordered = ordered_agents(snapshot);
-    let inner_width = area.width.saturating_sub(6) as usize;
-    let mut list_state = ListState::default();
-    let items: Vec<ListItem<'_>> = if ordered.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "  No active agents — press 'n' to spawn",
-            Style::default().fg(Color::DarkGray),
-        ))]
-    } else {
-        let clamped = state.selected_agent_index.min(ordered.len() - 1);
-        list_state.select(Some(clamped));
-        ordered
-            .iter()
-            .map(|w| {
-                let is_focused = focused_id == Some(w.id.as_str());
-                let marker = if is_focused { "* " } else { "  " };
-                let status_span = match w.status {
-                    AgentStatus::Idle => Span::styled(" (idle)", Style::default().fg(Color::DarkGray)),
-                    AgentStatus::Running => Span::styled(" (running)", Style::default().fg(Color::Green)),
-                    AgentStatus::NeedsInput => {
-                        Span::styled(" (needs_input)", Style::default().fg(Color::Yellow))
-                    }
-                    AgentStatus::Completed => {
-                        Span::styled(" (completed)", Style::default().fg(Color::Cyan))
-                    }
-                    AgentStatus::Failed => Span::styled(" (failed)", Style::default().fg(Color::Red)),
-                    AgentStatus::Interrupted => Span::styled(
-                        " INTERRUPTED",
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    AgentStatus::Archived => {
-                        Span::styled(" (archived)", Style::default().fg(Color::DarkGray))
-                    }
-                };
-                let name_style = if is_focused {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                };
-
-                let mut spans = vec![
-                    Span::styled(
-                        marker,
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(w.name.as_str(), name_style),
-                    status_span,
-                ];
-
-                if w.status == AgentStatus::Interrupted
-                    && let Some(prev) = w.previous_status
-                {
-                    let used_width: usize = spans.iter().map(|s| s.width()).sum();
-                    let prior_text = format!(" (was {})", prev.as_str());
-                    if used_width + prior_text.len() <= inner_width {
-                        spans.push(Span::styled(
-                            prior_text,
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                }
-
-                if let Some(session_name) = w
-                    .session_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != w.name)
-                {
-                    spans.push(Span::styled(
-                        format!(" · {session_name}"),
-                        Style::default().fg(Color::Cyan),
-                    ));
-                }
-                if let Some(branch) = w.branch_name.as_deref().filter(|b| !b.is_empty()) {
-                    spans.push(Span::styled(
-                        format!(" [{branch}]"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-
-                let mut lines = vec![Line::from(spans)];
-
-                if let Some(summary) = w
-                    .last_summary
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let summary_width = inner_width.saturating_sub(2).max(1);
-                    for wrapped in wrap_text(summary, summary_width) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {wrapped}"),
-                            Style::default().fg(Color::Gray),
-                        )));
-                    }
-                }
-
-                if let Some(needs) = w
-                    .needs_from_user
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let needs_width = inner_width.saturating_sub(4).max(1);
-                    let needs_color = if w.status == AgentStatus::NeedsInput {
-                        Color::Yellow
-                    } else {
-                        Color::DarkGray
-                    };
-                    for (idx, wrapped) in wrap_text(needs, needs_width).into_iter().enumerate() {
-                        let prefix = if idx == 0 { "  ↳ " } else { "    " };
-                        lines.push(Line::from(Span::styled(
-                            format!("{prefix}{wrapped}"),
-                            Style::default().fg(needs_color),
-                        )));
-                    }
-                }
-
-                ListItem::new(Text::from(lines))
-            })
-            .collect()
-    };
-
     let running_count = ordered
         .iter()
         .filter(|w| w.status == AgentStatus::Running)
         .count();
+
     let title = format!(" Agents ({}) ", ordered.len());
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -1243,24 +1319,143 @@ fn render_agents_pane(
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ));
-    if running_count > 0 {
+    if running_count > 0 && area.width >= 30 {
         block = block.title(
             Line::from(Span::styled(
-                format!(" ● {running_count} running "),
+                format!(" 🚀 {running_count} running "),
                 Style::default().fg(Color::Green),
             ))
             .alignment(Alignment::Right),
         );
     }
-    let list = List::new(items)
-        .highlight_symbol("▸ ")
-        .highlight_style(
-            Style::default()
-                .bg(Color::Indexed(236))
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(block);
-    frame.render_stateful_widget(list, area, &mut list_state);
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if ordered.is_empty() {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            "  No active agents — press 'n' to spawn",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(empty, inner);
+        return;
+    }
+
+    let selected_idx = state.selected_agent_index.min(ordered.len() - 1);
+    let cols = if inner.width >= TWO_COL_CARD_MIN_INNER_WIDTH && ordered.len() > 1 {
+        2
+    } else {
+        1
+    };
+    let (left_w, right_w, right_x) = if cols == 2 {
+        let col_gap = 1u16;
+        let lw = inner.width.saturating_sub(col_gap) / 2;
+        let rw = inner.width.saturating_sub(col_gap).saturating_sub(lw);
+        (lw, rw, inner.x.saturating_add(lw).saturating_add(col_gap))
+    } else {
+        (inner.width, 0, inner.x)
+    };
+
+    let mut rows: Vec<(
+        (Block<'_>, Vec<Line<'_>>),
+        Option<(Block<'_>, Vec<Line<'_>>)>,
+        u16,
+    )> = Vec::new();
+    let mut row_heights: Vec<u16> = Vec::new();
+    let mut row_tops: Vec<u16> = Vec::new();
+    let mut total_h: u16 = 0;
+
+    for (row_idx, chunk) in ordered.chunks(cols).enumerate() {
+        let left_agent_idx = row_idx * cols;
+        let left_agent = chunk[0];
+        let (left_block, left_lines, left_h) = build_agent_card(
+            left_agent,
+            focused_id == Some(left_agent.id.as_str()),
+            left_agent_idx == selected_idx,
+            left_w,
+        );
+
+        let (right_card, right_h) = if let Some(right_agent) = chunk.get(1) {
+            let right_agent_idx = left_agent_idx + 1;
+            let (rb, rl, rh) = build_agent_card(
+                right_agent,
+                focused_id == Some(right_agent.id.as_str()),
+                right_agent_idx == selected_idx,
+                right_w,
+            );
+            (Some((rb, rl)), rh)
+        } else {
+            (None, 0)
+        };
+
+        let row_h = left_h.max(right_h);
+        row_tops.push(total_h);
+        row_heights.push(row_h);
+        total_h = total_h.saturating_add(row_h);
+        rows.push(((left_block, left_lines), right_card, row_h));
+    }
+
+    let selected_row = selected_idx / cols;
+    let sel_bottom = row_tops[selected_row].saturating_add(row_heights[selected_row]);
+    let mut first_row = selected_row;
+    for r in 0..=selected_row {
+        if sel_bottom.saturating_sub(row_tops[r]) <= inner.height {
+            first_row = r;
+            break;
+        }
+    }
+
+    let mut cur_y = inner.y;
+    let bottom_y = inner.y.saturating_add(inner.height);
+    for (r, ((left_block, left_lines), right_card, row_h)) in
+        rows.into_iter().enumerate().skip(first_row)
+    {
+        if cur_y >= bottom_y {
+            break;
+        }
+        let rem = bottom_y.saturating_sub(cur_y);
+        if r > first_row && rem < 3 {
+            break;
+        }
+        let draw_h = row_h.min(rem);
+        let left_rect = Rect::new(inner.x, cur_y, left_w, draw_h);
+        frame.render_widget(Paragraph::new(Text::from(left_lines)).block(left_block), left_rect);
+
+        if let Some((right_block, right_lines)) = right_card {
+            let right_rect = Rect::new(right_x, cur_y, right_w, draw_h);
+            frame.render_widget(
+                Paragraph::new(Text::from(right_lines)).block(right_block),
+                right_rect,
+            );
+        }
+
+        cur_y = cur_y.saturating_add(draw_h);
+    }
+
+    if total_h > inner.height {
+        let max_scroll = total_h.saturating_sub(inner.height) as usize;
+        let position = (row_tops[first_row] as usize).min(max_scroll);
+        let mut scrollbar_state = ScrollbarState::new(max_scroll).position(position);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_style(Style::default().fg(Color::Cyan))
+            .track_style(Style::default().fg(Color::DarkGray));
+        frame.render_stateful_widget(
+            scrollbar,
+            Rect::new(
+                area.x,
+                area.y.saturating_add(1),
+                area.width,
+                area.height.saturating_sub(2),
+            ),
+            &mut scrollbar_state,
+        );
+    }
 }
 
 fn short_hhmm(iso: &str) -> Option<&str> {
