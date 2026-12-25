@@ -2869,11 +2869,11 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
     assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
     assert_eq!(captured.lock().await.len(), 0);
 
-    // 2. Idle create_agent with whitespace prompt must NOT call refiner or clear buffer.
+    // 2. Idle create_agent with whitespace prompt and focus:false must NOT call refiner or clear buffer.
     model.emit(ModelEvent::ToolCallRequested {
         call_id: "c-idle-2".into(),
         name: "create_agent".into(),
-        arguments: json!({ "project": "alpha", "prompt": "   \n\t " }),
+        arguments: json!({ "project": "alpha", "prompt": "   \n\t ", "focus": false }),
     });
     wait_for("c-idle-2 done", || {
         state
@@ -3375,7 +3375,21 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
     assert_eq!(captured.lock().await.len(), 0);
 
     // 3. mode: "interrupt" on a NeedsInput Agent with pending_question (and no option)
-    // still refines via Summarizer.
+    // still refines via Summarizer when Db is already the focused Agent.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sw-db".into(),
+        name: "switch_focus".into(),
+        arguments: json!({ "agent": "Db" }),
+    });
+    wait_for("c-sw-db done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-sw-db")
+    })
+    .await;
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u3".into()),
         transcript: "Actually interrupt Db and run the full regression suite.".into(),
@@ -3618,7 +3632,7 @@ async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subse
 }
 
 #[tokio::test]
-async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserves_transcript() {
+async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_transcript() {
     let refined_auth = "Refactor session expiry validation and preserve JWT_TTL_SECS.";
     let (url, captured, _server) = spawn_refiner_mock(vec![(
         "200 OK",
@@ -3752,9 +3766,10 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
         let dispatches = backend.dispatches.lock().unwrap();
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].agent_id, "w-auth");
-        assert_eq!(dispatches[0].message, refined_auth);
+        // Active Focus switch w-nav -> w-auth clears Nav's buffered transcript so it cannot leak.
+        assert_eq!(dispatches[0].message, "refactor expiry");
     }
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 0);
 
     // Case B: Switch from Idle Auth onto NeedsInput Nav + dispatch verbatim answer in the same turn.
     model.emit(ModelEvent::UserTranscriptCompleted {
@@ -3789,7 +3804,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
         assert_eq!(answers[0].agent_id, "w-nav");
         assert_eq!(answers[0].answer, "Postgres");
     }
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 0);
 
     // Confirm buffer was cleared by Case B.
     model.emit(ModelEvent::ToolCallRequested {
@@ -3810,7 +3825,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_preserv
         backend.dispatches.lock().unwrap()[1].message,
         "after same turn answer"
     );
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 0);
 
     handle.shutdown().await;
 }
@@ -5732,6 +5747,278 @@ async fn controller_save_settings_hot_reloads_prompt_clarification_mode_in_place
         backend.dispatches.lock().unwrap()[1].message,
         "Exact live prompt."
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let refined_same = "Keep discussing Nav's pagination bug and add a unit test.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined_same),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "supervisor".into());
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-focus-iso".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    nav.pid = 2001;
+    nav.session_id = Some("s-nav".into());
+    store.upsert_agent(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let mut auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    auth.pid = 2002;
+    auth.session_id = Some("s-auth".into());
+    store.upsert_agent(&auth).unwrap();
+
+    let mut stopped = sample_agent("w-stopped", "Stopped", AgentStatus::Interrupted);
+    stopped.pid = 2003;
+    stopped.session_id = Some("s-stopped".into());
+    stopped.previous_status = Some(AgentStatus::Idle);
+    stopped.worktree_path = Some(projects_root.join("alpha"));
+    store.upsert_agent(&stopped).unwrap();
+
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. switch_focus from active Nav -> active Auth clears buffered Nav speech.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-nav-1".into()),
+        transcript: "Nav secret context that must never leak to Auth.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sw-auth".into(),
+        name: "switch_focus".into(),
+        arguments: json!({ "agent": "Auth" }),
+    });
+    wait_for("switch_focus to Auth completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-sw-auth")
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-auth"));
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-auth-after-sw".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "check auth logs" }),
+    });
+    wait_for("dispatch to Auth after switch_focus completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-auth-after-sw")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].agent_id, "w-auth");
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[0].message,
+        "check auth logs"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 2. Targeted single-Agent auto-focus (Auth -> Nav) clears buffered Auth speech.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-auth-1".into()),
+        transcript: "Auth secret context that must never leak to Nav.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-nav-targeted".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "check nav routing" }),
+    });
+    wait_for("targeted dispatch to Nav completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-nav-targeted")
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-nav"));
+    assert_eq!(backend.dispatches.lock().unwrap()[1].agent_id, "w-nav");
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[1].message,
+        "check nav routing"
+    );
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. Keeping Focus on the same Agent (Nav -> Nav) preserves buffered dialogue.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-nav-same".into()),
+        transcript: "About Nav's pagination bug, please add a unit test.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-sw-nav-same".into(),
+        name: "switch_focus".into(),
+        arguments: json!({ "agent": "Nav" }),
+    });
+    wait_for("same-agent switch_focus completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-sw-nav-same")
+    })
+    .await;
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-nav-same".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "fix pagination" }),
+    });
+    wait_for("same-agent dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-nav-same")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[2].agent_id, "w-nav");
+    assert_eq!(backend.dispatches.lock().unwrap()[2].message, refined_same);
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // 4. create_agent (focus: true) from active Nav -> new Agent clears buffered Nav speech.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-nav-before-create".into()),
+        transcript: "Nav context before spawning a new agent.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-create-new".into(),
+        name: "create_agent".into(),
+        arguments: json!({ "project": "alpha" }),
+    });
+    wait_for("create_agent completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-create-new")
+    })
+    .await;
+    let created_id = store.get_focus().unwrap().unwrap();
+    assert_ne!(created_id, "w-nav");
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-created".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "run smoke tests" }),
+    });
+    wait_for("dispatch to created agent completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-created")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[3].agent_id, created_id);
+    assert_eq!(
+        backend.dispatches.lock().unwrap()[3].message,
+        "run smoke tests"
+    );
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // 5. restore_agent (focus: true) from active created agent -> Stopped clears buffered speech.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-created-before-restore".into()),
+        transcript: "Created agent context before restoring Stopped.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-restore-stopped".into(),
+        name: "restore_agent".into(),
+        arguments: json!({ "agent": "Stopped", "focus": true }),
+    });
+    wait_for("restore_agent completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-restore-stopped")
+    })
+    .await;
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-stopped"));
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dp-stopped".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "resume work" }),
+    });
+    wait_for("dispatch to restored agent completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-dp-stopped")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[4].agent_id, "w-stopped");
+    assert_eq!(backend.dispatches.lock().unwrap()[4].message, "resume work");
+    assert_eq!(captured.lock().await.len(), 1);
 
     handle.shutdown().await;
 }

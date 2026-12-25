@@ -21,7 +21,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::tool_runner::{CompletedToolOutcome, ToolCompletion, ToolRunner};
+use crate::tool_runner::{
+    CompletedToolOutcome, ToolCompletion, ToolRunner, is_active_focus_switch,
+};
 use crate::transcript_buffer::TranscriptBuffer;
 use crate::visual_focus::{AgentRef, VisualFocusFollower};
 use crate::{PromptProfile, build_session_config_with_mode, compact_orchestrator_history};
@@ -126,6 +128,7 @@ pub struct OrchestratorHarness {
     last_voice_enabled: bool,
     last_runtime_provider: VoiceProvider,
     last_ptt: bool,
+    last_focused_agent_id: Option<String>,
     pending_tools_sync: bool,
     last_synced_tools: Vec<ToolSpec>,
     pending_instructions_sync: bool,
@@ -147,6 +150,7 @@ impl OrchestratorHarness {
         config: HarnessConfig,
     ) -> Self {
         let initial_status = runtime.status();
+        let last_focused_agent_id = runtime.store().get_focus().ok().flatten();
         let gates = Arc::new(AudioGates::new(initial_status.muted));
         gates.set_ptt_active(initial_status.ptt_active);
         let playback_ring = Arc::new(PlaybackRingBuffer::new(AUDIO_RING_CAPACITY));
@@ -173,6 +177,7 @@ impl OrchestratorHarness {
             last_voice_enabled: initial_status.voice_enabled,
             last_runtime_provider: initial_status.provider,
             last_ptt: initial_status.ptt_active,
+            last_focused_agent_id,
             pending_tools_sync: false,
             last_synced_tools: Vec::new(),
             pending_instructions_sync: false,
@@ -703,8 +708,26 @@ impl OrchestratorHarness {
         }
     }
 
+    fn sync_focus_transition(&mut self) {
+        let current_focus = self.runtime.store().get_focus().ok().flatten();
+        if is_active_focus_switch(
+            self.last_focused_agent_id.as_deref(),
+            current_focus.as_deref(),
+        ) {
+            debug!(
+                previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
+                next_focus = current_focus.as_deref().unwrap_or(""),
+                "clearing spoken transcript buffer on active Agent Focus switch"
+            );
+            self.transcript_buffer.clear();
+            self.tool_runner.clear_last_dispatch();
+        }
+        self.last_focused_agent_id = current_focus;
+    }
+
     async fn sync_from_runtime(&mut self) {
         self.refresh_voice_config_from_store();
+        self.sync_focus_transition();
         let st = self.runtime.status();
         self.gates.set_muted(st.muted);
         self.gates.set_ptt_active(st.ptt_active);
@@ -925,6 +948,7 @@ impl OrchestratorHarness {
     }
 
     async fn handle_tool_completion(&mut self, done: ToolCompletion) {
+        self.sync_focus_transition();
         let outcome =
             self.tool_runner
                 .finish_tool_call(done, &self.registry, &mut self.transcript_buffer);
@@ -1116,6 +1140,7 @@ impl OrchestratorHarness {
                 info!(call_id = %call_id, tool = %name, "orchestrator tool call requested");
                 debug!(call_id = %call_id, tool = %name, args = %arguments, "orchestrator tool call arguments");
                 self.mark_active();
+                self.sync_focus_transition();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
                 if let Some((agent_id, dedup_output)) = self.tool_runner.match_duplicate_dispatch(
