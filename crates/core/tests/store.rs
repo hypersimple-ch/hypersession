@@ -376,8 +376,8 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
-    assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
-    assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
+    assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
+    assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 }
 
 #[test]

@@ -16,6 +16,7 @@ use crate::realtime::{ProviderEndpointConfig, VoiceError};
 
 const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+const GEMINI_TOOL_USAGE_SPIKE_MIN_DELTA: u64 = 4_000;
 const GEMINI_VAD_END_OF_SPEECH_SENSITIVITY: &str = "END_SENSITIVITY_LOW";
 const GEMINI_VAD_SILENCE_DURATION_MS: u32 = 1_100;
 
@@ -332,11 +333,9 @@ impl RealtimeModel for GeminiLiveModel {
             in_flight_tool_calls: 0,
             started_with_tools: !config.tools.is_empty(),
             non_minimal_thinking: is_non_minimal_thinking(cfg.thinking_level.as_deref()),
-            context_limit_tokens: if cfg.compression_trigger_tokens > 0 {
-                cfg.compression_trigger_tokens
-            } else {
-                GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS
-            },
+            context_limit_tokens: GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS,
+            last_steady_prompt_tokens: None,
+            pending_tool_response_usage: false,
             cumulative_usage: GeminiUsageMetadata::default(),
             usage_turns: 0,
             usage_summary_logged: false,
@@ -354,6 +353,8 @@ pub struct GeminiLiveSession {
     started_with_tools: bool,
     non_minimal_thinking: bool,
     context_limit_tokens: u64,
+    last_steady_prompt_tokens: Option<u64>,
+    pending_tool_response_usage: bool,
     cumulative_usage: GeminiUsageMetadata,
     usage_turns: u64,
     usage_summary_logged: bool,
@@ -427,16 +428,37 @@ impl GeminiLiveSession {
                 cumulative_total_tokens = total.total_tokens,
                 "gemini live turn usage"
             );
-            let used_tokens = parsed
-                .total_tokens
-                .max(parsed.prompt_tokens.saturating_add(parsed.response_tokens));
-            out.push(ModelEvent::UsageUpdated {
-                used_tokens,
-                limit_tokens: Some(self.context_limit_tokens),
-                prompt_tokens: parsed.prompt_tokens,
-                response_tokens: parsed.response_tokens,
-                total_tokens: parsed.total_tokens,
-            });
+            let is_tool_prompt_spike = self.pending_tool_response_usage
+                && self.last_steady_prompt_tokens.is_some_and(|prev| {
+                    parsed.prompt_tokens > prev.saturating_mul(2)
+                        && parsed.prompt_tokens.saturating_sub(prev)
+                            >= GEMINI_TOOL_USAGE_SPIKE_MIN_DELTA
+                });
+            if is_tool_prompt_spike {
+                self.pending_tool_response_usage = false;
+                debug!(
+                    provider = "gemini",
+                    prompt_tokens = parsed.prompt_tokens,
+                    last_steady_prompt_tokens = self.last_steady_prompt_tokens,
+                    "suppressing Gemini Live tool-response prompt token spike from context meter"
+                );
+            } else {
+                if parsed.prompt_tokens > 0 {
+                    self.last_steady_prompt_tokens = Some(parsed.prompt_tokens);
+                }
+                let used_tokens = if parsed.prompt_tokens > 0 || parsed.response_tokens > 0 {
+                    parsed.prompt_tokens.saturating_add(parsed.response_tokens)
+                } else {
+                    parsed.total_tokens
+                };
+                out.push(ModelEvent::UsageUpdated {
+                    used_tokens,
+                    limit_tokens: Some(self.context_limit_tokens),
+                    prompt_tokens: parsed.prompt_tokens,
+                    response_tokens: parsed.response_tokens,
+                    total_tokens: parsed.total_tokens,
+                });
+            }
         }
 
         if let Some(go_away) = event.get("goAway") {
@@ -523,6 +545,7 @@ impl GeminiLiveSession {
                 self.flush_user_transcript(&mut out);
                 self.flush_assistant_transcript(&mut out);
                 if !in_progress && self.in_flight_tool_calls == 0 {
+                    self.pending_tool_response_usage = false;
                     out.push(ModelEvent::TurnBoundary {
                         provider: VoiceProvider::Gemini,
                         response_id: None,
@@ -656,6 +679,7 @@ impl RealtimeSession for GeminiLiveSession {
         output: &Value,
     ) -> Result<(), VoiceError> {
         self.in_flight_tool_calls = self.in_flight_tool_calls.saturating_sub(1);
+        self.pending_tool_response_usage = true;
         debug!(
             provider = "gemini",
             call_id,
