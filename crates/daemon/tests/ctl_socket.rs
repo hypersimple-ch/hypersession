@@ -806,3 +806,685 @@ async fn ctl_focus_tui_preserves_logical_focus_and_attention_queue() {
 
     server.shutdown().await;
 }
+
+struct FakeMultiSocketTransport {
+    sockets: Vec<String>,
+    windows: std::sync::Mutex<Vec<hypersession_terminal::KittyWindowInfo>>,
+    focus_calls: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl FakeMultiSocketTransport {
+    fn new(sockets: Vec<&str>, windows: Vec<hypersession_terminal::KittyWindowInfo>) -> Self {
+        Self {
+            sockets: sockets.into_iter().map(str::to_string).collect(),
+            windows: std::sync::Mutex::new(windows),
+            focus_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_focus_calls(&self) -> Vec<(String, u64)> {
+        std::mem::take(&mut *self.focus_calls.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl hypersession_terminal::TerminalTransport for FakeMultiSocketTransport {
+    async fn discover_sockets(
+        &self,
+    ) -> Result<Vec<String>, hypersession_terminal::TransportError> {
+        Ok(self.sockets.clone())
+    }
+
+    async fn list_windows(
+        &self,
+        socket: &str,
+    ) -> Result<Vec<hypersession_terminal::KittyWindowInfo>, hypersession_terminal::TransportError>
+    {
+        if !self.sockets.iter().any(|s| s == socket) {
+            return Err(hypersession_terminal::TransportError::SocketUnavailable(
+                format!("unknown socket: {socket}"),
+            ));
+        }
+        Ok(self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.socket == socket)
+            .cloned()
+            .collect())
+    }
+
+    async fn focus_window(
+        &self,
+        socket: &str,
+        window_id: u64,
+    ) -> Result<(), hypersession_terminal::TransportError> {
+        let mut wins = self.windows.lock().unwrap();
+        let Some(target_tab) = wins
+            .iter()
+            .find(|w| w.socket == socket && w.window_id == window_id)
+            .map(|w| w.tab_id)
+        else {
+            return Err(hypersession_terminal::TransportError::SocketUnavailable(
+                format!("window {window_id} closed on {socket}"),
+            ));
+        };
+        for w in wins.iter_mut() {
+            if w.socket == socket {
+                let is_target = w.window_id == window_id;
+                w.os_window_focused = true;
+                w.tab_focused = target_tab == w.tab_id;
+                w.window_focused = is_target;
+                w.is_focused = is_target;
+            }
+        }
+        self.focus_calls
+            .lock()
+            .unwrap()
+            .push((socket.to_string(), window_id));
+        Ok(())
+    }
+
+    async fn close_window(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+    ) -> Result<(), hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+
+    async fn get_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _lines: usize,
+    ) -> Result<String, hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+
+    async fn send_text(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _text: &str,
+        _bracketed_paste: bool,
+    ) -> Result<(), hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+
+    async fn send_key(
+        &self,
+        _socket: &str,
+        _window_id: u64,
+        _keys: &[&str],
+    ) -> Result<(), hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+
+    async fn launch_tab(
+        &self,
+        _socket: &str,
+        _cwd: &std::path::Path,
+        _title: Option<&str>,
+        _cmd: &[String],
+    ) -> Result<u64, hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+
+    async fn omp_ipc_request(
+        &self,
+        _pid: u32,
+        _request: &hypersession_terminal::OmpIpcRequest,
+    ) -> Result<hypersession_terminal::OmpIpcResponse, hypersession_terminal::TransportError> {
+        unimplemented!()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FakeCompositorCall {
+    FocusByPid(u32),
+    FocusByAddress(String),
+    SwitchWorkspace(i64),
+}
+
+struct FakeCompositorControl {
+    active: bool,
+    windows: std::sync::Mutex<Vec<hypersession_terminal::ActiveWindow>>,
+    active_address: std::sync::Mutex<Option<String>>,
+    active_workspace: std::sync::Mutex<Option<hypersession_terminal::ActiveWorkspace>>,
+    calls: std::sync::Mutex<Vec<FakeCompositorCall>>,
+}
+
+impl FakeCompositorControl {
+    fn new(
+        active: bool,
+        windows: Vec<hypersession_terminal::ActiveWindow>,
+        active_address: Option<&str>,
+        active_workspace: Option<hypersession_terminal::ActiveWorkspace>,
+    ) -> Self {
+        Self {
+            active,
+            windows: std::sync::Mutex::new(windows),
+            active_address: std::sync::Mutex::new(active_address.map(str::to_string)),
+            active_workspace: std::sync::Mutex::new(active_workspace),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_calls(&self) -> Vec<FakeCompositorCall> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    fn active_window_address(&self) -> Option<String> {
+        self.active_address.lock().unwrap().clone()
+    }
+
+    fn active_workspace_id(&self) -> Option<i64> {
+        self.active_workspace.lock().unwrap().as_ref().map(|w| w.id)
+    }
+
+    fn remove_window(&self, address: &str) {
+        self.windows.lock().unwrap().retain(|w| w.address != address);
+        let mut active = self.active_address.lock().unwrap();
+        if active.as_deref() == Some(address) {
+            *active = None;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl hypersession_terminal::CompositorControl for FakeCompositorControl {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    async fn active_window(
+        &self,
+    ) -> Result<Option<hypersession_terminal::ActiveWindow>, hypersession_terminal::CompositorError>
+    {
+        let addr = self.active_address.lock().unwrap().clone();
+        let Some(addr) = addr else {
+            return Ok(None);
+        };
+        Ok(self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.address == addr)
+            .cloned())
+    }
+
+    async fn active_workspace(
+        &self,
+    ) -> Result<
+        Option<hypersession_terminal::ActiveWorkspace>,
+        hypersession_terminal::CompositorError,
+    > {
+        Ok(self.active_workspace.lock().unwrap().clone())
+    }
+
+    async fn focus_window_by_pid(&self, pid: u32) -> Result<(), hypersession_terminal::CompositorError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(FakeCompositorCall::FocusByPid(pid));
+        let found = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.pid == pid)
+            .cloned()
+            .ok_or_else(|| {
+                hypersession_terminal::CompositorError::WindowNotFound(format!("pid:{pid}"))
+            })?;
+        *self.active_address.lock().unwrap() = Some(found.address);
+        if let Some(ws_id) = found.workspace_id {
+            *self.active_workspace.lock().unwrap() = Some(hypersession_terminal::ActiveWorkspace {
+                id: ws_id,
+                name: ws_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn focus_window_by_address(
+        &self,
+        address: &str,
+    ) -> Result<(), hypersession_terminal::CompositorError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(FakeCompositorCall::FocusByAddress(address.to_string()));
+        let found = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.address == address)
+            .cloned()
+            .ok_or_else(|| {
+                hypersession_terminal::CompositorError::WindowNotFound(format!(
+                    "address:{address}"
+                ))
+            })?;
+        *self.active_address.lock().unwrap() = Some(found.address);
+        if let Some(ws_id) = found.workspace_id {
+            *self.active_workspace.lock().unwrap() = Some(hypersession_terminal::ActiveWorkspace {
+                id: ws_id,
+                name: ws_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn switch_workspace(
+        &self,
+        workspace_id: i64,
+    ) -> Result<(), hypersession_terminal::CompositorError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(FakeCompositorCall::SwitchWorkspace(workspace_id));
+        *self.active_address.lock().unwrap() = None;
+        *self.active_workspace.lock().unwrap() = Some(hypersession_terminal::ActiveWorkspace {
+            id: workspace_id,
+            name: workspace_id.to_string(),
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_hyprland_toggles_non_kitty_window_across_workspaces() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock],
+        vec![kitty_window(tui_sock, 1, 10, false)],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        true,
+        vec![
+            ActiveWindow {
+                address: "0xtui".to_string(),
+                pid: 4242,
+                class: "kitty".to_string(),
+                workspace_id: Some(1),
+            },
+            ActiveWindow {
+                address: "0xfirefox".to_string(),
+                pid: 9001,
+                class: "firefox".to_string(),
+                workspace_id: Some(3),
+            },
+        ],
+        Some("0xfirefox"),
+        Some(ActiveWorkspace {
+            id: 3,
+            name: "3".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(compositor.active_window_address().as_deref(), Some("0xtui"));
+    assert_eq!(compositor.take_calls(), vec![FakeCompositorCall::FocusByPid(4242)]);
+    assert_eq!(transport.take_focus_calls(), vec![(tui_sock.to_string(), 10)]);
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(compositor.active_window_address().as_deref(), Some("0xfirefox"));
+    assert_eq!(compositor.active_workspace_id(), Some(3));
+    assert_eq!(
+        compositor.take_calls(),
+        vec![FakeCompositorCall::FocusByAddress("0xfirefox".to_string())]
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_hyprland_toggles_separate_kitty_os_window_and_pane() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let other_sock = "unix:/tmp/kitty-5555";
+    let mut other_pane = kitty_window(other_sock, 2, 52, false);
+    other_pane.os_window_id = 2;
+    other_pane.os_window_focused = true;
+    other_pane.tab_focused = true;
+    other_pane.window_focused = true;
+    other_pane.is_focused = true;
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock, other_sock],
+        vec![
+            kitty_window(tui_sock, 1, 10, false),
+            kitty_window(other_sock, 2, 51, false),
+            other_pane,
+        ],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        true,
+        vec![
+            ActiveWindow {
+                address: "0xtui".to_string(),
+                pid: 4242,
+                class: "kitty".to_string(),
+                workspace_id: Some(1),
+            },
+            ActiveWindow {
+                address: "0xkit2".to_string(),
+                pid: 5555,
+                class: "kitty".to_string(),
+                workspace_id: Some(2),
+            },
+        ],
+        Some("0xkit2"),
+        Some(ActiveWorkspace {
+            id: 2,
+            name: "2".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    // Jump to TUI from separate Kitty OS window (0xkit2, pane 52).
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(compositor.take_calls(), vec![FakeCompositorCall::FocusByPid(4242)]);
+    assert_eq!(transport.take_focus_calls(), vec![(tui_sock.to_string(), 10)]);
+
+    // Toggle back restores both Hyprland OS window and exact Kitty pane.
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(
+        compositor.take_calls(),
+        vec![FakeCompositorCall::FocusByAddress("0xkit2".to_string())]
+    );
+    assert_eq!(
+        transport.take_focus_calls(),
+        vec![(other_sock.to_string(), 52)]
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_hyprland_toggles_empty_workspace() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock],
+        vec![kitty_window(tui_sock, 1, 10, false)],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        true,
+        vec![ActiveWindow {
+            address: "0xtui".to_string(),
+            pid: 4242,
+            class: "kitty".to_string(),
+            workspace_id: Some(1),
+        }],
+        None,
+        Some(ActiveWorkspace {
+            id: 7,
+            name: "7".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(compositor.take_calls(), vec![FakeCompositorCall::FocusByPid(4242)]);
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(compositor.active_workspace_id(), Some(7));
+    assert_eq!(
+        compositor.take_calls(),
+        vec![FakeCompositorCall::SwitchWorkspace(7)]
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_hyprland_background_kitty_raises_tui_and_remembers_active_window() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    // TUI tab reports is_focused=true inside Kitty, even though another Hyprland window has OS focus.
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock],
+        vec![kitty_window(tui_sock, 1, 10, true)],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        true,
+        vec![
+            ActiveWindow {
+                address: "0xtui".to_string(),
+                pid: 4242,
+                class: "kitty".to_string(),
+                workspace_id: Some(1),
+            },
+            ActiveWindow {
+                address: "0xeditor".to_string(),
+                pid: 8888,
+                class: "code".to_string(),
+                workspace_id: Some(4),
+            },
+        ],
+        Some("0xeditor"),
+        Some(ActiveWorkspace {
+            id: 4,
+            name: "4".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    // Must raise the TUI rather than toggling away, and remember 0xeditor.
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(compositor.active_window_address().as_deref(), Some("0xtui"));
+    assert_eq!(compositor.take_calls(), vec![FakeCompositorCall::FocusByPid(4242)]);
+
+    // Second invocation now toggles back to 0xeditor.
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(
+        compositor.take_calls(),
+        vec![FakeCompositorCall::FocusByAddress("0xeditor".to_string())]
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_hyprland_closed_window_stays_on_tui_and_clears_stale_target() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock],
+        vec![kitty_window(tui_sock, 1, 10, false)],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        true,
+        vec![
+            ActiveWindow {
+                address: "0xtui".to_string(),
+                pid: 4242,
+                class: "kitty".to_string(),
+                workspace_id: Some(1),
+            },
+            ActiveWindow {
+                address: "0xdead".to_string(),
+                pid: 7777,
+                class: "firefox".to_string(),
+                workspace_id: Some(2),
+            },
+        ],
+        Some("0xdead"),
+        Some(ActiveWorkspace {
+            id: 2,
+            name: "2".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(compositor.active_window_address().as_deref(), Some("0xtui"));
+
+    // Close the remembered Hyprland window before toggling back.
+    compositor.remove_window("0xdead");
+    let _ = compositor.take_calls();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_already_focused")));
+    assert_eq!(compositor.active_window_address().as_deref(), Some("0xtui"));
+
+    // Stale target cleared: next press does not retry focus_window_by_address("0xdead").
+    let _ = compositor.take_calls();
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_already_focused")));
+    assert!(compositor.take_calls().is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_focus_tui_falls_back_to_kitty_only_when_hyprland_inactive() {
+    use hypersession_terminal::{ActiveWindow, ActiveWorkspace, KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let tui_sock = "unix:/tmp/kitty-4242";
+    let transport = Arc::new(FakeMultiSocketTransport::new(
+        vec![tui_sock],
+        vec![
+            kitty_window(tui_sock, 1, 10, false),
+            kitty_window(tui_sock, 2, 20, true),
+        ],
+    ));
+    let compositor = Arc::new(FakeCompositorControl::new(
+        false, // Hyprland inactive
+        vec![ActiveWindow {
+            address: "0xignored".to_string(),
+            pid: 9999,
+            class: "firefox".to_string(),
+            workspace_id: Some(5),
+        }],
+        Some("0xignored"),
+        Some(ActiveWorkspace {
+            id: 5,
+            name: "5".to_string(),
+        }),
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_compositor(compositor.clone()),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(tui_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")));
+    assert_eq!(transport.take_focus_calls(), vec![(tui_sock.to_string(), 10)]);
+    assert!(compositor.take_calls().is_empty());
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")));
+    assert_eq!(transport.take_focus_calls(), vec![(tui_sock.to_string(), 20)]);
+    assert!(compositor.take_calls().is_empty());
+
+    server.shutdown().await;
+}
