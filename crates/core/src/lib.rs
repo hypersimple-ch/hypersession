@@ -9,7 +9,7 @@ pub mod types;
 
 pub use attention::{
     agent_priority_rank, attention_reason_for_status, cmp_agents_by_attention_priority,
-    default_attention_summary, evaluate_turn_boundary, format_silent_context_sync,
+    default_attention_summary, derive_attention_items, evaluate_turn_boundary,
     format_turn_boundary_prompt, format_turn_boundary_prompt_with_questions, preview_turn_boundary,
 };
 pub use config::{

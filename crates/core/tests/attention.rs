@@ -1,7 +1,7 @@
 use hypersession_core::{
     Agent, AgentCli, AgentStatus, AttentionReason, PendingQuestion, QuestionOption, Store,
     TurnBoundaryDecision, agent_priority_rank, cmp_agents_by_attention_priority,
-    evaluate_turn_boundary, format_silent_context_sync, format_turn_boundary_prompt,
+    evaluate_turn_boundary, format_turn_boundary_prompt,
 };
 use std::path::PathBuf;
 
@@ -204,10 +204,6 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_agents() {
     assert!(prompt2.contains("Nav"));
     assert!(prompt2.contains("CSS build failed"));
     assert!(prompt2.contains("Retry build?"));
-
-    let sync = format_silent_context_sync("Nav", "Fixed padding", None);
-    assert!(sync.contains("Nav"));
-    assert!(sync.contains("Fixed padding"));
 }
 
 #[test]

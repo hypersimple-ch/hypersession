@@ -51,7 +51,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
     assert_eq!(after_reg.len(), 1);
     assert_eq!(after_reg[0].reason, AttentionReason::Idle);
 
-    // 1. Keyboard normal completion in focused Kitty window -> SilentContextSync AND still queued (Completed)
+    // 1. Keyboard normal completion in focused Kitty window -> unified AttentionEnqueued (Completed)
+    // and NO synthetic [CONTEXT_SYNC] system message written to SQLite.
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -75,8 +76,9 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .await
         .unwrap();
 
-    assert!(matches!(ev1, Some(RuntimeEvent::SilentContextSync { .. })));
-    assert!(matches!(rx.try_recv(), Ok(RuntimeEvent::SilentContextSync { .. })));
+    assert!(matches!(ev1, Some(RuntimeEvent::AttentionEnqueued { .. })));
+    assert!(matches!(rx.try_recv(), Ok(RuntimeEvent::AttentionEnqueued { .. })));
+    assert!(store.list_orchestrator_messages(10).unwrap().is_empty());
     let after_focused_kb = store.list_attention().unwrap();
     assert_eq!(after_focused_kb.len(), 1);
     assert_eq!(after_focused_kb[0].reason, AttentionReason::Completed);
@@ -475,7 +477,7 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
     let agent_id = store.list_agents(false).unwrap()[0].id.clone();
     backend.set_agent_focused(&agent_id, true);
 
-    // Focused window with kitty_focused: None -> SilentContextSync, NO Attention Queue
+    // Focused window with kitty_focused: None -> unified AttentionEnqueued (no is_agent_focused IPC)
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -496,9 +498,10 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
         .await
         .unwrap();
     assert!(
-        matches!(ev_focused, Some(RuntimeEvent::SilentContextSync { .. })),
-        "expected SilentContextSync for focused omp window, got {ev_focused:?}"
+        matches!(ev_focused, Some(RuntimeEvent::AttentionEnqueued { .. })),
+        "expected AttentionEnqueued for focused omp window, got {ev_focused:?}"
     );
+    assert!(store.list_orchestrator_messages(10).unwrap().is_empty());
     let att_after_focused = store.list_attention().unwrap();
     assert_eq!(att_after_focused.len(), 1);
     assert_eq!(att_after_focused[0].reason, AttentionReason::Completed);
