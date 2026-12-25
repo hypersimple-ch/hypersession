@@ -571,7 +571,10 @@ impl SettingsState {
     pub fn save_notice(&self) -> String {
         let immediate_changed = self.config.default_worker_cli != self.original.default_worker_cli
             || self.config.default_worker_model != self.original.default_worker_model
-            || self.config.project_roots != self.original.project_roots;
+            || self.config.project_roots != self.original.project_roots
+            || self.config.summarizer_api_url != self.original.summarizer_api_url
+            || self.config.summarizer_api_key != self.original.summarizer_api_key
+            || self.config.summarizer_model != self.original.summarizer_model;
 
         let reconnect_changed = self.config.voice_provider != self.original.voice_provider
             || (self.config.voice_speed - self.original.voice_speed).abs() > f32::EPSILON
@@ -590,20 +593,17 @@ impl SettingsState {
             || self.config.gemini_language != self.original.gemini_language
             || self.config.gemini_thinking_level != self.original.gemini_thinking_level
             || self.config.gemini_custom_vocabulary != self.original.gemini_custom_vocabulary
-            || self.config.gemini_api_base_url != self.original.gemini_api_base_url
-            || self.config.summarizer_api_url != self.original.summarizer_api_url
-            || self.config.summarizer_api_key != self.original.summarizer_api_key
-            || self.config.summarizer_model != self.original.summarizer_model;
+            || self.config.gemini_api_base_url != self.original.gemini_api_base_url;
 
         match (immediate_changed, reconnect_changed) {
             (true, true) => {
-                "Settings saved. Worker defaults and project roots apply immediately; voice, summarizer, and API key changes apply on next voice reconnect or daemon restart.".to_string()
+                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately; voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
             (true, false) => {
-                "Settings saved. Worker defaults and project roots apply immediately.".to_string()
+                "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately.".to_string()
             }
             (false, true) => {
-                "Settings saved. Voice, summarizer, and API key changes apply on next voice reconnect or daemon restart.".to_string()
+                "Settings saved. Voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
             (false, false) => "Settings saved.".to_string(),
         }
