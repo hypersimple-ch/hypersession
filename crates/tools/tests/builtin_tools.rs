@@ -24,6 +24,7 @@ struct FakeWorkerBackend {
     models: Mutex<Vec<String>>,
     skills: Mutex<Vec<SkillEntry>>,
     screen_text: Mutex<String>,
+    transcript: Mutex<Option<(std::path::PathBuf, Vec<hypersession_terminal::TranscriptEntry>)>>,
     next_spawn_pid: Mutex<u32>,
     dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
     slash_dispatches: Mutex<Vec<(String, String, DispatchMode)>>,
@@ -151,6 +152,9 @@ impl WorkerBackend for FakeWorkerBackend {
         _worker: &Worker,
         _max_turns: usize,
     ) -> Result<WorkerContext, TransportError> {
+        if let Some((path, entries)) = self.transcript.lock().unwrap().clone() {
+            return Ok(WorkerContext::Transcript { path, entries });
+        }
         Ok(WorkerContext::ScreenText {
             text: self.screen_text.lock().unwrap().clone(),
         })
@@ -654,9 +658,13 @@ async fn reset_worker_branch_tool_handles_clean_dirty_and_force_and_dispatches_c
         .await;
     assert_eq!(spawned["ok"], true, "{spawned}");
     let worker_id = spawned["worker"]["id"].as_str().unwrap().to_string();
-    let wt_path = spawned["worker"]["worktree_path"]
-        .as_str()
-        .map(std::path::PathBuf::from)
+    assert!(spawned["worker"].get("worktree_path").is_none());
+    assert!(spawned["worker"].get("repo_path").is_none());
+    let wt_path = store
+        .get_worker(&worker_id)
+        .unwrap()
+        .unwrap()
+        .worktree_path
         .unwrap_or_else(|| repo.clone());
 
     // Clean reset succeeds and dispatches /clear.
@@ -815,4 +823,333 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     assert_eq!(missing["ok"], false, "{missing}");
     assert_eq!(missing["status"], "not_found");
     assert!(missing["suggestions"].as_array().unwrap().is_empty());
+}
+
+fn assert_compact_worker(w: &serde_json::Value, label: &str) {
+    assert!(w.get("id").is_some(), "{label}: missing id in {w}");
+    assert!(w.get("name").is_some(), "{label}: missing name in {w}");
+    assert!(w.get("cli").is_some(), "{label}: missing cli in {w}");
+    assert!(w.get("status").is_some(), "{label}: missing status in {w}");
+    for forbidden in [
+        "kitty_socket",
+        "transcript_path",
+        "repo_path",
+        "worktree_path",
+        "created_at",
+        "updated_at",
+        "pid",
+        "proc_start_time",
+        "kitty_window_id",
+        "session_id",
+        "adopted",
+        "last_turn_source",
+        "last_cursor",
+        "pending_question",
+    ] {
+        assert!(
+            w.get(forbidden).is_none(),
+            "{label}: unexpected internal field '{forbidden}' in {w}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_tools_return_compact_worker_json_including_call_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let projects_root = dir.path().join("projects");
+    let proj_repo = projects_root.join("beta");
+    init_git_repo(&proj_repo);
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeWorkerBackend::with_defaults());
+    *backend.skills.lock().unwrap() = vec![SkillEntry {
+        name: "review".into(),
+        slash_command: "/review".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: repo.join("review.md"),
+    }];
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let registry = builtin_tool_registry(runtime);
+
+    store
+        .upsert_worker(&Worker {
+            id: "w-compact".into(),
+            cli: WorkerCli::Omp,
+            name: "Compact".into(),
+            adopted: false,
+            pid: 7001,
+            proc_start_time: Some(42),
+            kitty_socket: Some("unix:/tmp/kitty-secret".into()),
+            kitty_window_id: Some(7),
+            session_id: Some("sess-1".into()),
+            transcript_path: Some("/tmp/secret-transcript.jsonl".into()),
+            repo_path: repo.clone(),
+            worktree_path: Some(dir.path().join("wt")),
+            branch_name: Some("worker/compact".into()),
+            model: Some("anthropic/claude-sonnet-5-5".into()),
+            status: WorkerStatus::Running,
+            last_summary: Some("Working".into()),
+            needs_from_user: Some("".into()), // empty must be omitted
+            pending_question: Some(PendingQuestion {
+                request_id: "q1".into(),
+                question: "Continue?".into(),
+                options: vec![QuestionOption {
+                    id: "opt-1".into(),
+                    label: "Yes".into(),
+                    description: None,
+                    selected: false,
+                }],
+                multi_select: false,
+                raw_html: None,
+                created_at: "2026-12-24T00:00:00Z".into(),
+            }),
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .unwrap();
+    store.set_focus(Some("w-compact")).unwrap();
+
+    // list_workers
+    let list = registry
+        .execute("list_workers", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(list["ok"], true, "{list}");
+    let w = &list["workers"][0];
+    assert_compact_worker(w, "list_workers");
+    assert_eq!(w["branch_name"], "worker/compact");
+    assert_eq!(w["model"], "anthropic/claude-sonnet-5-5");
+    assert_eq!(w["last_summary"], "Working");
+    assert!(w.get("needs_from_user").is_none(), "empty needs_from_user must be omitted");
+
+    // dispatch_to_worker
+    let dispatch = registry
+        .execute(
+            "dispatch_to_worker",
+            json!({ "worker": "w-compact", "message": "hello" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(dispatch["ok"], true, "{dispatch}");
+    assert_compact_worker(&dispatch["worker"], "dispatch_to_worker");
+
+    // call_skill
+    let skill = registry
+        .execute(
+            "call_skill",
+            json!({ "worker": "w-compact", "skill": "review" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(skill["ok"], true, "{skill}");
+    assert_eq!(skill["status"], "dispatched");
+    assert_compact_worker(&skill["worker"], "call_skill");
+
+    // answer_worker_question (requires AwaitingInput status)
+    {
+        let mut w = store.get_worker("w-compact").unwrap().unwrap();
+        w.status = WorkerStatus::NeedsInput;
+        store.upsert_worker(&w).unwrap();
+    }
+    let answer = registry
+        .execute(
+            "answer_worker_question",
+            json!({ "worker": "w-compact", "answer": "Yes" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_compact_worker(&answer["worker"], "answer_worker_question");
+
+    // switch_focus
+    let focus = registry
+        .execute(
+            "switch_focus",
+            json!({ "worker": "w-compact" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(focus["ok"], true, "{focus}");
+    assert_compact_worker(&focus["worker"], "switch_focus");
+
+    // control_worker_cli
+    let ctrl = registry
+        .execute(
+            "control_worker_cli",
+            json!({ "worker": "w-compact", "action": "compact" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(ctrl["ok"], true, "{ctrl}");
+    assert_compact_worker(&ctrl["worker"], "control_worker_cli");
+
+    // create_worker
+    let created = registry
+        .execute(
+            "create_worker",
+            json!({ "project": "beta", "useWorktree": true, "focus": false }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_compact_worker(&created["worker"], "create_worker");
+    let created_id = created["worker"]["id"].as_str().unwrap().to_string();
+
+    // cancel_worker
+    let cancelled = registry
+        .execute(
+            "cancel_worker",
+            json!({ "worker": &created_id }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert_compact_worker(&cancelled["worker"], "cancel_worker");
+
+    // reset_worker_branch
+    let reset = registry
+        .execute(
+            "reset_worker_branch",
+            json!({ "worker": &created_id, "baseBranch": "main" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert_compact_worker(&reset["worker"], "reset_worker_branch");
+
+    // archive_worker
+    let archived = registry
+        .execute(
+            "archive_worker",
+            json!({ "worker": &created_id }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(archived["ok"], true, "{archived}");
+    assert_compact_worker(&archived["worker"], "archive_worker");
+}
+
+#[tokio::test]
+async fn read_worker_context_enforces_budgets_and_omits_transcript_path() {
+    use hypersession_terminal::{TranscriptEntry, TranscriptRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let cfg = AppConfig::defaults(db.clone(), sock);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeWorkerBackend::with_defaults());
+    *backend.screen_text.lock().unwrap() = "x".repeat(6_000);
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = builtin_tool_registry(runtime);
+
+    store
+        .upsert_worker(&Worker {
+            id: "w-ctx".into(),
+            cli: WorkerCli::Omp,
+            name: "CtxWorker".into(),
+            adopted: false,
+            pid: 7002,
+            proc_start_time: Some(42),
+            kitty_socket: Some("unix:/tmp/kitty-secret".into()),
+            kitty_window_id: Some(8),
+            session_id: Some("sess-2".into()),
+            transcript_path: Some("/tmp/secret-transcript.jsonl".into()),
+            repo_path: dir.path().to_path_buf(),
+            worktree_path: None,
+            branch_name: Some("worker/ctx".into()),
+            model: None,
+            status: WorkerStatus::Running,
+            last_summary: None,
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    // Oversized ScreenText is tail-truncated with truncated: true.
+    let screen = registry
+        .execute(
+            "read_worker_context",
+            json!({ "worker": "w-ctx", "limit": 10 }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(screen["ok"], true, "{screen}");
+    assert_eq!(screen["kind"], "screen_text");
+    assert_eq!(screen["truncated"], true);
+    let text = screen["text"].as_str().unwrap();
+    assert!(text.starts_with("… [truncated]\n"));
+    assert!(text.chars().count() <= 4_020);
+
+    // Oversized Transcript omits path, caps per-entry at 600 chars, keeps newest within 4,000 total.
+    let entries: Vec<TranscriptEntry> = (0..10)
+        .map(|i| TranscriptEntry {
+            role: if i % 2 == 0 {
+                TranscriptRole::User
+            } else {
+                TranscriptRole::Assistant
+            },
+            text: format!("entry-{i:02} {}", "a".repeat(800)),
+            tool_name: None,
+            timestamp: Some("2026-12-24T00:00:00Z".into()),
+            question: None,
+        })
+        .collect();
+    *backend.transcript.lock().unwrap() =
+        Some((dir.path().join("secret.jsonl"), entries));
+
+    let tx = registry
+        .execute(
+            "read_worker_context",
+            json!({ "worker": "w-ctx", "limit": 10 }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(tx["ok"], true, "{tx}");
+    assert_eq!(tx["kind"], "transcript");
+    assert!(tx.get("path").is_none(), "transcript path must be omitted: {tx}");
+    assert_eq!(tx["truncated"], true);
+    let returned = tx["entries"].as_array().unwrap();
+    assert!(returned.len() < 10, "expected global budget trimming");
+    let mut total_chars = 0usize;
+    for entry in returned {
+        let len = entry["text"].as_str().unwrap().chars().count();
+        assert!(len <= 600, "entry exceeded 600 chars: {len}");
+        total_chars += len;
+    }
+    assert!(total_chars <= 4_000, "total exceeded 4,000 chars: {total_chars}");
+    // Newest entry must be preserved.
+    assert!(
+        returned
+            .last()
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("entry-09 ")
+    );
 }

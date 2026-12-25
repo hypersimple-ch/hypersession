@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hypersession_core::ToolSpec;
+use hypersession_core::{ToolSpec, compact_text};
 use hypersession_daemon::{DaemonError, DaemonRuntime, WorkerContext};
 use serde_json::{Value, json};
 
-use crate::groups::helpers::{opt_str, resolve_optional_worker_id};
+use crate::groups::helpers::{compact_worker_json, opt_str, resolve_optional_worker_id};
 use crate::{Tool, ToolContext};
 
 pub const GROUP_WORKERS_READ: &str = "workers.read";
+pub const MAX_CONTEXT_ENTRY_CHARS: usize = 600;
+pub const MAX_CONTEXT_TOTAL_CHARS: usize = 4_000;
 
 pub fn tools(runtime: Arc<DaemonRuntime>) -> Vec<Arc<dyn Tool>> {
     vec![
@@ -64,9 +66,10 @@ impl Tool for ListWorkersTool {
             .store()
             .get_focus()
             .map_err(|e| e.to_string())?;
+        let compact_workers: Vec<Value> = workers.iter().map(compact_worker_json).collect();
         Ok(json!({
             "focusedWorkerId": focused,
-            "workers": workers,
+            "workers": compact_workers,
         }))
     }
 }
@@ -176,15 +179,60 @@ impl Tool for ReadWorkerContextTool {
             .await
             .map_err(|e| e.to_string())?;
         match ctx {
-            WorkerContext::Transcript { path, entries } => Ok(json!({
-                "kind": "transcript",
-                "path": path,
-                "entries": entries,
-            })),
-            WorkerContext::ScreenText { text } => Ok(json!({
-                "kind": "screen_text",
-                "text": text,
-            })),
+            WorkerContext::Transcript { entries, .. } => {
+                let mut total_chars = 0usize;
+                let mut truncated = false;
+                let mut kept_rev = Vec::new();
+                for entry in entries.into_iter().rev() {
+                    let collapsed_len = entry
+                        .text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .count();
+                    let text = compact_text(&entry.text, MAX_CONTEXT_ENTRY_CHARS);
+                    if collapsed_len > MAX_CONTEXT_ENTRY_CHARS {
+                        truncated = true;
+                    }
+                    let len = text.chars().count();
+                    if !kept_rev.is_empty() && total_chars + len > MAX_CONTEXT_TOTAL_CHARS {
+                        truncated = true;
+                        break;
+                    }
+                    total_chars += len;
+                    kept_rev.push(json!({
+                        "role": entry.role,
+                        "text": text,
+                    }));
+                }
+                kept_rev.reverse();
+                let mut out = json!({
+                    "kind": "transcript",
+                    "entries": kept_rev,
+                });
+                if truncated {
+                    out["truncated"] = json!(true);
+                }
+                Ok(out)
+            }
+            WorkerContext::ScreenText { text } => {
+                let char_count = text.chars().count();
+                if char_count > MAX_CONTEXT_TOTAL_CHARS {
+                    let skip = char_count - MAX_CONTEXT_TOTAL_CHARS;
+                    let tail: String = text.chars().skip(skip).collect();
+                    Ok(json!({
+                        "kind": "screen_text",
+                        "text": format!("… [truncated]\n{tail}"),
+                        "truncated": true,
+                    }))
+                } else {
+                    Ok(json!({
+                        "kind": "screen_text",
+                        "text": text,
+                    }))
+                }
+            }
         }
     }
 }
