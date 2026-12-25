@@ -806,3 +806,85 @@ async fn ctl_focus_tui_preserves_logical_focus_and_attention_queue() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ctl_focus_tui_invalidates_previous_target_on_focus_lost() {
+    use hypersession_terminal::{KittyAgentBackend, TuiWindowTarget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let kitty_sock = "unix:/tmp/kitty-4242";
+    let transport = Arc::new(FakeTerminalTransport::new(
+        kitty_sock,
+        vec![
+            kitty_window(kitty_sock, 1, 10, false), // TUI
+            kitty_window(kitty_sock, 2, 20, true),  // Editor (initial active)
+            kitty_window(kitty_sock, 3, 30, false), // Agent
+        ],
+    ));
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport.clone(), test_discovery_paths(dir.path()))
+            .with_hyprland_raise(false),
+    );
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(kitty_sock.to_string()),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let server = start_ctl_server(sock.clone(), runtime.clone()).await.unwrap();
+
+    // 1. Jump from Editor (20) to TUI (10), lose focus, return manually to TUI, press again -> no-op.
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(
+        matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")),
+        "expected tui_focused, got {resp:?}"
+    );
+    assert_eq!(transport.focused_window_id(), Some(10));
+
+    // User switches away (TUI emits FocusLost -> clears remembered target).
+    runtime.clear_previous_focus_target();
+    transport.set_focused_window(Some(20));
+    // User manually returns to TUI without invoking focus-tui.
+    transport.set_focused_window(Some(10));
+    let _ = transport.take_focus_calls();
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(
+        matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_already_focused")),
+        "expected tui_already_focused after FocusLost invalidation, got {resp:?}"
+    );
+    assert!(transport.take_focus_calls().is_empty());
+
+    // 2. Jump from Editor (20) to TUI (10), then focus Agent (30) (emitting FocusLost).
+    // Pressing focus-tui from Agent (30) returns to TUI (10) and remembers Agent (30).
+    transport.set_focused_window(Some(20));
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(
+        matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")),
+        "expected tui_focused, got {resp:?}"
+    );
+
+    runtime.clear_previous_focus_target();
+    transport.set_focused_window(Some(30));
+
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(
+        matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("tui_focused")),
+        "expected tui_focused from Agent, got {resp:?}"
+    );
+    assert_eq!(transport.focused_window_id(), Some(10));
+
+    // Pressing again in TUI toggles back to the Agent (30), not the stale Editor (20).
+    let resp = send_ctl_request(&sock, &CtlRequest::FocusTui).await.unwrap();
+    assert!(
+        matches!(resp, CtlResponse::Ok { ref message, .. } if message.as_deref() == Some("previous_window_focused")),
+        "expected previous_window_focused back to Agent, got {resp:?}"
+    );
+    assert_eq!(transport.focused_window_id(), Some(30));
+
+    server.shutdown().await;
+}

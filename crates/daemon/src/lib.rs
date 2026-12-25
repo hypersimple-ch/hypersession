@@ -256,6 +256,11 @@ impl DaemonRuntime {
         Ok(outcome)
     }
 
+    /// Clears any remembered previous `focus-tui` target (for example when the TUI loses focus).
+    pub fn clear_previous_focus_target(&self) {
+        self.backend.clear_previous_focus_target();
+    }
+
     pub fn summarizer(&self) -> &TurnSummarizer {
         self.events.summarizer()
     }

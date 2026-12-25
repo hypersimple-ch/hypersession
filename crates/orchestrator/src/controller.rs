@@ -265,6 +265,10 @@ impl RuntimeFrontend for OrchestratorController {
                 self.notify_changed();
                 Ok(FrontendOutcome::AgentArchived { agent })
             }
+            FrontendCommand::TuiFocusLost => {
+                self.runtime.clear_previous_focus_target();
+                Ok(FrontendOutcome::Ack)
+            }
         }
     }
 }

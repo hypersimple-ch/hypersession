@@ -400,3 +400,160 @@ async fn controller_executes_restore_restore_all_and_archive_commands() {
     assert_eq!(archived.id, "w-i3");
     assert_eq!(archived.status, AgentStatus::Archived);
 }
+
+#[tokio::test]
+async fn controller_tui_focus_lost_clears_previous_focus_target() {
+    use hypersession_core::FrontendOutcome;
+    use hypersession_terminal::{FocusTuiOutcome, KittyAgentBackend, KittyWindowInfo, TuiWindowTarget};
+    use std::sync::Mutex;
+
+    struct ToggleTransport {
+        windows: Mutex<Vec<KittyWindowInfo>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hypersession_terminal::TerminalTransport for ToggleTransport {
+        async fn discover_sockets(&self) -> Result<Vec<String>, hypersession_terminal::TransportError> {
+            Ok(vec!["unix:/tmp/kitty-ctrl".to_string()])
+        }
+        async fn list_windows(
+            &self,
+            _socket: &str,
+        ) -> Result<Vec<KittyWindowInfo>, hypersession_terminal::TransportError> {
+            Ok(self.windows.lock().unwrap().clone())
+        }
+        async fn focus_window(
+            &self,
+            _socket: &str,
+            window_id: u64,
+        ) -> Result<(), hypersession_terminal::TransportError> {
+            for win in self.windows.lock().unwrap().iter_mut() {
+                win.is_focused = win.window_id == window_id;
+                win.window_focused = win.window_id == window_id;
+            }
+            Ok(())
+        }
+        async fn close_window(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+        ) -> Result<(), hypersession_terminal::TransportError> {
+            Ok(())
+        }
+        async fn get_text(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _lines: usize,
+        ) -> Result<String, hypersession_terminal::TransportError> {
+            Ok(String::new())
+        }
+        async fn send_text(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _text: &str,
+            _bracketed_paste: bool,
+        ) -> Result<(), hypersession_terminal::TransportError> {
+            Ok(())
+        }
+        async fn send_key(
+            &self,
+            _socket: &str,
+            _window_id: u64,
+            _keys: &[&str],
+        ) -> Result<(), hypersession_terminal::TransportError> {
+            Ok(())
+        }
+        async fn launch_tab(
+            &self,
+            _socket: &str,
+            _cwd: &std::path::Path,
+            _title: Option<&str>,
+            _cmd: &[String],
+        ) -> Result<u64, hypersession_terminal::TransportError> {
+            Ok(99)
+        }
+        async fn omp_ipc_request(
+            &self,
+            _pid: u32,
+            _request: &hypersession_terminal::OmpIpcRequest,
+        ) -> Result<hypersession_terminal::OmpIpcResponse, hypersession_terminal::TransportError>
+        {
+            Err(hypersession_terminal::TransportError::SocketUnavailable(
+                "unsupported".to_string(),
+            ))
+        }
+    }
+
+    let kitty_sock = "unix:/tmp/kitty-ctrl".to_string();
+    let transport = Arc::new(ToggleTransport {
+        windows: Mutex::new(vec![
+            KittyWindowInfo {
+                socket: kitty_sock.clone(),
+                os_window_id: 1,
+                tab_id: 1,
+                window_id: 10,
+                title: Some("tui".to_string()),
+                pid: 1010,
+                cwd: None,
+                cmdline: Vec::new(),
+                is_focused: false,
+                os_window_focused: true,
+                tab_focused: false,
+                window_focused: false,
+                foreground_processes: Vec::new(),
+            },
+            KittyWindowInfo {
+                socket: kitty_sock.clone(),
+                os_window_id: 1,
+                tab_id: 2,
+                window_id: 20,
+                title: Some("editor".to_string()),
+                pid: 2020,
+                cwd: None,
+                cmdline: Vec::new(),
+                is_focused: true,
+                os_window_focused: true,
+                tab_focused: true,
+                window_focused: true,
+                foreground_processes: Vec::new(),
+            },
+        ]),
+    });
+    let paths = DiscoveryPaths {
+        hypersession_agents_dir: PathBuf::from("/tmp/hypersession-nonexistent-56-ctrl"),
+        session_bridge_dir: PathBuf::from("/tmp/hypersession-nonexistent-56-ctrl-omp"),
+        proc_root: PathBuf::from("/proc"),
+        agy_summaries_db_path: None,
+    };
+    let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(
+        KittyAgentBackend::new(transport, paths).with_hyprland_raise(false),
+    );
+    let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
+    runtime.set_tui_window(Some(TuiWindowTarget {
+        kitty_socket: Some(kitty_sock),
+        kitty_window_id: Some(10),
+        kitty_pid: Some(4242),
+    }));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime.clone(), registry);
+
+    // Jump from editor (20) to TUI (10): remembers editor.
+    assert_eq!(runtime.focus_tui().await.unwrap(), FocusTuiOutcome::TuiFocused);
+
+    // Dispatch TuiFocusLost through OrchestratorController (RuntimeFrontend seam).
+    let outcome = controller
+        .execute(FrontendCommand::TuiFocusLost)
+        .await
+        .unwrap();
+    assert_eq!(outcome, FrontendOutcome::Ack);
+
+    // Invoking focus_tui again while in TUI must now be a clean no-op.
+    assert_eq!(
+        runtime.focus_tui().await.unwrap(),
+        FocusTuiOutcome::TuiAlreadyFocused
+    );
+}

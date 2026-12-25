@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
@@ -12,7 +12,7 @@ use hypersession_core::{
 use hypersession_tui::{
     KeyAction, SettingsField, SettingsKeyOutcome, SettingsState, SpawnForm, SpawnKeyOutcome,
     TuiState, handle_key_event, handle_settings_key_event, handle_spawn_key_event,
-    render_snapshot, render_snapshot_with_state,
+    handle_terminal_event, render_snapshot, render_snapshot_with_state,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -1691,5 +1691,25 @@ async fn tui_recovery_keybindings_and_footer_hints() {
                 force: false,
             },
         ]
+    );
+}
+
+#[tokio::test]
+async fn focus_lost_event_dispatches_tui_focus_lost_command() {
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
+
+    // FocusGained should NOT clear the remembered target.
+    handle_terminal_event(&Event::FocusGained, &frontend)
+        .await
+        .unwrap();
+    assert!(frontend.recorded_commands().is_empty());
+
+    // FocusLost must dispatch FrontendCommand::TuiFocusLost through RuntimeFrontend.
+    handle_terminal_event(&Event::FocusLost, &frontend)
+        .await
+        .unwrap();
+    assert_eq!(
+        frontend.recorded_commands(),
+        vec![FrontendCommand::TuiFocusLost]
     );
 }

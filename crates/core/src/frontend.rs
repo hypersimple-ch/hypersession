@@ -98,6 +98,7 @@ pub enum FrontendCommand {
         #[serde(default)]
         force: bool,
     },
+    TuiFocusLost,
 }
 
 fn default_true() -> bool {
