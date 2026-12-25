@@ -688,18 +688,12 @@ fn list_agents_with_conn(
     conn: &Connection,
     include_archived: bool,
 ) -> Result<Vec<Agent>, StoreError> {
-    let sql = if include_archived {
-        r#"
-        SELECT
-            id, cli, name, adopted, pid, proc_start_time,
-            kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-            repo_path, worktree_path, branch_name, model, status, previous_status,
-            attention_since, last_summary, needs_from_user, pending_question_json,
-            last_turn_source, last_cursor, created_at, updated_at
-        FROM agents
-        ORDER BY created_at ASC, rowid ASC
-        "#
+    let where_clause = if include_archived {
+        ""
     } else {
+        "WHERE status != 'archived'"
+    };
+    let sql = format!(
         r#"
         SELECT
             id, cli, name, adopted, pid, proc_start_time,
@@ -708,11 +702,11 @@ fn list_agents_with_conn(
             attention_since, last_summary, needs_from_user, pending_question_json,
             last_turn_source, last_cursor, created_at, updated_at
         FROM agents
-        WHERE status != 'archived'
+        {where_clause}
         ORDER BY created_at ASC, rowid ASC
         "#
-    };
-    let mut stmt = conn.prepare(sql)?;
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_agent)?;
     let mut out = Vec::new();
     for row in rows {
@@ -722,6 +716,7 @@ fn list_agents_with_conn(
 }
 
 fn list_attention_with_conn(conn: &Connection) -> Result<Vec<AttentionItem>, StoreError> {
+    // Keep this ORDER BY in sync with `cmp_agents_by_attention_priority` in `crates/core/src/attention.rs`.
     let mut stmt = conn.prepare(
         r#"
         SELECT
@@ -745,7 +740,7 @@ fn list_attention_with_conn(conn: &Connection) -> Result<Vec<AttentionItem>, Sto
             END ASC,
             COALESCE(NULLIF(TRIM(attention_since), ''), updated_at) ASC,
             created_at ASC,
-            rowid ASC
+            id ASC
         "#,
     )?;
     let rows = stmt.query_map([], |row| {

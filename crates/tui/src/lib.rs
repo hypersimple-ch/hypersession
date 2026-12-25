@@ -266,6 +266,149 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
 }
 
 /// Dispatches terminal lifecycle events (such as `Event::FocusLost`) through the frontend seam.
+/// Handles a single main-screen key event against `snapshot`, updating `tui_state`
+/// and dispatching any resulting `FrontendCommand`s through `frontend`.
+/// Returns `true` if the user requested to quit.
+pub async fn dispatch_main_key_event(
+    key: KeyEvent,
+    snapshot: &FrontendSnapshot,
+    tui_state: &mut TuiState,
+    frontend: &dyn RuntimeFrontend,
+    log_visible_rows: usize,
+) -> bool {
+    tui_state.status_notice = None;
+    match handle_key_event(key) {
+        KeyAction::Quit => return true,
+        KeyAction::SelectPrevAgent => {
+            tui_state.move_up(snapshot.agents.len());
+        }
+        KeyAction::SelectNextAgent => {
+            tui_state.move_down(snapshot.agents.len());
+        }
+        KeyAction::FocusSelectedAgent => {
+            if let Some(agent_id) = tui_state.selected_agent_id(snapshot)
+                && let Err(err) = frontend
+                    .execute(FrontendCommand::SwitchFocus {
+                        agent_id: agent_id.to_string(),
+                    })
+                    .await
+            {
+                error!(%err, agent_id, "failed to switch focus from TUI");
+                tui_state.status_notice = Some(format!("Focus error: {err}"));
+            }
+        }
+        KeyAction::RestoreSelectedAgent => {
+            if let Some(agent) = tui_state.selected_agent(snapshot) {
+                if agent.status != AgentStatus::Interrupted {
+                    tui_state.status_notice = Some(format!("{} is not interrupted", agent.name));
+                } else {
+                    match frontend
+                        .execute(FrontendCommand::RestoreAgent {
+                            agent_id: agent.id.clone(),
+                            resume_turn: None,
+                            prompt: None,
+                            focus: true,
+                        })
+                        .await
+                    {
+                        Ok(FrontendOutcome::AgentRestored { agent }) => {
+                            tui_state.status_notice = Some(format!("Restored {}", agent.name));
+                        }
+                        Ok(_) => {
+                            tui_state.status_notice = Some(format!("Restored {}", agent.name));
+                        }
+                        Err(err) => {
+                            error!(%err, agent_id = %agent.id, "failed to restore agent from TUI");
+                            tui_state.status_notice = Some(format!("Restore error: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        KeyAction::RestoreAllInterrupted => {
+            match frontend
+                .execute(FrontendCommand::RestoreAllAgents {
+                    resume_turn: None,
+                    prompt: None,
+                })
+                .await
+            {
+                Ok(FrontendOutcome::AgentsRestored { restored, failed }) => {
+                    tui_state.status_notice = if failed.is_empty() {
+                        Some(format!("Restored {} interrupted agent(s)", restored.len()))
+                    } else {
+                        Some(format!(
+                            "Restored {}, failed {}",
+                            restored.len(),
+                            failed.len()
+                        ))
+                    };
+                }
+                Ok(_) => {
+                    tui_state.status_notice = Some("Restored interrupted agents".to_string());
+                }
+                Err(err) => {
+                    error!(%err, "failed to restore all interrupted agents from TUI");
+                    tui_state.status_notice = Some(format!("Restore all error: {err}"));
+                }
+            }
+        }
+        KeyAction::ArchiveSelectedAgent => {
+            if let Some(agent) = tui_state.selected_agent(snapshot) {
+                match frontend
+                    .execute(FrontendCommand::ArchiveAgent {
+                        agent_id: agent.id.clone(),
+                        force: false,
+                    })
+                    .await
+                {
+                    Ok(FrontendOutcome::AgentArchived { agent }) => {
+                        tui_state.status_notice = Some(format!("Archived {}", agent.name));
+                    }
+                    Ok(_) => {
+                        tui_state.status_notice = Some(format!("Archived {}", agent.name));
+                    }
+                    Err(err) => {
+                        error!(%err, agent_id = %agent.id, "failed to archive agent from TUI");
+                        tui_state.status_notice = Some(format!("Archive error: {err}"));
+                    }
+                }
+            }
+        }
+        KeyAction::OpenSpawnPrompt => {
+            tui_state.spawn_form = Some(SpawnForm::default());
+        }
+        KeyAction::OpenSettings => match frontend.execute(FrontendCommand::LoadSettings).await {
+            Ok(FrontendOutcome::SettingsLoaded { config }) => {
+                tui_state.settings = Some(SettingsState::new(config));
+            }
+            Ok(_) => {
+                tui_state.status_notice =
+                    Some("Settings load returned unexpected outcome".to_string());
+            }
+            Err(err) => {
+                error!(%err, "failed to load settings from TUI");
+                tui_state.status_notice = Some(format!("Settings load failed: {err}"));
+            }
+        },
+        KeyAction::ScrollLogUp => {
+            let total = snapshot.messages.len() + snapshot.streaming_messages.len();
+            tui_state.scroll_log_up(total, log_visible_rows);
+        }
+        KeyAction::ScrollLogDown => {
+            let total = snapshot.messages.len() + snapshot.streaming_messages.len();
+            tui_state.scroll_log_down(total, log_visible_rows);
+        }
+        KeyAction::Ctl(req) => {
+            let _ = frontend
+                .execute(FrontendCommand::Ctl { request: req })
+                .await;
+        }
+        KeyAction::None => {}
+    }
+    false
+}
+
 pub async fn handle_terminal_event(
     event: &Event,
     frontend: &dyn RuntimeFrontend,
@@ -383,175 +526,24 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                 continue;
                             }
 
-                            tui_state.status_notice = None;
-                            match handle_key_event(key) {
-                                KeyAction::Quit => break,
-                                KeyAction::SelectPrevAgent => {
-                                    tui_state.move_up(snapshot.agents.len());
-                                }
-                                KeyAction::SelectNextAgent => {
-                                    tui_state.move_down(snapshot.agents.len());
-                                }
-                                KeyAction::FocusSelectedAgent => {
-                                    if let Some(agent_id) = tui_state.selected_agent_id(&snapshot)
-                                        && let Err(err) = frontend
-                                            .execute(FrontendCommand::SwitchFocus {
-                                                agent_id: agent_id.to_string(),
-                                            })
-                                            .await
-                                    {
-                                        error!(%err, agent_id, "failed to switch focus from TUI");
-                                        tui_state.status_notice =
-                                            Some(format!("Focus error: {err}"));
-                                    }
-                                }
-                                KeyAction::RestoreSelectedAgent => {
-                                    if let Some(agent) = tui_state.selected_agent(&snapshot) {
-                                        if agent.status != AgentStatus::Interrupted {
-                                            tui_state.status_notice = Some(format!(
-                                                "{} is not interrupted",
-                                                agent.name
-                                            ));
-                                        } else {
-                                            match frontend
-                                                .execute(FrontendCommand::RestoreAgent {
-                                                    agent_id: agent.id.clone(),
-                                                    resume_turn: None,
-                                                    prompt: None,
-                                                    focus: true,
-                                                })
-                                                .await
-                                            {
-                                                Ok(FrontendOutcome::AgentRestored { agent }) => {
-                                                    tui_state.status_notice =
-                                                        Some(format!("Restored {}", agent.name));
-                                                }
-                                                Ok(_) => {
-                                                    tui_state.status_notice =
-                                                        Some(format!("Restored {}", agent.name));
-                                                }
-                                                Err(err) => {
-                                                    error!(%err, agent_id = %agent.id, "failed to restore agent from TUI");
-                                                    tui_state.status_notice =
-                                                        Some(format!("Restore error: {err}"));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                KeyAction::RestoreAllInterrupted => {
-                                    match frontend
-                                        .execute(FrontendCommand::RestoreAllAgents {
-                                            resume_turn: None,
-                                            prompt: None,
-                                        })
-                                        .await
-                                    {
-                                        Ok(FrontendOutcome::AgentsRestored {
-                                            restored,
-                                            failed,
-                                        }) => {
-                                            tui_state.status_notice = if failed.is_empty() {
-                                                Some(format!(
-                                                    "Restored {} interrupted agent(s)",
-                                                    restored.len()
-                                                ))
-                                            } else {
-                                                Some(format!(
-                                                    "Restored {}, failed {}",
-                                                    restored.len(),
-                                                    failed.len()
-                                                ))
-                                            };
-                                        }
-                                        Ok(_) => {
-                                            tui_state.status_notice = Some(
-                                                "Restored interrupted agents".to_string(),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            error!(%err, "failed to restore all interrupted agents from TUI");
-                                            tui_state.status_notice =
-                                                Some(format!("Restore all error: {err}"));
-                                        }
-                                    }
-                                }
-                                KeyAction::ArchiveSelectedAgent => {
-                                    if let Some(agent) = tui_state.selected_agent(&snapshot) {
-                                        match frontend
-                                            .execute(FrontendCommand::ArchiveAgent {
-                                                agent_id: agent.id.clone(),
-                                                force: false,
-                                            })
-                                            .await
-                                        {
-                                            Ok(FrontendOutcome::AgentArchived { agent }) => {
-                                                tui_state.status_notice =
-                                                    Some(format!("Archived {}", agent.name));
-                                            }
-                                            Ok(_) => {
-                                                tui_state.status_notice =
-                                                    Some(format!("Archived {}", agent.name));
-                                            }
-                                            Err(err) => {
-                                                error!(%err, agent_id = %agent.id, "failed to archive agent from TUI");
-                                                tui_state.status_notice =
-                                                    Some(format!("Archive error: {err}"));
-                                            }
-                                        }
-                                    }
-                                }
-                                KeyAction::OpenSpawnPrompt => {
-                                    tui_state.spawn_form = Some(SpawnForm::default());
-                                }
-                                KeyAction::OpenSettings => {
-                                    match frontend.execute(FrontendCommand::LoadSettings).await {
-                                        Ok(FrontendOutcome::SettingsLoaded { config }) => {
-                                            tui_state.settings = Some(SettingsState::new(config));
-                                        }
-                                        Ok(_) => {
-                                            tui_state.status_notice =
-                                                Some("Settings load returned unexpected outcome".to_string());
-                                        }
-                                        Err(err) => {
-                                            error!(%err, "failed to load settings from TUI");
-                                            tui_state.status_notice =
-                                                Some(format!("Settings load failed: {err}"));
-                                        }
-                                    }
-                                }
-                                KeyAction::ScrollLogUp => {
-                                    let rows = terminal
-                                        .size()
-                                        .map(|s| {
-                                            ((s.height.saturating_sub(5) as usize * 66) / 100)
-                                                .saturating_sub(2)
-                                                .max(4)
-                                        })
-                                        .unwrap_or(16);
-                                    let total = snapshot.messages.len()
-                                        + snapshot.streaming_messages.len();
-                                    tui_state.scroll_log_up(total, rows);
-                                }
-                                KeyAction::ScrollLogDown => {
-                                    let rows = terminal
-                                        .size()
-                                        .map(|s| {
-                                            ((s.height.saturating_sub(5) as usize * 66) / 100)
-                                                .saturating_sub(2)
-                                                .max(4)
-                                        })
-                                        .unwrap_or(16);
-                                    let total = snapshot.messages.len()
-                                        + snapshot.streaming_messages.len();
-                                    tui_state.scroll_log_down(total, rows);
-                                }
-                                KeyAction::Ctl(req) => {
-                                    let _ = frontend
-                                        .execute(FrontendCommand::Ctl { request: req })
-                                        .await;
-                                }
-                                KeyAction::None => {}
+                            let log_visible_rows = terminal
+                                .size()
+                                .map(|s| {
+                                    ((s.height.saturating_sub(5) as usize * 66) / 100)
+                                        .saturating_sub(2)
+                                        .max(4)
+                                })
+                                .unwrap_or(16);
+                            if dispatch_main_key_event(
+                                key,
+                                &snapshot,
+                                &mut tui_state,
+                                frontend.as_ref(),
+                                log_visible_rows,
+                            )
+                            .await
+                            {
+                                break;
                             }
                         }
                         Some(Ok(ev)) => {
@@ -1062,49 +1054,32 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 
     for word in text.split_whitespace() {
         let word_len = word.chars().count();
-        if current.is_empty() {
-            if word_len <= width {
-                current.push_str(word);
-                current_len = word_len;
-            } else {
-                let mut chunk = String::new();
-                let mut chunk_len = 0usize;
-                for ch in word.chars() {
-                    if chunk_len == width {
-                        lines.push(chunk);
-                        chunk = String::new();
-                        chunk_len = 0;
-                    }
-                    chunk.push(ch);
-                    chunk_len += 1;
-                }
-                current = chunk;
-                current_len = chunk_len;
-            }
-        } else if current_len + 1 + word_len <= width {
+        if !current.is_empty() && current_len + 1 + word_len <= width {
             current.push(' ');
             current.push_str(word);
             current_len += 1 + word_len;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if word_len <= width {
+            current.push_str(word);
+            current_len = word_len;
         } else {
-            lines.push(current);
-            if word_len <= width {
-                current = word.to_string();
-                current_len = word_len;
-            } else {
-                let mut chunk = String::new();
-                let mut chunk_len = 0usize;
-                for ch in word.chars() {
-                    if chunk_len == width {
-                        lines.push(chunk);
-                        chunk = String::new();
-                        chunk_len = 0;
-                    }
-                    chunk.push(ch);
-                    chunk_len += 1;
+            let mut chunk = String::new();
+            let mut chunk_len = 0usize;
+            for ch in word.chars() {
+                if chunk_len == width {
+                    lines.push(chunk);
+                    chunk = String::new();
+                    chunk_len = 0;
                 }
-                current = chunk;
-                current_len = chunk_len;
+                chunk.push(ch);
+                chunk_len += 1;
             }
+            current = chunk;
+            current_len = chunk_len;
         }
     }
 

@@ -11,8 +11,8 @@ use hypersession_core::{
 };
 use hypersession_tui::{
     KeyAction, SettingsField, SettingsKeyOutcome, SettingsState, SpawnForm, SpawnKeyOutcome,
-    TuiState, handle_key_event, handle_settings_key_event, handle_spawn_key_event,
-    handle_terminal_event, render_snapshot, render_snapshot_with_state,
+    TuiState, dispatch_main_key_event, handle_key_event, handle_settings_key_event,
+    handle_spawn_key_event, handle_terminal_event, render_snapshot, render_snapshot_with_state,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -804,8 +804,10 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     cfg.summarizer_api_key = Some("sk-sum-secret-000".into());
 
     let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
-    let mut state = TuiState::default();
-    state.settings = Some(SettingsState::new(cfg));
+    let state = TuiState {
+        settings: Some(SettingsState::new(cfg)),
+        ..TuiState::default()
+    };
 
     let mut terminal = Terminal::new(TestBackend::new(110, 46)).unwrap();
     terminal
@@ -1915,5 +1917,57 @@ fn tui_wraps_long_summary_and_needs_from_user_in_full_width_pane() {
     assert!(
         first_summary_row < last_summary_row,
         "expected long summary to wrap across multiple rows:\n{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn tui_priority_reordered_actions_enter_r_shift_r_and_x_target_selected_agent() {
+    let mut snap = empty_snapshot(VoiceProvider::Openai);
+    // Insertion order: [Idle, Interrupted, NeedsInput].
+    // Priority order:  [NeedsInput (w-need), Interrupted (w-int), Idle (w-idle)].
+    snap.agents = vec![
+        make_agent("w-idle", "Idler", AgentStatus::Idle, Some("2026-12-24T00:03:00Z"), "2026-12-24T00:00:01Z", None, None),
+        make_agent("w-int", "Stopped", AgentStatus::Interrupted, Some("2026-12-24T00:02:00Z"), "2026-12-24T00:00:02Z", None, None),
+        make_agent("w-need", "Blocker", AgentStatus::NeedsInput, Some("2026-12-24T00:01:00Z"), "2026-12-24T00:00:03Z", None, None),
+    ];
+    let frontend = FakeFrontend::new(snap.clone());
+    let mut state = TuiState::default();
+
+    // Index 0 in priority order is w-need (last in raw insertion order).
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+    // `r` on a non-Interrupted selected Agent sets a notice and emits no command.
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+    assert_eq!(state.status_notice.as_deref(), Some("Blocker is not interrupted"));
+
+    // Move down to index 1 in priority order: w-int (Interrupted).
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), &snap, &mut state, &frontend, 16).await);
+
+    // Move down to index 2 in priority order: w-idle (first in raw insertion order).
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+    assert!(!dispatch_main_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &snap, &mut state, &frontend, 16).await);
+
+    assert_eq!(
+        frontend.recorded_commands(),
+        vec![
+            FrontendCommand::SwitchFocus {
+                agent_id: "w-need".into(),
+            },
+            FrontendCommand::RestoreAgent {
+                agent_id: "w-int".into(),
+                resume_turn: None,
+                prompt: None,
+                focus: true,
+            },
+            FrontendCommand::RestoreAllAgents {
+                resume_turn: None,
+                prompt: None,
+            },
+            FrontendCommand::ArchiveAgent {
+                agent_id: "w-idle".into(),
+                force: false,
+            },
+        ]
     );
 }

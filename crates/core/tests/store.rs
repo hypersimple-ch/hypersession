@@ -1032,3 +1032,35 @@ fn store_migrates_legacy_attention_queue_backfills_attention_since_and_drops_tab
     assert_eq!(snap.attention.len(), 2);
     assert_eq!(snap.attention[0].agent_id, "a-backfill");
 }
+
+#[test]
+fn list_attention_final_tie_breaker_matches_cmp_agents_by_attention_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+
+    // Insert in reverse lexicographical id order with identical status, attention_since,
+    // created_at, and updated_at so only the final tie-breaker distinguishes them.
+    let ts = "2026-12-25T01:00:00Z";
+    for (id, pid) in [("w-z", 4001), ("w-a", 4002), ("w-m", 4003)] {
+        let mut agent = sample_agent(id, AgentCli::Omp, pid, Some(pid as u64));
+        agent.status = AgentStatus::Completed;
+        agent.attention_since = Some(ts.into());
+        agent.created_at = ts.into();
+        agent.updated_at = ts.into();
+        agent.last_summary = Some(format!("{id} done"));
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    let mut agents = store.list_agents(false).unwrap();
+    agents.sort_by(hypersession_core::cmp_agents_by_attention_priority);
+    let comparator_order: Vec<String> = agents.into_iter().map(|a| a.id).collect();
+    let store_order: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+
+    assert_eq!(comparator_order, vec!["w-a", "w-m", "w-z"]);
+    assert_eq!(store_order, comparator_order);
+}
