@@ -109,6 +109,10 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert!(dispatch_mode_desc.contains("until the Agent stops its current turn on both omp and agy"));
     let create_spec = spec_by_name["create_agent"];
     assert!(
+        create_spec.parameters["properties"].get("name").is_none(),
+        "create_agent must not expose a name parameter"
+    );
+    assert!(
         create_spec
             .description
             .contains("never ask for a model or task first")
@@ -238,7 +242,6 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             "create_agent",
             json!({
                 "project": "alpha",
-                "name": "agent-alpha",
                 "provider": "omp",
                 "model": "anthropic/claude-sonnet-5-5",
                 "prompt": "Fix login bug",
@@ -250,6 +253,11 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .await;
     assert_eq!(r["ok"], true, "{r}");
     let agent_id = r["agent"]["id"].as_str().unwrap().to_string();
+    let agent_name = r["agent"]["name"].as_str().unwrap().to_string();
+    assert!(
+        hypersession_daemon::DEFAULT_AGENT_NAMES.contains(&agent_name.as_str()),
+        "unexpected auto name {agent_name}"
+    );
 
     // 4. list_agents
     let r = registry
@@ -268,7 +276,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute(
             "dispatch_to_agent",
             json!({
-                "agent": "agent-alpha",
+                "agent": &agent_name,
                 "message": "Run cargo test"
             }),
             ToolContext::default(),
@@ -285,7 +293,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute(
             "dispatch_to_agent",
             json!({
-                "agent": "agent-alpha",
+                "agent": &agent_name,
                 "message": "After current turn",
                 "mode": "queue"
             }),
@@ -316,7 +324,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute(
             "control_agent_cli",
             json!({
-                "agent": "agent-alpha",
+                "agent": &agent_name,
                 "action": "set_model",
                 "value": "anthropic/claude-opus-5-5"
             }),
@@ -375,7 +383,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute(
             "dispatch_to_agent",
             json!({
-                "agent": "agent-alpha",
+                "agent": &agent_name,
                 "message": "Yes",
                 "option": 1
             }),
@@ -439,7 +447,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["decision"]["kind"], "focus_next", "{r}");
     assert_eq!(r["decision"]["candidate"]["agent_id"], agent_id);
-    assert_eq!(r["decision"]["candidate"]["agent_name"], "agent-alpha");
+    assert_eq!(r["decision"]["candidate"]["agent_name"], agent_name);
     assert_eq!(r["decision"]["candidate"]["reason"], "completed");
     assert_eq!(r["decision"]["candidate"]["summary"], "Alpha finished");
     assert_eq!(r["decision"]["candidate"]["needs_from_user"], "Review");
@@ -456,7 +464,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let r = registry
         .execute(
             "cancel_agent",
-            json!({ "agent": "agent-alpha" }),
+            json!({ "agent": &agent_name }),
             ToolContext::default(),
         )
         .await;
@@ -466,7 +474,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     let r = registry
         .execute(
             "archive_agent",
-            json!({ "agent": "agent-alpha", "force": false }),
+            json!({ "agent": &agent_name, "force": false }),
             ToolContext::default(),
         )
         .await;
@@ -525,11 +533,12 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
-    // First spawn omits name, provider, model, and baseBranch.
+    // First spawn passes a stray `name` field (simulating a hallucinated model arg)
+    // and omits provider, model, and baseBranch: `name` must be ignored and auto-assigned.
     let r1 = registry
         .execute(
             "create_agent",
-            json!({ "project": "alpha", "focus": false }),
+            json!({ "project": "alpha", "name": "Chibatafae", "focus": false }),
             ToolContext::default(),
         )
         .await;
