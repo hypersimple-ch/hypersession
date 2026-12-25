@@ -299,6 +299,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus) -> Agent {
         branch_name: None,
         model: None,
         status,
+        previous_status: None,
         last_summary: None,
         needs_from_user: None,
         pending_question: None,

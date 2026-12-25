@@ -24,6 +24,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> A
         branch_name: Some("main".into()),
         model: Some("gpt-5".into()),
         status: AgentStatus::Running,
+        previous_status: None,
         last_summary: Some("Working on auth".into()),
         needs_from_user: None,
         pending_question: None,
@@ -844,4 +845,131 @@ fn attention_queue_supports_idle_orders_by_urgency_then_fifo_and_preserves_same_
         .find(|i| i.agent_id == "a-idle")
         .unwrap();
     assert_eq!(escalated.created_at, "2026-12-25T00:02:00Z");
+}
+
+#[test]
+fn store_persists_interrupted_status_previous_status_migration_and_attention_order() {
+    use hypersession_core::AgentEvent;
+
+    assert_eq!(AgentStatus::Interrupted.as_str(), "interrupted");
+    assert_eq!(AgentStatus::parse("interrupted"), Some(AgentStatus::Interrupted));
+    assert_eq!(AttentionReason::Interrupted.as_str(), "interrupted");
+    assert_eq!(
+        AttentionReason::parse("interrupted"),
+        Some(AttentionReason::Interrupted)
+    );
+
+    // Shutdown defaults clean to false when omitted in JSON.
+    let ev: AgentEvent =
+        serde_json::from_str(r#"{"type":"shutdown","cli":"omp","pid":42}"#).unwrap();
+    assert_eq!(
+        ev,
+        AgentEvent::Shutdown {
+            cli: AgentCli::Omp,
+            pid: 42,
+            clean: false,
+        }
+    );
+
+    // Simulate a legacy DB without previous_status and with the old idx_agents_live_unique.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                session_name TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX idx_agents_live_unique
+                ON agents (cli, pid, COALESCE(proc_start_time, -1))
+                WHERE status != 'archived';
+            INSERT INTO agents (
+                id, cli, name, adopted, pid, proc_start_time, repo_path, status, created_at, updated_at
+            ) VALUES (
+                'old-1', 'agy', 'Legacy', 0, 7777, 12345, '/tmp/repo', 'interrupted',
+                '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z'
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Opening twice confirms idempotent migration.
+    let store = Store::open(&db_path).unwrap();
+    drop(store);
+    let store = Store::open(&db_path).unwrap();
+
+    let legacy = store.get_agent("old-1").unwrap().unwrap();
+    assert_eq!(legacy.status, AgentStatus::Interrupted);
+    assert_eq!(legacy.previous_status, None);
+
+    // Interrupted rows are excluded from idx_agents_live_unique so a reused PID is allowed.
+    let mut reused = sample_agent("new-1", AgentCli::Agy, 7777, Some(12345));
+    reused.previous_status = Some(AgentStatus::Running);
+    store.upsert_agent(&reused).unwrap();
+    assert_eq!(
+        store.get_agent("new-1").unwrap().unwrap().previous_status,
+        Some(AgentStatus::Running)
+    );
+    // Interrupted agents remain visible in non-archived listings.
+    let non_archived: Vec<String> = store
+        .list_agents(false)
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert!(non_archived.contains(&"old-1".to_string()));
+    assert!(non_archived.contains(&"new-1".to_string()));
+
+    // ADR-0008 urgency order: needs_input (0), failed (1), interrupted (2), completed (3), idle (4).
+    for (id, reason, ts) in [
+        ("u-idle", AttentionReason::Idle, "2026-12-25T00:00:01Z"),
+        ("u-comp", AttentionReason::Completed, "2026-12-25T00:00:02Z"),
+        ("u-int", AttentionReason::Interrupted, "2026-12-25T00:00:03Z"),
+        ("u-fail", AttentionReason::Failed, "2026-12-25T00:00:04Z"),
+        ("u-in", AttentionReason::NeedsInput, "2026-12-25T00:00:05Z"),
+    ] {
+        store
+            .upsert_attention(&AttentionItem {
+                id: format!("att-{id}"),
+                agent_id: id.into(),
+                agent_name: id.into(),
+                reason,
+                summary: id.into(),
+                needs_from_user: None,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+            })
+            .unwrap();
+    }
+    let ordered: Vec<String> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.agent_id)
+        .collect();
+    assert_eq!(ordered, vec!["u-in", "u-fail", "u-int", "u-comp", "u-idle"]);
 }

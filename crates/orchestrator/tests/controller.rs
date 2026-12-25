@@ -50,6 +50,7 @@ fn sample_agent(id: &str, name: &str) -> Agent {
         branch_name: Some("main".to_string()),
         model: None,
         status: AgentStatus::Running,
+        previous_status: None,
         last_summary: Some("Working".to_string()),
         needs_from_user: None,
         pending_question: None,

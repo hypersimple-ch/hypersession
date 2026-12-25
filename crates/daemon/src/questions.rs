@@ -106,6 +106,7 @@ fn resolve_question_agent(
             .store()
             .get_agent(id)?
             .ok_or_else(|| DaemonError::AgentNotFound(id.to_string()))?;
+        crate::dispatch::ensure_agent_live(&agent)?;
         if agent.status != AgentStatus::NeedsInput || agent.pending_question.is_none() {
             return Err(DaemonError::AgentNotAwaitingInput(agent.id));
         }
@@ -156,6 +157,7 @@ impl DaemonRuntime {
         answer: &str,
     ) -> Result<(Agent, AnswerQuestionResult), DaemonError> {
         let mut agent = resolve_question_agent(self, agent_id)?;
+        crate::dispatch::ensure_agent_live(&agent)?;
         let question = agent
             .pending_question
             .clone()

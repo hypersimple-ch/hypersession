@@ -916,6 +916,12 @@ pub fn deterministic_fallback_summary(input: &SummaryInput) -> SummaryResult {
                 used_fallback: true,
             }
         }
+        AttentionReason::Interrupted => SummaryResult {
+            status: AttentionReason::Interrupted,
+            summary: format!("{} stopped unexpectedly.", input.agent_name),
+            needs_from_user: Some("Restore or archive this Agent.".to_string()),
+            used_fallback: true,
+        },
         AttentionReason::Idle => SummaryResult {
             status: AttentionReason::Idle,
             summary: format!("{} is idle and ready for instructions.", input.agent_name),

@@ -102,6 +102,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             branch_name: Some("main".into()),
             model: None,
             status: AgentStatus::Running,
+            previous_status: None,
             last_summary: Some("Working".into()),
             needs_from_user: None,
             pending_question: None,

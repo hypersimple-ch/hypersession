@@ -75,6 +75,7 @@ impl Store {
                 branch_name TEXT,
                 model TEXT,
                 status TEXT NOT NULL,
+                previous_status TEXT,
                 last_summary TEXT,
                 needs_from_user TEXT,
                 pending_question_json TEXT,
@@ -86,7 +87,7 @@ impl Store {
 
             CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_live_unique
                 ON agents (cli, pid, COALESCE(proc_start_time, -1))
-                WHERE status != 'archived';
+                WHERE status NOT IN ('archived', 'interrupted');
 
             CREATE TABLE IF NOT EXISTS state (
                 key TEXT PRIMARY KEY,
@@ -121,21 +122,48 @@ impl Store {
             );
             "#,
         )?;
-        // Idempotent migration for existing databases created before `session_name` existed.
-        let has_session_name = {
+        // Idempotent migration for existing databases created before `session_name` or
+        // `previous_status` existed.
+        let (has_session_name, has_previous_status) = {
             let mut stmt = conn.prepare("PRAGMA table_info(agents)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
+            let mut found_session_name = false;
+            let mut found_previous_status = false;
             for col in cols {
-                if col? == "session_name" {
-                    found = true;
-                    break;
+                match col?.as_str() {
+                    "session_name" => found_session_name = true,
+                    "previous_status" => found_previous_status = true,
+                    _ => {}
                 }
             }
-            found
+            (found_session_name, found_previous_status)
         };
         if !has_session_name {
             conn.execute("ALTER TABLE agents ADD COLUMN session_name TEXT", [])?;
+        }
+        if !has_previous_status {
+            conn.execute("ALTER TABLE agents ADD COLUMN previous_status TEXT", [])?;
+        }
+
+        // Idempotent migration to exclude `interrupted` alongside `archived` from the live
+        // uniqueness index so dead PIDs never block new or reused PIDs.
+        let index_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_agents_live_unique'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if !index_sql.as_deref().is_some_and(|s| s.contains("'interrupted'")) {
+            conn.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS idx_agents_live_unique;
+                CREATE UNIQUE INDEX idx_agents_live_unique
+                    ON agents (cli, pid, COALESCE(proc_start_time, -1))
+                    WHERE status NOT IN ('archived', 'interrupted');
+                "#,
+            )?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -160,15 +188,15 @@ impl Store {
             INSERT INTO agents (
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status,
+                repo_path, worktree_path, branch_name, model, status, previous_status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23
+                ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24
             )
             ON CONFLICT(id) DO UPDATE SET
                 cli = excluded.cli,
@@ -186,6 +214,7 @@ impl Store {
                 branch_name = excluded.branch_name,
                 model = excluded.model,
                 status = excluded.status,
+                previous_status = excluded.previous_status,
                 last_summary = excluded.last_summary,
                 needs_from_user = excluded.needs_from_user,
                 pending_question_json = excluded.pending_question_json,
@@ -216,6 +245,7 @@ impl Store {
                 agent.branch_name,
                 agent.model,
                 agent.status.as_str(),
+                agent.previous_status.map(|s| s.as_str()),
                 agent.last_summary,
                 agent.needs_from_user,
                 pending_json,
@@ -246,7 +276,7 @@ impl Store {
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status,
+                repo_path, worktree_path, branch_name, model, status, previous_status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             FROM agents
@@ -266,7 +296,7 @@ impl Store {
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status,
+                repo_path, worktree_path, branch_name, model, status, previous_status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             FROM agents
@@ -277,7 +307,7 @@ impl Store {
             SELECT
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status,
+                repo_path, worktree_path, branch_name, model, status, previous_status,
                 last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             FROM agents
@@ -389,9 +419,10 @@ impl Store {
                 CASE reason
                     WHEN 'needs_input' THEN 0
                     WHEN 'failed' THEN 1
-                    WHEN 'completed' THEN 2
-                    WHEN 'idle' THEN 3
-                    ELSE 4
+                    WHEN 'interrupted' THEN 2
+                    WHEN 'completed' THEN 3
+                    WHEN 'idle' THEN 4
+                    ELSE 5
                 END ASC,
                 created_at ASC,
                 rowid ASC
@@ -702,13 +733,14 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
     let branch_name: Option<String> = row.get(13)?;
     let model: Option<String> = row.get(14)?;
     let status_raw: String = row.get(15)?;
-    let last_summary: Option<String> = row.get(16)?;
-    let needs_from_user: Option<String> = row.get(17)?;
-    let pending_json: Option<String> = row.get(18)?;
-    let last_turn_source_raw: Option<String> = row.get(19)?;
-    let last_cursor: Option<String> = row.get(20)?;
-    let created_at: String = row.get(21)?;
-    let updated_at: String = row.get(22)?;
+    let previous_status_raw: Option<String> = row.get(16)?;
+    let last_summary: Option<String> = row.get(17)?;
+    let needs_from_user: Option<String> = row.get(18)?;
+    let pending_json: Option<String> = row.get(19)?;
+    let last_turn_source_raw: Option<String> = row.get(20)?;
+    let last_cursor: Option<String> = row.get(21)?;
+    let created_at: String = row.get(22)?;
+    let updated_at: String = row.get(23)?;
 
     let parse = || -> Result<Agent, StoreError> {
         let cli = AgentCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
@@ -719,6 +751,13 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
             column: "status",
             value: status_raw,
         })?;
+        let previous_status = match previous_status_raw {
+            Some(raw) => Some(AgentStatus::parse(&raw).ok_or(StoreError::InvalidEnum {
+                column: "previous_status",
+                value: raw,
+            })?),
+            None => None,
+        };
         let pending_question: Option<PendingQuestion> = pending_json
             .as_deref()
             .map(serde_json::from_str)
@@ -747,6 +786,7 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
             branch_name,
             model,
             status,
+            previous_status,
             last_summary,
             needs_from_user,
             pending_question,

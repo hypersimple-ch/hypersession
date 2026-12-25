@@ -29,6 +29,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>
         branch_name: Some("feat/test".to_string()),
         model: None,
         status,
+        previous_status: None,
         last_summary: summary.map(str::to_string),
         needs_from_user: None,
         pending_question: None,

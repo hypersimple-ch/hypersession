@@ -110,11 +110,12 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
         vec![w1.id.clone()]
     );
 
-    // Reconcile reports w2 dead -> w2 archived and removed from Attention Queue; Focus stays on w1.
+    // Reconcile reports w2 cleanly exited -> w2 archived and removed from Attention Queue; Focus stays on w1.
     backend.discovered.lock().unwrap().retain(|d| d.pid != 2002);
-    *backend.dead_agent_ids.lock().unwrap() = vec![w2.id.clone()];
+    *backend.cleanly_exited_agent_ids.lock().unwrap() = vec![w2.id.clone()];
     let rep2 = runtime.reconcile_agents().await.unwrap();
     assert_eq!(rep2.archived, vec![w2.id.clone()]);
+    assert!(rep2.interrupted.is_empty());
     assert_eq!(
         store.get_agent(&w2.id).unwrap().unwrap().status,
         AgentStatus::Archived
@@ -562,5 +563,234 @@ async fn single_agent_runtime_operations_auto_focus_explicit_target() {
             .unwrap()
             .iter()
             .any(|i| i.agent_id == b.id)
+    );
+}
+
+#[tokio::test]
+async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
+    use hypersession_core::{AgentEvent, DispatchMode, PendingQuestion};
+    use hypersession_daemon::DaemonError;
+    use hypersession_terminal::CliControlAction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let backend = Arc::new(FakeAgentBackend::default());
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+
+    // Register 3 agents: a (Running, with session_id), b (NeedsInput with question), c (Running for clean shutdown).
+    *backend.discovered.lock().unwrap() = vec![
+        DiscoveredAgent {
+            cli: AgentCli::Agy,
+            pid: 3001,
+            proc_start_time: Some(111),
+            name: "Alpha".into(),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(1),
+            kitty_focused: Some(false),
+            ipc_socket: None,
+            session_id: Some("sess-alpha".into()),
+            session_name: Some("Alpha Work".into()),
+            status: AgentStatus::Running,
+            source: DescriptorSource::Hypersession,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 3002,
+            proc_start_time: Some(222),
+            name: "Beta".into(),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(2),
+            kitty_focused: Some(false),
+            ipc_socket: None,
+            session_id: Some("sess-beta".into()),
+            session_name: None,
+            status: AgentStatus::NeedsInput,
+            source: DescriptorSource::SessionBridge,
+        },
+        DiscoveredAgent {
+            cli: AgentCli::Omp,
+            pid: 3003,
+            proc_start_time: Some(333),
+            name: "Gamma".into(),
+            cwd: dir.path().to_path_buf(),
+            kitty_socket: Some("unix:/tmp/k1".into()),
+            kitty_window_id: Some(3),
+            kitty_focused: Some(false),
+            ipc_socket: None,
+            session_id: Some("sess-gamma".into()),
+            session_name: None,
+            status: AgentStatus::Running,
+            source: DescriptorSource::SessionBridge,
+        },
+    ];
+    runtime.reconcile_agents().await.unwrap();
+    let agents = store.list_agents(false).unwrap();
+    let a = agents.iter().find(|w| w.name == "Alpha").unwrap().clone();
+    let mut b = agents.iter().find(|w| w.name == "Beta").unwrap().clone();
+    let c = agents.iter().find(|w| w.name == "Gamma").unwrap().clone();
+
+    b.pending_question = Some(PendingQuestion {
+        request_id: "q-beta".into(),
+        question: "Continue?".into(),
+        options: vec![],
+        multi_select: false,
+        questions: vec![],
+        current_index: 0,
+        answered: vec![],
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    });
+    store.upsert_agent(&b).unwrap();
+
+    // 1. Unexpected Shutdown event (clean: false) marks Alpha Interrupted, preserving previous_status.
+    runtime
+        .process_agent_event(AgentEvent::Shutdown {
+            cli: AgentCli::Agy,
+            pid: 3001,
+            clean: false,
+        })
+        .await
+        .unwrap();
+    let a_int = store.get_agent(&a.id).unwrap().unwrap();
+    assert_eq!(a_int.status, AgentStatus::Interrupted);
+    assert_eq!(a_int.previous_status, Some(AgentStatus::Running));
+    assert_eq!(a_int.kitty_socket, None);
+    assert_eq!(a_int.kitty_window_id, None);
+    assert_eq!(a_int.proc_start_time, None);
+
+    // 2. Clean Shutdown event (clean: true) archives Gamma, clears Focus, removes attention.
+    store.set_focus(Some(&c.id)).unwrap();
+    runtime
+        .process_agent_event(AgentEvent::Shutdown {
+            cli: AgentCli::Omp,
+            pid: 3003,
+            clean: true,
+        })
+        .await
+        .unwrap();
+    let c_arch = store.get_agent(&c.id).unwrap().unwrap();
+    assert_eq!(c_arch.status, AgentStatus::Archived);
+    assert_eq!(store.get_focus().unwrap(), None);
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == c.id)
+    );
+
+    // 3. Reconcile unexpected stop marks Beta Interrupted, clears stale pending_question.
+    backend.discovered.lock().unwrap().clear();
+    *backend.dead_agent_ids.lock().unwrap() = vec![b.id.clone()];
+    let rep = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep.interrupted, vec![b.id.clone()]);
+    let b_int = store.get_agent(&b.id).unwrap().unwrap();
+    assert_eq!(b_int.status, AgentStatus::Interrupted);
+    assert_eq!(b_int.previous_status, Some(AgentStatus::NeedsInput));
+    assert!(b_int.pending_question.is_none());
+
+    // 4. Multiple Interrupted agents surface through Briefing grouping.
+    let (decision, _prompt) = runtime.drain_attention_queue().await.unwrap();
+    match decision {
+        TurnBoundaryDecision::Briefing { candidates } => {
+            assert_eq!(candidates.len(), 2);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|i| i.reason == AttentionReason::Interrupted)
+            );
+        }
+        other => panic!("expected Briefing for multiple interrupted agents, got {other:?}"),
+    }
+
+    // 5. Logical switch_focus succeeds without calling present_agent on Interrupted agent.
+    backend.presented_agent_ids.lock().unwrap().clear();
+    runtime.switch_focus(&a.id).await.unwrap();
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(a.id.as_str()));
+    assert!(backend.presented_agent_ids.lock().unwrap().is_empty());
+
+    // 6. All live actions fail with DaemonError::AgentInterrupted.
+    assert!(matches!(
+        runtime
+            .dispatch_to_agent(Some(&a.id), "hi", DispatchMode::Steer)
+            .await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+    assert!(matches!(
+        runtime
+            .call_skill(Some(&a.id), "review", None, DispatchMode::Steer)
+            .await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+    assert!(matches!(
+        runtime.cancel_agent(Some(&a.id)).await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+    assert!(matches!(
+        runtime.answer_agent_question(Some(&a.id), "yes").await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+    assert!(matches!(
+        runtime
+            .control_agent_cli(Some(&a.id), CliControlAction::Clear)
+            .await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+    assert!(matches!(
+        runtime
+            .reset_agent_branch(Some(&a.id), "main", None, false)
+            .await,
+        Err(DaemonError::AgentInterrupted(_))
+    ));
+
+    // 7. Manual relaunch with matching (cli, session_id) reattaches Alpha in place.
+    backend.dead_agent_ids.lock().unwrap().clear();
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
+        pid: 4001,
+        proc_start_time: Some(999),
+        name: "Alpha".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k2".into()),
+        kitty_window_id: Some(9),
+        kitty_focused: Some(true),
+        ipc_socket: None,
+        session_id: Some("sess-alpha".into()),
+        session_name: Some("Alpha Resumed".into()),
+        status: AgentStatus::Running,
+        source: DescriptorSource::Hypersession,
+    }];
+    let reattach_rep = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(reattach_rep.reattached, vec![a.id.clone()]);
+    assert!(reattach_rep.adopted.is_empty());
+
+    let a_live = store.get_agent(&a.id).unwrap().unwrap();
+    assert_eq!(a_live.pid, 4001);
+    assert_eq!(a_live.proc_start_time, Some(999));
+    assert_eq!(a_live.kitty_socket.as_deref(), Some("unix:/tmp/k2"));
+    assert_eq!(a_live.kitty_window_id, Some(9));
+    assert_eq!(a_live.status, AgentStatus::Running);
+    assert_eq!(a_live.previous_status, None);
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == a.id)
     );
 }

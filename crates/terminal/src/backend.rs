@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hypersession_core::{DispatchMode, PendingQuestion, Agent, AgentCli};
+use hypersession_core::{Agent, AgentCli, AgentStatus, DispatchMode, PendingQuestion};
 use tracing::{debug, warn};
 
 use crate::adapters::{
@@ -61,9 +61,11 @@ pub struct SpawnedAgentHandle {
 #[derive(Debug, Clone, Default)]
 pub struct AgentLivenessReport {
     pub discovered: Vec<DiscoveredAgent>,
-    /// IDs from the provided `existing` Agents that are confirmed dead
-    /// (e.g., exited process, reused PID, or closed host window).
+    /// IDs from the provided `existing` Agents that stopped unexpectedly
+    /// (e.g., exited process without clean exit marker, reused PID, or closed host window).
     pub dead_agent_ids: Vec<String>,
+    /// IDs from the provided `existing` Agents that exited cleanly and should be archived.
+    pub cleanly_exited_agent_ids: Vec<String>,
 }
 
 /// Target metadata identifying the Kitty window hosting the Hypersession TUI.
@@ -409,6 +411,9 @@ impl AgentBackend for KittyAgentBackend {
 
         let mut dead_agent_ids = Vec::new();
         for current in existing {
+            if matches!(current.status, AgentStatus::Archived | AgentStatus::Interrupted) {
+                continue;
+            }
             let pid_alive = is_pid_alive_with_start_time(
                 &self.discovery_paths.proc_root,
                 current.pid,
@@ -423,6 +428,7 @@ impl AgentBackend for KittyAgentBackend {
         Ok(AgentLivenessReport {
             discovered,
             dead_agent_ids,
+            cleanly_exited_agent_ids: Vec::new(),
         })
     }
 
