@@ -6,8 +6,8 @@ use hypersession_core::{DispatchMode, PendingQuestion, Agent, AgentCli};
 use tracing::{debug, warn};
 
 use crate::adapters::{
-    CliControlAction, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp,
+    AgyDispatchConfig, AgentTarget, CliControlAction, cancel_agy, cancel_omp, control_agy,
+    control_omp, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
 };
 use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
@@ -228,6 +228,10 @@ impl KittyAgentBackend {
     pub fn discovery_paths(&self) -> &DiscoveryPaths {
         &self.discovery_paths
     }
+
+    fn agy_dispatch_config(&self) -> AgyDispatchConfig {
+        AgyDispatchConfig::load_from_settings_path(self.agy_settings_path.as_deref())
+    }
 }
 
 #[async_trait::async_trait]
@@ -377,7 +381,16 @@ impl AgentBackend for KittyAgentBackend {
         let target = agent_target(agent);
         match agent.cli {
             AgentCli::Omp => dispatch_omp(self.transport.as_ref(), target, message, mode).await,
-            AgentCli::Agy => dispatch_agy(self.transport.as_ref(), target, message, mode).await,
+            AgentCli::Agy => {
+                dispatch_agy_with_config(
+                    self.transport.as_ref(),
+                    target,
+                    message,
+                    mode,
+                    &self.agy_dispatch_config(),
+                )
+                .await
+            }
         }
     }
 
@@ -392,13 +405,28 @@ impl AgentBackend for KittyAgentBackend {
         command_text: &str,
         mode: DispatchMode,
     ) -> Result<(), TransportError> {
-        crate::adapters::dispatch_slash_command(
-            self.transport.as_ref(),
-            agent_target(agent),
-            command_text,
-            mode,
-        )
-        .await
+        let target = agent_target(agent);
+        match agent.cli {
+            AgentCli::Agy => {
+                dispatch_agy_slash_command_with_config(
+                    self.transport.as_ref(),
+                    target,
+                    command_text,
+                    mode,
+                    &self.agy_dispatch_config(),
+                )
+                .await
+            }
+            AgentCli::Omp => {
+                crate::adapters::dispatch_slash_command(
+                    self.transport.as_ref(),
+                    target,
+                    command_text,
+                    mode,
+                )
+                .await
+            }
+        }
     }
 
     async fn answer_question(

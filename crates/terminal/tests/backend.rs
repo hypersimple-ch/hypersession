@@ -534,3 +534,82 @@ async fn spawn_agent_auto_trusts_agy_workspace_only() {
         serde_json::json!([canonical_agy.to_string_lossy()])
     );
 }
+
+#[tokio::test]
+async fn backend_dispatch_and_slash_commands_respect_agy_settings_without_affecting_omp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agy_settings = tmp.path().join("settings.json");
+
+    let transport = RecordingTransport::with_omp_ipc();
+    let backend = KittyAgentBackend::new(transport.clone(), DiscoveryPaths::default_paths())
+        .with_agy_settings_path(Some(agy_settings.clone()));
+
+    let agy = sample_agent("agy-1", AgentCli::Agy, 200, Some("unix:/tmp/k"), Some(2));
+    let omp = sample_agent("omp-1", AgentCli::Omp, 100, Some("unix:/tmp/k"), Some(1));
+
+    // Default / queue settings: agy Steer -> alt+m, Queue -> Enter, Interrupt -> Escape + Enter.
+    std::fs::write(&agy_settings, r#"{"queuedMessages": "queue"}"#).unwrap();
+    backend.dispatch(&agy, "mid-turn", DispatchMode::Steer).await.unwrap();
+    backend.dispatch(&agy, "wait-turn", DispatchMode::Queue).await.unwrap();
+    backend.dispatch(&agy, "stop-turn", DispatchMode::Interrupt).await.unwrap();
+    backend
+        .dispatch_slash_command(&agy, "/grill-me now", DispatchMode::Steer)
+        .await
+        .unwrap();
+    backend
+        .dispatch_slash_command(&agy, "/grill-me later", DispatchMode::Queue)
+        .await
+        .unwrap();
+    // omp slash command must keep pressing Enter even under agy's queue config.
+    backend
+        .dispatch_slash_command(&omp, "/skill:grill-me", DispatchMode::Steer)
+        .await
+        .unwrap();
+
+    let keys: Vec<(u64, Vec<String>)> = transport
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::SendKey { window_id, keys, .. } => Some((window_id, keys)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (2, vec!["alt+m".into()]),
+            (2, vec!["Enter".into()]),
+            (2, vec!["Escape".into()]),
+            (2, vec!["Enter".into()]),
+            (2, vec!["alt+m".into()]),
+            (2, vec!["Enter".into()]),
+            (1, vec!["Enter".into()]),
+        ]
+    );
+
+    // send-immediately flips agy's submit keys.
+    std::fs::write(&agy_settings, r#"{"queuedMessages": "send-immediately"}"#).unwrap();
+    backend.dispatch(&agy, "mid-turn", DispatchMode::Steer).await.unwrap();
+    backend.dispatch(&agy, "wait-turn", DispatchMode::Queue).await.unwrap();
+    backend
+        .dispatch_slash_command(&agy, "/grill-me later", DispatchMode::Queue)
+        .await
+        .unwrap();
+
+    let keys: Vec<(u64, Vec<String>)> = transport
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::SendKey { window_id, keys, .. } => Some((window_id, keys)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (2, vec!["Enter".into()]),
+            (2, vec!["alt+m".into()]),
+            (2, vec!["alt+m".into()]),
+        ]
+    );
+}

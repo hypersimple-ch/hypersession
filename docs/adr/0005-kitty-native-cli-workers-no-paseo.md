@@ -18,5 +18,5 @@ Hypersession drives `agy` and `omp` coding-agent Workers directly in Kitty (`uni
 - Hypersession is **self-contained**: it ships and installs its own `agy` hooks and `omp` extension without depending on `hyperagy` (while remaining non-destructive if `hyperagy` is also installed).
 - **Focus is unidirectional (`voice → Kitty`)**: `switch_focus` brings the target Worker's Kitty window forward via `kitty @ focus-window`, while manual Kitty tab navigation never hijacks the Orchestrator's Focus.
 - **`agy` `ask_question` prompts**: captured structurally from `PreToolUse(ask_question)` hook payloads so the Orchestrator reads options aloud and answers via Kitty keypresses (number/arrows/Other + text), falling back to `Esc` + normal prompt on mismatch.
-- **`agy` mid-flight Dispatch**: defaults to direct `queue` injection (`send-text` bracketed paste + `Enter`) while a turn is running; `interrupt` sends `Esc` first only on explicit request.
+- **`agy` mid-flight Dispatch**: defaults to `steer` (mid-turn delivery after the current step without cancelling, via `alt+m` / `prompt.submit_alternate` or `Enter` depending on `agy`'s `queuedMessages` setting); `queue` defers until turn end; `interrupt` sends `Esc` first only on explicit request.
 - Replaces ADR-0001 and ADR-0004; the existing Bun/Web/Paseo stack in this repo will be cleanly replaced by a Rust Cargo workspace.

@@ -52,7 +52,7 @@ impl Tool for DispatchToAgentTool {
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
-                        "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy without waiting for task end or cancelling). Use 'queue' only to defer after current turn on omp, and 'interrupt' only on explicit user stop/override request."
+                        "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy after the current step without waiting for turn end or cancelling). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
                     }
                 },
                 "required": ["message"]
@@ -129,7 +129,7 @@ impl Tool for CallSkillTool {
                     "mode": {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
-                        "description": "Delivery mode (defaults to steer/queue; interrupt only on explicit request)."
+                        "description": "Delivery mode: default 'steer' (delivers mid-turn without cancelling on both omp and agy). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
                     }
                 },
                 "required": ["skill"]

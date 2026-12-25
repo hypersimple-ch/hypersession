@@ -216,7 +216,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
 
     let store = Arc::new(Store::open(&db).unwrap());
     let backend = Arc::new(FakeAgentBackend::with_defaults());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime.clone());
 
     // Verify all 13 built-in tool specs are active with valid descriptions and schemas.
@@ -251,12 +251,11 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .unwrap();
     assert!(dispatch_msg_desc.contains("do NOT over-summarize"));
     assert!(!dispatch_msg_desc.to_lowercase().contains("read-only"));
-    assert!(
-        dispatch_spec.parameters["properties"]["mode"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("delivers mid-turn to agy")
-    );
+    let dispatch_mode_desc = dispatch_spec.parameters["properties"]["mode"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(dispatch_mode_desc.contains("delivers mid-turn to agy"));
+    assert!(dispatch_mode_desc.contains("until the Agent stops its current turn on both omp and agy"));
     let create_spec = spec_by_name["create_agent"];
     assert!(
         create_spec
@@ -293,6 +292,11 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             .description
             .contains("faithfully preserved prompt")
     );
+    let call_skill_mode_desc = call_skill_spec.parameters["properties"]["mode"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(call_skill_mode_desc.contains("delivers mid-turn without cancelling on both omp and agy"));
+    assert!(call_skill_mode_desc.contains("until the Agent stops its current turn on both omp and agy"));
     assert!(
         !call_skill_spec
             .description
@@ -408,20 +412,41 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
     assert_eq!(r["focusedAgentId"], agent_id);
     assert_eq!(r["agents"].as_array().unwrap().len(), 1);
 
-    // 5. dispatch_to_agent
+    // 5. dispatch_to_agent defaults to steer and honors explicit queue.
     let r = registry
         .execute(
             "dispatch_to_agent",
             json!({
                 "agent": "agent-alpha",
-                "message": "Run cargo test",
-                "mode": "steer"
+                "message": "Run cargo test"
             }),
             ToolContext::default(),
         )
         .await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["mode"], "steer");
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Steer
+    );
+
+    let r = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({
+                "agent": "agent-alpha",
+                "message": "After current turn",
+                "mode": "queue"
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["mode"], "queue");
+    assert_eq!(
+        backend.dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Queue
+    );
 
     // 6. read_agent_context
     let r = registry
@@ -639,7 +664,7 @@ async fn create_agent_tool_applies_live_sqlite_defaults_auto_names_and_returns_b
     store.save_settings(&cfg).unwrap();
 
     let backend = Arc::new(FakeAgentBackend::with_defaults());
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
     // First spawn omits name, provider, model, and baseBranch.
@@ -866,6 +891,21 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
         },
     ];
 
+    // Omitting mode defaults call_skill to steer.
+    let ok_default = registry
+        .execute(
+            "call_skill",
+            json!({ "skill": "Grill Me", "prompt": "immediate" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(ok_default["ok"], true, "{ok_default}");
+    assert_eq!(ok_default["mode"], "steer");
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Steer
+    );
+
     // Exact match with prompt dispatches.
     let ok = registry
         .execute(
@@ -878,7 +918,12 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     assert_eq!(ok["status"], "dispatched");
     assert_eq!(ok["slashCommand"], "/grill-me");
     assert_eq!(ok["dispatchedText"], "/grill-me our new tool");
-    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(ok["mode"], "queue");
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        backend.slash_dispatches.lock().unwrap().last().unwrap().2,
+        DispatchMode::Queue
+    );
 
     // Ambiguous returns ok: false with suggestions (no description field) and does NOT dispatch.
     let amb = registry
@@ -893,7 +938,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
     let suggestions = amb["suggestions"].as_array().unwrap();
     assert_eq!(suggestions.len(), 2);
     assert!(suggestions[0].get("description").is_none());
-    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 2);
 
     // Unknown returns ok: false with empty suggestions.
     let missing = registry
@@ -967,7 +1012,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
         source: SkillSource::Global,
         path: repo.join("review.md"),
     }];
-    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend));
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
 
     store

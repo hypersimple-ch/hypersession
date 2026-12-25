@@ -12,8 +12,10 @@ pub mod transcripts;
 pub mod transport;
 
 pub use adapters::{
-    CliControlAction, AgentTarget, cancel_agy, cancel_omp, control_agy, control_omp, dispatch_agy,
-    dispatch_omp, dispatch_slash_command, list_omp_models,
+    AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
+    DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, cancel_agy, cancel_omp, control_agy, control_omp,
+    dispatch_agy, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
+    dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
     KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, AgentBackend, AgentContext,
