@@ -8,7 +8,7 @@ use hypersession_core::{
     PromptRefinementMode, QuestionOption, Store,
 };
 use hypersession_daemon::DaemonRuntime;
-use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+use hypersession_terminal::{SkillEntry, SkillKind, SkillSource, SlashCommandBehavior};
 use hypersession_terminal::test_support::{ControlCall, FakeAgentBackend};
 use hypersession_tools::{
     ToolContext, ToolTranscriptPolicy, builtin_tool_registry, GROUP_ATTENTION, GROUP_AGENTS_CONTROL,
@@ -735,6 +735,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Skill,
             source: SkillSource::Global,
             path: repo.join("SKILL.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
         SkillEntry {
             name: "grilling".into(),
@@ -742,6 +744,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Skill,
             source: SkillSource::Global,
             path: repo.join("grilling/SKILL.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
         SkillEntry {
             name: "mergeit".into(),
@@ -749,6 +753,8 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             kind: SkillKind::Command,
             source: SkillSource::Global,
             path: repo.join("mergeit.md"),
+            aliases: Vec::new(),
+            behavior: SlashCommandBehavior::AgentTurn,
         },
     ];
 
@@ -872,6 +878,8 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: repo.join("review.md"),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     }];
     let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
     let registry = builtin_tool_registry(runtime);
@@ -1353,6 +1361,8 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: repo.join("SKILL.md"),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     }];
     let runtime = Arc::new(DaemonRuntime::with_backend(
         &cfg,
@@ -1975,6 +1985,33 @@ fn builtin_tool_policies_match_contract() {
                 skill_name: "merge".to_string()
             },
             target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "btw", "prompt": "where is X" })),
+        ToolTranscriptPolicy::Refine {
+            mode: PromptRefinementMode::Skill {
+                skill_name: "btw".to_string()
+            },
+            target_field: "prompt",
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "copy", "prompt": "btw" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "thinking", "prompt": "off" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
+        }
+    );
+    assert_eq!(
+        registry.transcript_policy("call_skill", &json!({ "skill": "swarm", "prompt": "board" })),
+        ToolTranscriptPolicy::ClearOnly {
+            clear_on_error: false
         }
     );
     assert_eq!(

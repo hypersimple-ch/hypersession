@@ -2984,6 +2984,8 @@ async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+        aliases: Vec::new(),
+        behavior: hypersession_terminal::SlashCommandBehavior::AgentTurn,
     });
 
     wait_for("initial connect", || {

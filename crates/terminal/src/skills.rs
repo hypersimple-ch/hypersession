@@ -21,6 +21,38 @@ pub enum SkillSource {
     Builtin,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashCommandBehavior {
+    #[default]
+    AgentTurn,
+    SideQuestion,
+    InstantUi,
+    InstantOrTurnWithPrompt,
+}
+
+impl SlashCommandBehavior {
+    pub fn starts_turn(self, prompt: Option<&str>) -> bool {
+        let has_prompt = prompt.map(str::trim).is_some_and(|s| !s.is_empty());
+        match self {
+            Self::AgentTurn => true,
+            Self::SideQuestion | Self::InstantUi => false,
+            Self::InstantOrTurnWithPrompt => has_prompt,
+        }
+    }
+
+    pub fn submits_with_enter(self, prompt: Option<&str>) -> bool {
+        !self.starts_turn(prompt)
+    }
+
+    pub fn refines_prompt(self) -> bool {
+        matches!(
+            self,
+            Self::AgentTurn | Self::SideQuestion | Self::InstantOrTurnWithPrompt
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillEntry {
     pub name: String,
@@ -28,6 +60,194 @@ pub struct SkillEntry {
     pub kind: SkillKind,
     pub source: SkillSource,
     pub path: PathBuf,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub behavior: SlashCommandBehavior,
+}
+
+impl SkillEntry {
+    pub fn effective_behavior(&self, prompt: Option<&str>) -> SlashCommandBehavior {
+        if self.name.eq_ignore_ascii_case("swarm")
+            && prompt
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("board"))
+        {
+            return SlashCommandBehavior::InstantUi;
+        }
+        self.behavior
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSkillInvocation {
+    Matched {
+        skill: String,
+        slash_command: String,
+        dispatched_text: String,
+        starts_turn: bool,
+        submit_with_enter: bool,
+    },
+    Ambiguous {
+        suggestions: Vec<SkillEntry>,
+    },
+    NotFound {
+        suggestions: Vec<SkillEntry>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NativeCommandSpec {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    behavior: SlashCommandBehavior,
+}
+
+const AGY_NATIVE_COMMANDS: &[NativeCommandSpec] = &[
+    // Side question
+    NativeCommandSpec {
+        name: "btw",
+        aliases: &["by-the-way", "side-question"],
+        behavior: SlashCommandBehavior::SideQuestion,
+    },
+    // Agent turn commands
+    NativeCommandSpec { name: "plan", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "goal", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "boost", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "browser", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "grill-me", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "learn", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "schedule", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "swarm", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "teamwork", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "agy-customizations", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "antigravity-guide", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "migrate-agent-settings", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    NativeCommandSpec { name: "run-workflow", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    // Instant without prompt, turn with prompt
+    NativeCommandSpec { name: "compact", aliases: &[], behavior: SlashCommandBehavior::InstantOrTurnWithPrompt },
+    NativeCommandSpec { name: "theme", aliases: &[], behavior: SlashCommandBehavior::InstantOrTurnWithPrompt },
+    // Instant UI commands
+    NativeCommandSpec { name: "clear", aliases: &["new"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "usage", aliases: &["quota"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "credits", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "context", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "diff", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "copy", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "model", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "effort", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "thinking", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "help", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "config", aliases: &["settings"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "agents", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "artifact", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "tasks", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "skills", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "plugin", aliases: &["plugins"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "hooks", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "mcp", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "permissions", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "keybindings", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "statusline", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "title", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "rename", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "fork", aliases: &["branch"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "resume", aliases: &["switch", "conversation"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "rewind", aliases: &["undo"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "add-dir", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "open", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "projects", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "remote-control", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "detach", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "changelog", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "credentials", aliases: &["creds"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "feedback", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "voice", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "record", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "exit", aliases: &["quit"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "logout", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+];
+
+const OMP_NATIVE_COMMANDS: &[NativeCommandSpec] = &[
+    // Side question
+    NativeCommandSpec {
+        name: "btw",
+        aliases: &["by-the-way", "side-question"],
+        behavior: SlashCommandBehavior::SideQuestion,
+    },
+    // Agent turn commands
+    NativeCommandSpec { name: "plan", aliases: &[], behavior: SlashCommandBehavior::AgentTurn },
+    // Instant without prompt, turn with prompt
+    NativeCommandSpec { name: "compact", aliases: &[], behavior: SlashCommandBehavior::InstantOrTurnWithPrompt },
+    // Instant UI commands
+    NativeCommandSpec { name: "clear", aliases: &["new"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "usage", aliases: &["quota"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "diff", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "context", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "copy", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "model", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "effort", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "thinking", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "help", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "hotkeys", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "settings", aliases: &["config"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "session", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "status", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "tree", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "fork", aliases: &["branch"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "resume", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "rewind", aliases: &["undo"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "export", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "share", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "reload", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "changelog", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "mcp", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "theme", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "name", aliases: &["rename"], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "login", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "logout", aliases: &[], behavior: SlashCommandBehavior::InstantUi },
+    NativeCommandSpec { name: "exit", aliases: &["quit"], behavior: SlashCommandBehavior::InstantUi },
+];
+
+fn merge_native_commands(
+    specs: &[NativeCommandSpec],
+    out: &mut Vec<SkillEntry>,
+    seen: &mut HashSet<String>,
+) {
+    for spec in specs {
+        let slash = format!("/{}", spec.name);
+        let key = slash.to_ascii_lowercase();
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.slash_command.to_ascii_lowercase() == key)
+        {
+            for &alias in spec.aliases {
+                if !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
+                    existing.aliases.push(alias.to_string());
+                }
+            }
+            if spec.behavior != SlashCommandBehavior::AgentTurn {
+                existing.behavior = spec.behavior;
+            }
+        } else if seen.insert(key) {
+            out.push(SkillEntry {
+                name: spec.name.to_string(),
+                slash_command: slash,
+                kind: SkillKind::Command,
+                source: SkillSource::Builtin,
+                path: PathBuf::new(),
+                aliases: spec.aliases.iter().map(|s| (*s).to_string()).collect(),
+                behavior: spec.behavior,
+            });
+        }
+    }
+}
+
+fn native_entries_from_specs(specs: &[NativeCommandSpec]) -> Vec<SkillEntry> {
+    let mut out = Vec::with_capacity(specs.len());
+    let mut seen = HashSet::new();
+    merge_native_commands(specs, &mut out, &mut seen);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +465,8 @@ fn load_skill_from_file(
         kind: SkillKind::Skill,
         source,
         path: skill_md.to_path_buf(),
+        aliases: Vec::new(),
+        behavior: SlashCommandBehavior::AgentTurn,
     })
 }
 
@@ -316,6 +538,8 @@ fn scan_commands_dir(
                 kind: SkillKind::Command,
                 source,
                 path,
+                aliases: Vec::new(),
+                behavior: SlashCommandBehavior::AgentTurn,
             },
         );
     }
@@ -584,6 +808,9 @@ pub fn discover_agy_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
         &mut seen,
     );
 
+    // 5. Built-in native slash commands (merged after disk discovery so disk precedence holds).
+    merge_native_commands(AGY_NATIVE_COMMANDS, &mut out, &mut seen);
+
     out
 }
 
@@ -830,6 +1057,9 @@ pub fn discover_omp_skills(cwd: &Path, paths: &SkillSearchPaths) -> Vec<SkillEnt
         &mut seen,
     );
 
+    // 7. Built-in native slash commands (merged after disk discovery so disk precedence holds).
+    merge_native_commands(OMP_NATIVE_COMMANDS, &mut out, &mut seen);
+
     out
 }
 
@@ -959,6 +1189,107 @@ fn symmetric_token_score(q_tokens: &[String], e_tokens: &[String]) -> u16 {
     ((forward + backward) * 0.5 * 880.0).round() as u16
 }
 
+fn exact_match_skill(query: &str, entries: &[SkillEntry]) -> Option<SkillMatchOutcome> {
+    let q_norm = normalize_skill_key(query);
+    if q_norm.is_empty() || entries.is_empty() {
+        return None;
+    }
+
+    let (q_stripped, prefer_skill) = strip_skill_prefixes(query);
+    let q_lower = q_stripped.to_ascii_lowercase();
+
+    let primary_matches: Vec<&SkillEntry> = entries
+        .iter()
+        .filter(|e| {
+            normalize_skill_key(&e.name) == q_norm
+                || normalize_skill_key(&e.slash_command) == q_norm
+        })
+        .collect();
+
+    let exact_matches = if !primary_matches.is_empty() {
+        primary_matches
+    } else {
+        entries
+            .iter()
+            .filter(|e| e.aliases.iter().any(|a| normalize_skill_key(a) == q_norm))
+            .collect()
+    };
+
+    if exact_matches.is_empty() {
+        return None;
+    }
+
+    if exact_matches.len() == 1 {
+        return Some(SkillMatchOutcome::Matched {
+            entry: exact_matches[0].clone(),
+            score: 1000,
+            exact: true,
+        });
+    }
+
+    let raw_matches: Vec<&SkillEntry> = exact_matches
+        .iter()
+        .copied()
+        .filter(|e| {
+            let slash_no_lead = e.slash_command.trim_start_matches('/').to_ascii_lowercase();
+            e.name.to_ascii_lowercase() == q_lower
+                || slash_no_lead == q_lower
+                || e.aliases.iter().any(|a| a.to_ascii_lowercase() == q_lower)
+        })
+        .collect();
+    if raw_matches.len() == 1 {
+        return Some(SkillMatchOutcome::Matched {
+            entry: raw_matches[0].clone(),
+            score: 1000,
+            exact: true,
+        });
+    }
+    if prefer_skill {
+        let skill_only: Vec<&SkillEntry> = exact_matches
+            .iter()
+            .copied()
+            .filter(|e| e.kind == SkillKind::Skill)
+            .collect();
+        if skill_only.len() == 1 {
+            return Some(SkillMatchOutcome::Matched {
+                entry: skill_only[0].clone(),
+                score: 1000,
+                exact: true,
+            });
+        }
+    }
+    let suggestions = exact_matches.into_iter().take(5).cloned().collect();
+    Some(SkillMatchOutcome::Ambiguous { suggestions })
+}
+
+fn fuzzy_score_candidate(q_norm: &str, q_tokens: &[String], candidate: &str) -> u16 {
+    let e_norm = normalize_skill_key(candidate);
+    let max_len = q_norm.len().max(e_norm.len());
+    let min_len = q_norm.len().min(e_norm.len());
+
+    let lev_score = if max_len > 0 {
+        let dist = damerau_levenshtein(q_norm, &e_norm);
+        ((1.0 - dist as f64 / max_len as f64).max(0.0) * 950.0).round() as u16
+    } else {
+        0
+    };
+
+    let containment_score = if max_len > 0
+        && (e_norm.starts_with(q_norm) || q_norm.starts_with(&e_norm))
+    {
+        (650.0 + 250.0 * (min_len as f64 / max_len as f64)).round() as u16
+    } else if max_len > 0 && (e_norm.contains(q_norm) || q_norm.contains(&e_norm)) {
+        (550.0 + 250.0 * (min_len as f64 / max_len as f64)).round() as u16
+    } else {
+        0
+    };
+
+    let e_tokens = tokenize_skill(candidate);
+    let tok_score = symmetric_token_score(q_tokens, &e_tokens);
+
+    lev_score.max(containment_score).max(tok_score).min(999)
+}
+
 pub fn match_skill(query: &str, entries: &[SkillEntry]) -> SkillMatchOutcome {
     let q_norm = normalize_skill_key(query);
     if q_norm.is_empty() || entries.is_empty() {
@@ -967,91 +1298,21 @@ pub fn match_skill(query: &str, entries: &[SkillEntry]) -> SkillMatchOutcome {
         };
     }
 
-    let (q_stripped, prefer_skill) = strip_skill_prefixes(query);
-    let q_lower = q_stripped.to_ascii_lowercase();
-
-    // Pass 1: Exact normalized match.
-    let exact_matches: Vec<&SkillEntry> = entries
-        .iter()
-        .filter(|e| {
-            normalize_skill_key(&e.name) == q_norm
-                || normalize_skill_key(&e.slash_command) == q_norm
-        })
-        .collect();
-
-    if exact_matches.len() == 1 {
-        return SkillMatchOutcome::Matched {
-            entry: exact_matches[0].clone(),
-            score: 1000,
-            exact: true,
-        };
+    // Pass 1: Exact normalized match (primary name/slash_command, then aliases).
+    if let Some(exact) = exact_match_skill(query, entries) {
+        return exact;
     }
 
-    if exact_matches.len() > 1 {
-        let raw_matches: Vec<&SkillEntry> = exact_matches
-            .iter()
-            .copied()
-            .filter(|e| {
-                let slash_no_lead = e.slash_command.trim_start_matches('/').to_ascii_lowercase();
-                e.name.to_ascii_lowercase() == q_lower || slash_no_lead == q_lower
-            })
-            .collect();
-        if raw_matches.len() == 1 {
-            return SkillMatchOutcome::Matched {
-                entry: raw_matches[0].clone(),
-                score: 1000,
-                exact: true,
-            };
-        }
-        if prefer_skill {
-            let skill_only: Vec<&SkillEntry> = exact_matches
-                .iter()
-                .copied()
-                .filter(|e| e.kind == SkillKind::Skill)
-                .collect();
-            if skill_only.len() == 1 {
-                return SkillMatchOutcome::Matched {
-                    entry: skill_only[0].clone(),
-                    score: 1000,
-                    exact: true,
-                };
-            }
-        }
-        let suggestions = exact_matches.into_iter().take(5).cloned().collect();
-        return SkillMatchOutcome::Ambiguous { suggestions };
-    }
-
-    // Pass 2: Fuzzy scoring (0..=999).
+    // Pass 2: Fuzzy scoring (0..=999) across primary name and aliases.
     let q_tokens = tokenize_skill(query);
     let mut scored: Vec<(u16, &SkillEntry)> = entries
         .iter()
         .map(|entry| {
-            let e_norm = normalize_skill_key(&entry.name);
-            let max_len = q_norm.len().max(e_norm.len());
-            let min_len = q_norm.len().min(e_norm.len());
-
-            let lev_score = if max_len > 0 {
-                let dist = damerau_levenshtein(&q_norm, &e_norm);
-                ((1.0 - dist as f64 / max_len as f64).max(0.0) * 950.0).round() as u16
-            } else {
-                0
-            };
-
-            let containment_score = if max_len > 0
-                && (e_norm.starts_with(&q_norm) || q_norm.starts_with(&e_norm))
-            {
-                (650.0 + 250.0 * (min_len as f64 / max_len as f64)).round() as u16
-            } else if max_len > 0 && (e_norm.contains(&q_norm) || q_norm.contains(&e_norm)) {
-                (550.0 + 250.0 * (min_len as f64 / max_len as f64)).round() as u16
-            } else {
-                0
-            };
-
-            let e_tokens = tokenize_skill(&entry.name);
-            let tok_score = symmetric_token_score(&q_tokens, &e_tokens);
-
-            let score = lev_score.max(containment_score).max(tok_score).min(999);
-            (score, entry)
+            let mut best = fuzzy_score_candidate(&q_norm, &q_tokens, &entry.name);
+            for alias in &entry.aliases {
+                best = best.max(fuzzy_score_candidate(&q_norm, &q_tokens, alias));
+            }
+            (best, entry)
         })
         .collect();
 
@@ -1087,9 +1348,303 @@ pub fn match_skill(query: &str, entries: &[SkillEntry]) -> SkillMatchOutcome {
     }
 }
 
+fn strip_duplicate_leading_command<'a>(slash_command: &str, text: &'a str) -> &'a str {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case(slash_command) {
+        return "";
+    }
+    if trimmed.len() > slash_command.len()
+        && trimmed.is_char_boundary(slash_command.len())
+        && trimmed[..slash_command.len()].eq_ignore_ascii_case(slash_command)
+    {
+        let after = &trimmed[slash_command.len()..];
+        if after.starts_with(char::is_whitespace) {
+            return after.trim_start();
+        }
+    }
+    trimmed
+}
+
 pub fn format_skill_invocation(entry: &SkillEntry, prompt: Option<&str>) -> String {
-    match prompt.map(str::trim).filter(|s| !s.is_empty()) {
+    let cleaned = prompt
+        .map(|p| strip_duplicate_leading_command(&entry.slash_command, p))
+        .filter(|s| !s.is_empty());
+    match cleaned {
         Some(p) => format!("{} {p}", entry.slash_command),
         None => entry.slash_command.clone(),
+    }
+}
+
+fn merge_inline_and_explicit_prompt(inline: &str, explicit: Option<&str>) -> Option<String> {
+    let inline = inline.trim();
+    let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+    match (inline.is_empty(), explicit) {
+        (true, None) => None,
+        (true, Some(e)) => Some(e.to_string()),
+        (false, None) => Some(inline.to_string()),
+        (false, Some(e)) => {
+            if e.eq_ignore_ascii_case(inline)
+                || (e.len() > inline.len()
+                    && e.is_char_boundary(inline.len())
+                    && e[..inline.len()].eq_ignore_ascii_case(inline)
+                    && e[inline.len()..].starts_with(char::is_whitespace))
+            {
+                Some(e.to_string())
+            } else {
+                Some(format!("{inline} {e}"))
+            }
+        }
+    }
+}
+
+fn split_leading_slash_tokens(s: &str) -> (Vec<&str>, &str) {
+    let mut tokens = Vec::new();
+    let mut rest = s.trim_start();
+    while rest.starts_with('/') {
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        if token.len() == 1 {
+            break;
+        }
+        tokens.push(token);
+        rest = rest[token_end..].trim_start();
+    }
+    (tokens, rest)
+}
+
+fn split_first_n_words(s: &str, n: usize) -> Option<(&str, &str)> {
+    let mut count = 0usize;
+    let mut in_word = false;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                count += 1;
+                in_word = false;
+                if count == n {
+                    return Some((&s[..idx], s[idx..].trim_start()));
+                }
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    None
+}
+
+pub fn resolve_skill_invocation(
+    query: &str,
+    prompt: Option<&str>,
+    entries: &[SkillEntry],
+) -> ResolvedSkillInvocation {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return ResolvedSkillInvocation::NotFound {
+            suggestions: Vec::new(),
+        };
+    }
+
+    if trimmed.starts_with('/') && trimmed.contains(char::is_whitespace) {
+        let (slash_tokens, remainder) = split_leading_slash_tokens(trimmed);
+        if slash_tokens.len() >= 2 {
+            let mut matched_entries = Vec::with_capacity(slash_tokens.len());
+            for token in &slash_tokens {
+                match match_skill(token, entries) {
+                    SkillMatchOutcome::Matched { entry, .. } => matched_entries.push(entry),
+                    SkillMatchOutcome::Ambiguous { suggestions } => {
+                        return ResolvedSkillInvocation::Ambiguous { suggestions };
+                    }
+                    SkillMatchOutcome::NotFound { suggestions } => {
+                        return ResolvedSkillInvocation::NotFound { suggestions };
+                    }
+                }
+            }
+            let combined_slash = matched_entries
+                .iter()
+                .map(|e| e.slash_command.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let combined_skill = matched_entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let merged = merge_inline_and_explicit_prompt(remainder, prompt);
+            let cleaned_prompt = merged
+                .as_deref()
+                .map(|p| strip_duplicate_leading_command(&combined_slash, p))
+                .filter(|s| !s.is_empty());
+            let dispatched_text = match cleaned_prompt {
+                Some(p) => format!("{combined_slash} {p}"),
+                None => combined_slash.clone(),
+            };
+            let starts_turn = matched_entries
+                .iter()
+                .any(|e| e.effective_behavior(cleaned_prompt).starts_turn(cleaned_prompt));
+            return ResolvedSkillInvocation::Matched {
+                skill: combined_skill,
+                slash_command: combined_slash,
+                dispatched_text,
+                starts_turn,
+                submit_with_enter: !starts_turn,
+            };
+        } else if slash_tokens.len() == 1 {
+            if let Some(SkillMatchOutcome::Matched { entry, .. }) =
+                exact_match_skill(trimmed, entries)
+            {
+                let effective_prompt = prompt
+                    .map(|p| strip_duplicate_leading_command(&entry.slash_command, p))
+                    .filter(|s| !s.is_empty());
+                let behavior = entry.effective_behavior(effective_prompt);
+                let starts_turn = behavior.starts_turn(effective_prompt);
+                return ResolvedSkillInvocation::Matched {
+                    skill: entry.name.clone(),
+                    slash_command: entry.slash_command.clone(),
+                    dispatched_text: format_skill_invocation(&entry, prompt),
+                    starts_turn,
+                    submit_with_enter: !starts_turn,
+                };
+            }
+            let first = slash_tokens[0];
+            return match match_skill(first, entries) {
+                SkillMatchOutcome::Matched { entry, .. } => {
+                    let merged = merge_inline_and_explicit_prompt(remainder, prompt);
+                    let effective_prompt = merged
+                        .as_deref()
+                        .map(|p| strip_duplicate_leading_command(&entry.slash_command, p))
+                        .filter(|s| !s.is_empty());
+                    let behavior = entry.effective_behavior(effective_prompt);
+                    let starts_turn = behavior.starts_turn(effective_prompt);
+                    ResolvedSkillInvocation::Matched {
+                        skill: entry.name.clone(),
+                        slash_command: entry.slash_command.clone(),
+                        dispatched_text: format_skill_invocation(&entry, merged.as_deref()),
+                        starts_turn,
+                        submit_with_enter: !starts_turn,
+                    }
+                }
+                SkillMatchOutcome::Ambiguous { suggestions } => {
+                    ResolvedSkillInvocation::Ambiguous { suggestions }
+                }
+                SkillMatchOutcome::NotFound { suggestions } => {
+                    ResolvedSkillInvocation::NotFound { suggestions }
+                }
+            };
+        }
+    }
+
+    match match_skill(trimmed, entries) {
+        SkillMatchOutcome::Matched { entry, .. } => {
+            let effective_prompt = prompt
+                .map(|p| strip_duplicate_leading_command(&entry.slash_command, p))
+                .filter(|s| !s.is_empty());
+            let behavior = entry.effective_behavior(effective_prompt);
+            let starts_turn = behavior.starts_turn(effective_prompt);
+            ResolvedSkillInvocation::Matched {
+                skill: entry.name.clone(),
+                slash_command: entry.slash_command.clone(),
+                dispatched_text: format_skill_invocation(&entry, prompt),
+                starts_turn,
+                submit_with_enter: !starts_turn,
+            }
+        }
+        SkillMatchOutcome::Ambiguous { suggestions } => {
+            ResolvedSkillInvocation::Ambiguous { suggestions }
+        }
+        SkillMatchOutcome::NotFound { suggestions } => {
+            if trimmed.contains(char::is_whitespace) {
+                for n in [3usize, 2, 1] {
+                    if let Some((prefix, remainder)) = split_first_n_words(trimmed, n)
+                        && !remainder.is_empty()
+                        && let Some(SkillMatchOutcome::Matched { entry, .. }) =
+                            exact_match_skill(prefix, entries)
+                    {
+                        let merged = merge_inline_and_explicit_prompt(remainder, prompt);
+                        let effective_prompt = merged
+                            .as_deref()
+                            .map(|p| strip_duplicate_leading_command(&entry.slash_command, p))
+                            .filter(|s| !s.is_empty());
+                        let behavior = entry.effective_behavior(effective_prompt);
+                        let starts_turn = behavior.starts_turn(effective_prompt);
+                        return ResolvedSkillInvocation::Matched {
+                            skill: entry.name.clone(),
+                            slash_command: entry.slash_command.clone(),
+                            dispatched_text: format_skill_invocation(&entry, merged.as_deref()),
+                            starts_turn,
+                            submit_with_enter: !starts_turn,
+                        };
+                    }
+                }
+            }
+            ResolvedSkillInvocation::NotFound { suggestions }
+        }
+    }
+}
+
+pub fn should_refine_skill_prompt(skill_query: &str, prompt: &str) -> bool {
+    let trimmed = skill_query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let agy = native_entries_from_specs(AGY_NATIVE_COMMANDS);
+    let omp = native_entries_from_specs(OMP_NATIVE_COMMANDS);
+
+    let check_catalog = |entries: &[SkillEntry]| -> Option<bool> {
+        let (slash_tokens, remainder) = if trimmed.starts_with('/') {
+            split_leading_slash_tokens(trimmed)
+        } else {
+            (Vec::new(), "")
+        };
+        if slash_tokens.len() >= 2 {
+            let mut matched = Vec::with_capacity(slash_tokens.len());
+            for token in slash_tokens {
+                match exact_match_skill(token, entries)? {
+                    SkillMatchOutcome::Matched { entry, .. } => matched.push(entry),
+                    _ => return None,
+                }
+            }
+            let merged = merge_inline_and_explicit_prompt(remainder, Some(prompt));
+            let any_refines = matched
+                .iter()
+                .any(|e| e.effective_behavior(merged.as_deref()).refines_prompt());
+            return Some(any_refines);
+        }
+
+        if let Some(SkillMatchOutcome::Matched { entry, .. }) = exact_match_skill(trimmed, entries)
+        {
+            return Some(entry.effective_behavior(Some(prompt)).refines_prompt());
+        }
+        if slash_tokens.len() == 1
+            && let Some(SkillMatchOutcome::Matched { entry, .. }) =
+                exact_match_skill(slash_tokens[0], entries)
+        {
+            let merged = merge_inline_and_explicit_prompt(remainder, Some(prompt));
+            return Some(
+                entry
+                    .effective_behavior(merged.as_deref())
+                    .refines_prompt(),
+            );
+        }
+        if trimmed.contains(char::is_whitespace) {
+            for n in [3usize, 2, 1] {
+                if let Some((prefix, remainder)) = split_first_n_words(trimmed, n)
+                    && !remainder.is_empty()
+                    && let Some(SkillMatchOutcome::Matched { entry, .. }) =
+                        exact_match_skill(prefix, entries)
+                {
+                    let merged = merge_inline_and_explicit_prompt(remainder, Some(prompt));
+                    return Some(
+                        entry
+                            .effective_behavior(merged.as_deref())
+                            .refines_prompt(),
+                    );
+                }
+            }
+        }
+        None
+    };
+
+    match (check_catalog(&agy), check_catalog(&omp)) {
+        (Some(false), Some(false)) | (Some(false), None) | (None, Some(false)) => false,
+        _ => true,
     }
 }

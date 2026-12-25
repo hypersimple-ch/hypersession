@@ -40,6 +40,7 @@ use voice_ui::VoiceUiState;
 
 pub use dispatch::{CallSkillResult, DispatchResult, SkillSuggestion};
 pub use hypersession_core::AgentContext;
+pub use hypersession_terminal::should_refine_skill_prompt;
 
 const LOG_HISTORY_LIMIT: usize = 50;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
