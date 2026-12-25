@@ -410,3 +410,166 @@ fn parse_ask_question_preserves_all_questions_and_omp_metadata() {
     assert_eq!(pq2.questions[1].question, "Which extras?");
     assert!(pq2.questions[1].multi_select);
 }
+
+#[test]
+fn hook_session_start_records_descriptor_and_emits_registered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agents_dir = tmp.path().join("agents");
+    let proc_root = tmp.path().join("proc");
+    let sock_path = tmp.path().join("hs.sock");
+
+    write_proc(&proc_root, 900, 1, "agy", 'S', 74321);
+    write_proc(&proc_root, 901, 900, "hypersession", 'R', 74325);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+
+    let env = HookEnv {
+        agents_dir: agents_dir.clone(),
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: Some("unix:/tmp/kitty-4".into()),
+        kitty_window_id: Some(21),
+        kitty_bin: "/nonexistent/kitty".into(),
+        start_pid: 901,
+        socket_timeout: Duration::from_millis(200),
+        kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
+    };
+
+    let session_start_json = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "conv-early",
+        "cwd": "/tmp/early-repo",
+        "transcriptPath": "/tmp/early-transcript.jsonl"
+    })
+    .to_string();
+
+    assert_eq!(handle_agy_hook(&session_start_json, &env), "{}");
+
+    let desc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("900.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc["pid"], 900);
+    assert_eq!(desc["session_id"], "conv-early");
+    assert_eq!(desc["cwd"], "/tmp/early-repo");
+    assert_eq!(desc["transcript_path"], "/tmp/early-transcript.jsonl");
+    assert_eq!(desc["state"], "idle");
+
+    let events = received.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        AgentEvent::Registered {
+            cli,
+            pid,
+            cwd,
+            session_id,
+            transcript_path,
+            ..
+        } => {
+            assert_eq!(*cli, hypersession_core::AgentCli::Agy);
+            assert_eq!(*pid, 900);
+            assert_eq!(cwd, Path::new("/tmp/early-repo"));
+            assert_eq!(session_id.as_deref(), Some("conv-early"));
+            assert_eq!(
+                transcript_path.as_deref(),
+                Some(Path::new("/tmp/early-transcript.jsonl"))
+            );
+        }
+        other => panic!("expected Registered event, got {other:?}"),
+    }
+}
+
+#[test]
+fn hook_pre_invocation_zero_marks_working_emits_registered_and_turn_started_and_filters_foreign() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agents_dir = tmp.path().join("agents");
+    let proc_root = tmp.path().join("proc");
+    let sock_path = tmp.path().join("hs.sock");
+
+    write_proc(&proc_root, 1000, 1, "agy", 'S', 84321);
+    write_proc(&proc_root, 1001, 1000, "hypersession", 'R', 84325);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+
+    let env = HookEnv {
+        agents_dir: agents_dir.clone(),
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: Some("unix:/tmp/kitty-5".into()),
+        kitty_window_id: Some(33),
+        kitty_bin: "/nonexistent/kitty".into(),
+        start_pid: 1001,
+        socket_timeout: Duration::from_millis(200),
+        kitty_timeout: Duration::from_millis(50),
+        agy_summaries_db_path: None,
+    };
+
+    // First invocation of a brand new conversation emits Registered then TurnStarted.
+    let pre_inv_0 = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "conversationId": "conv-root",
+        "cwd": "/tmp/inv-repo",
+        "transcriptPath": "/tmp/inv-transcript.jsonl"
+    })
+    .to_string();
+
+    assert_eq!(handle_agy_hook(&pre_inv_0, &env), "{}");
+
+    let desc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("1000.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc["pid"], 1000);
+    assert_eq!(desc["session_id"], "conv-root");
+    assert_eq!(desc["cwd"], "/tmp/inv-repo");
+    assert_eq!(desc["transcript_path"], "/tmp/inv-transcript.jsonl");
+    assert_eq!(desc["state"], "working");
+
+    // Subsequent invocation (invocationNum == 1) does not emit Registered or TurnStarted.
+    let pre_inv_1 = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "conversationId": "conv-root",
+        "cwd": "/tmp/inv-repo"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&pre_inv_1, &env), "{}");
+
+    // Foreign subagent PreInvocation must be ignored without overwriting descriptor or emitting.
+    let foreign_pre_inv = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "conversationId": "conv-subagent",
+        "cwd": "/tmp/other-repo"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&foreign_pre_inv, &env), "{}");
+
+    let desc_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agents_dir.join("1000.json")).unwrap())
+            .unwrap();
+    assert_eq!(desc_after["session_id"], "conv-root");
+    assert_eq!(desc_after["cwd"], "/tmp/inv-repo");
+    assert_eq!(desc_after["state"], "working");
+
+    let events = received.lock().unwrap();
+    assert_eq!(events.len(), 2, "expected Registered + TurnStarted only, got {events:?}");
+    assert!(matches!(
+        &events[0],
+        AgentEvent::Registered {
+            cli: hypersession_core::AgentCli::Agy,
+            pid: 1000,
+            session_id: Some(sid),
+            transcript_path: Some(tp),
+            ..
+        } if sid == "conv-root" && tp == Path::new("/tmp/inv-transcript.jsonl")
+    ));
+    assert!(matches!(
+        &events[1],
+        AgentEvent::TurnStarted {
+            cli: hypersession_core::AgentCli::Agy,
+            pid: 1000,
+            source: None,
+        }
+    ));
+}
