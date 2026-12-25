@@ -17,14 +17,14 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use hypersession_core::{
-    AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendError, FrontendOutcome,
-    FrontendSnapshot, OrchestratorRole, RuntimeFrontend, SummarizerState, VoiceState, AgentCli,
-    AgentStatus,
+    Agent, AgentCli, AgentStatus, ContextUsage, CtlRequest, FrontendCommand, FrontendError,
+    FrontendOutcome, FrontendSnapshot, OrchestratorRole, RuntimeFrontend, SummarizerState,
+    VoiceState, cmp_agents_by_attention_priority,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Wrap,
@@ -149,6 +149,14 @@ pub struct TuiState {
     pub log_scroll: Option<u16>,
 }
 
+/// Returns snapshot Agents sorted by the canonical attention-priority comparator
+/// so rendering and keyboard selection always share the exact same order.
+pub fn ordered_agents(snapshot: &FrontendSnapshot) -> Vec<&Agent> {
+    let mut agents: Vec<&Agent> = snapshot.agents.iter().collect();
+    agents.sort_by(|a, b| cmp_agents_by_attention_priority(a, b));
+    agents
+}
+
 impl TuiState {
     pub fn clamp(&mut self, agent_count: usize) {
         if agent_count == 0 {
@@ -199,11 +207,14 @@ impl TuiState {
         }
     }
 
-    pub fn selected_agent_id<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a str> {
-        snapshot
-            .agents
+    pub fn selected_agent<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a Agent> {
+        ordered_agents(snapshot)
             .get(self.selected_agent_index)
-            .map(|w| w.id.as_str())
+            .copied()
+    }
+
+    pub fn selected_agent_id<'a>(&self, snapshot: &'a FrontendSnapshot) -> Option<&'a str> {
+        self.selected_agent(snapshot).map(|w| w.id.as_str())
     }
 }
 
@@ -395,9 +406,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                     }
                                 }
                                 KeyAction::RestoreSelectedAgent => {
-                                    if let Some(agent) =
-                                        snapshot.agents.get(tui_state.selected_agent_index)
-                                    {
+                                    if let Some(agent) = tui_state.selected_agent(&snapshot) {
                                         if agent.status != AgentStatus::Interrupted {
                                             tui_state.status_notice = Some(format!(
                                                 "{} is not interrupted",
@@ -468,9 +477,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                     }
                                 }
                                 KeyAction::ArchiveSelectedAgent => {
-                                    if let Some(agent) =
-                                        snapshot.agents.get(tui_state.selected_agent_index)
-                                    {
+                                    if let Some(agent) = tui_state.selected_agent(&snapshot) {
                                         match frontend
                                             .execute(FrontendCommand::ArchiveAgent {
                                                 agent_id: agent.id.clone(),
@@ -614,13 +621,7 @@ pub fn render_snapshot_with_state(
         return;
     }
 
-    let middle = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(chunks[2]);
-
-    render_agents_pane(frame, middle[0], snapshot, state);
-    render_attention_pane(frame, middle[1], snapshot);
+    render_agents_pane(frame, chunks[2], snapshot, state);
     render_orchestrator_pane(frame, chunks[3], snapshot, state);
     render_footer(frame, chunks[4], snapshot, state);
 
@@ -1053,6 +1054,66 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnaps
     frame.render_widget(bar, area);
 }
 
+fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    let width = max_width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            if word_len <= width {
+                current.push_str(word);
+                current_len = word_len;
+            } else {
+                let mut chunk = String::new();
+                let mut chunk_len = 0usize;
+                for ch in word.chars() {
+                    if chunk_len == width {
+                        lines.push(chunk);
+                        chunk = String::new();
+                        chunk_len = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_len += 1;
+                }
+                current = chunk;
+                current_len = chunk_len;
+            }
+        } else if current_len + 1 + word_len <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + word_len;
+        } else {
+            lines.push(current);
+            if word_len <= width {
+                current = word.to_string();
+                current_len = word_len;
+            } else {
+                let mut chunk = String::new();
+                let mut chunk_len = 0usize;
+                for ch in word.chars() {
+                    if chunk_len == width {
+                        lines.push(chunk);
+                        chunk = String::new();
+                        chunk_len = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_len += 1;
+                }
+                current = chunk;
+                current_len = chunk_len;
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn render_agents_pane(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1060,17 +1121,18 @@ fn render_agents_pane(
     state: &TuiState,
 ) {
     let focused_id = snapshot.status.focused_agent_id.as_deref();
+    let ordered = ordered_agents(snapshot);
+    let inner_width = area.width.saturating_sub(6) as usize;
     let mut list_state = ListState::default();
-    let items: Vec<ListItem<'_>> = if snapshot.agents.is_empty() {
+    let items: Vec<ListItem<'_>> = if ordered.is_empty() {
         vec![ListItem::new(Span::styled(
             "  No active agents — press 'n' to spawn",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
-        let clamped = state.selected_agent_index.min(snapshot.agents.len() - 1);
+        let clamped = state.selected_agent_index.min(ordered.len() - 1);
         list_state.select(Some(clamped));
-        snapshot
-            .agents
+        ordered
             .iter()
             .map(|w| {
                 let is_focused = focused_id == Some(w.id.as_str());
@@ -1119,7 +1181,6 @@ fn render_agents_pane(
                 if w.status == AgentStatus::Interrupted
                     && let Some(prev) = w.previous_status
                 {
-                    let inner_width = area.width.saturating_sub(6) as usize;
                     let used_width: usize = spans.iter().map(|s| s.width()).sum();
                     let prior_text = format!(" (was {})", prev.as_str());
                     if used_width + prior_text.len() <= inner_width {
@@ -1147,23 +1208,55 @@ fn render_agents_pane(
                         Style::default().fg(Color::DarkGray),
                     ));
                 }
-                if let Some(summary) = w.last_summary.as_deref().filter(|s| !s.is_empty()) {
-                    spans.push(Span::styled(
-                        format!(" — {summary}"),
-                        Style::default().fg(Color::Gray),
-                    ));
+
+                let mut lines = vec![Line::from(spans)];
+
+                if let Some(summary) = w
+                    .last_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let summary_width = inner_width.saturating_sub(2).max(1);
+                    for wrapped in wrap_text(summary, summary_width) {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {wrapped}"),
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
                 }
-                ListItem::new(Line::from(spans))
+
+                if let Some(needs) = w
+                    .needs_from_user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let needs_width = inner_width.saturating_sub(4).max(1);
+                    let needs_color = if w.status == AgentStatus::NeedsInput {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    };
+                    for (idx, wrapped) in wrap_text(needs, needs_width).into_iter().enumerate() {
+                        let prefix = if idx == 0 { "  ↳ " } else { "    " };
+                        lines.push(Line::from(Span::styled(
+                            format!("{prefix}{wrapped}"),
+                            Style::default().fg(needs_color),
+                        )));
+                    }
+                }
+
+                ListItem::new(Text::from(lines))
             })
             .collect()
     };
 
-    let running_count = snapshot
-        .agents
+    let running_count = ordered
         .iter()
         .filter(|w| w.status == AgentStatus::Running)
         .count();
-    let title = format!(" Agents ({}) ", snapshot.agents.len());
+    let title = format!(" Agents ({}) ", ordered.len());
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1193,72 +1286,6 @@ fn render_agents_pane(
         )
         .block(block);
     frame.render_stateful_widget(list, area, &mut list_state);
-}
-
-fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnapshot) {
-    let has_items = !snapshot.attention.is_empty();
-    let lines: Vec<Line<'_>> = if !has_items {
-        vec![Line::from(Span::styled(
-            "Queue empty",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        ))]
-    } else {
-        let mut out = Vec::with_capacity(snapshot.attention.len() * 2);
-        for item in &snapshot.attention {
-            let reason_color = match item.reason {
-                AttentionReason::NeedsInput => Color::Yellow,
-                AttentionReason::Failed => Color::Red,
-                AttentionReason::Interrupted => Color::Magenta,
-                AttentionReason::Completed => Color::Green,
-                AttentionReason::Idle => Color::DarkGray,
-            };
-            out.push(Line::from(vec![
-                Span::styled(
-                    format!("[{}] ", item.reason.as_str()),
-                    Style::default()
-                        .fg(reason_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{}: ", item.agent_name),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(item.summary.as_str()),
-            ]));
-            if let Some(needs) = item.needs_from_user.as_deref().filter(|s| !s.is_empty()) {
-                out.push(Line::from(Span::styled(
-                    format!("  ↳ {needs}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-        }
-        out
-    };
-
-    let border_color = if has_items {
-        Color::Yellow
-    } else {
-        Color::DarkGray
-    };
-    let title = format!(" Attention Queue ({}) ", snapshot.attention.len());
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_color))
-            .padding(Padding::horizontal(1))
-            .title(Span::styled(
-                title,
-                Style::default()
-                    .fg(if has_items { Color::Yellow } else { Color::White })
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
-    frame.render_widget(widget, area);
 }
 
 fn short_hhmm(iso: &str) -> Option<&str> {
