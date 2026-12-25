@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hypersession_core::{DispatchMode, PromptRefinementMode, ToolSpec};
+use hypersession_core::{
+    CliControlAction, DispatchMode, PromptRefinementMode, QuestionAnswerInput, ToolSpec,
+};
 use hypersession_daemon::{CallSkillResult, DaemonRuntime};
-use hypersession_terminal::{CliControlAction, QuestionAnswerInput};
 use serde_json::{Value, json};
 
 use crate::groups::helpers::{

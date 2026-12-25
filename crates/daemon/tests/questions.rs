@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,7 +7,7 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::AnswerDeliveryMethod;
-use support::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 
 fn sample_question() -> PendingQuestion {
     PendingQuestion {
@@ -40,7 +37,7 @@ fn sample_question() -> PendingQuestion {
 }
 
 fn make_agent(id: &str, cli: AgentCli, pid: u32, pending: Option<PendingQuestion>) -> Agent {
-    let mut w = support::sample_agent(id, cli, pid);
+    let mut w = hypersession_core::test_support::sample_agent(id, cli, pid);
     if let Some(q) = pending {
         w.status = AgentStatus::NeedsInput;
         w.needs_from_user = Some(q.question.clone());

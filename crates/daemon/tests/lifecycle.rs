@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +7,7 @@ use hypersession_core::{
     AppConfig, AttentionReason, PendingQuestion, QuestionOption, Store, AgentCli, AgentStatus,
 };
 use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
-use support::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

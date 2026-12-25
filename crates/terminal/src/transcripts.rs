@@ -3,33 +3,13 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use hypersession_core::{AgentCli, PendingQuestion};
+pub use hypersession_core::{TranscriptEntry, TranscriptRole};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_TAIL_BYTES: usize = 256 * 1024;
 const MAX_TAIL_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranscriptRole {
-    User,
-    Assistant,
-    ToolCall,
-    ToolResult,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptEntry {
-    pub role: TranscriptRole,
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<PendingQuestion>,
-}
 
 /// Reads complete lines from the tail of a file by seeking near the end.
 /// Never loads multi-megabyte files completely into memory.

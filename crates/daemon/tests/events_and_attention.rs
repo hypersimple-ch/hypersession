@@ -1,6 +1,3 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +6,7 @@ use hypersession_core::{
     AgentCli, AgentEvent, AgentStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
-use support::FakeAgentBackend;
+use hypersession_terminal::test_support::FakeAgentBackend;
 
 fn make_runtime() -> (Arc<DaemonRuntime>, Arc<FakeAgentBackend>, Arc<Store>) {
     let tmp = tempfile::tempdir().unwrap();
@@ -779,12 +776,12 @@ async fn drain_attention_queue_embeds_all_questions_in_confirm_next_prompt() {
 fn runtime_status_and_snapshot_derive_counts_atomically_from_agents() {
     let (runtime, _backend, store) = make_runtime();
 
-    let mut waiting = support::sample_agent("w-wait", AgentCli::Omp, 4001);
+    let mut waiting = hypersession_core::test_support::sample_agent("w-wait", AgentCli::Omp, 4001);
     waiting.status = AgentStatus::NeedsInput;
     waiting.last_summary = Some("Need input".into());
-    let mut running = support::sample_agent("w-run", AgentCli::Agy, 4002);
+    let mut running = hypersession_core::test_support::sample_agent("w-run", AgentCli::Agy, 4002);
     running.status = AgentStatus::Running;
-    let mut archived = support::sample_agent("w-arch", AgentCli::Omp, 4003);
+    let mut archived = hypersession_core::test_support::sample_agent("w-arch", AgentCli::Omp, 4003);
     archived.status = AgentStatus::Archived;
 
     store.upsert_agent(&waiting).unwrap();
@@ -895,7 +892,7 @@ async fn turn_completed_aligns_agent_status_with_summarizer_classification() {
     .await;
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
 
-    let mut agent = support::sample_agent("a-needs", AgentCli::Omp, 5001);
+    let mut agent = hypersession_core::test_support::sample_agent("a-needs", AgentCli::Omp, 5001);
     agent.status = AgentStatus::Running;
     store.upsert_agent(&agent).unwrap();
 
@@ -948,7 +945,7 @@ async fn turn_completed_aligns_agent_status_with_summarizer_classification() {
     .await;
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
 
-    let mut agent = support::sample_agent("a-fail", AgentCli::Omp, 5002);
+    let mut agent = hypersession_core::test_support::sample_agent("a-fail", AgentCli::Omp, 5002);
     agent.status = AgentStatus::Running;
     store.upsert_agent(&agent).unwrap();
 
@@ -1062,7 +1059,7 @@ async fn turn_completed_stale_summary_discarded_after_turn_started() {
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
     let mut rx = runtime.subscribe_events();
 
-    let mut agent = support::sample_agent("race-turn", AgentCli::Omp, 6001);
+    let mut agent = hypersession_core::test_support::sample_agent("race-turn", AgentCli::Omp, 6001);
     agent.status = AgentStatus::Running;
     agent.last_summary = Some("Current summary.".into());
     store.upsert_agent(&agent).unwrap();
@@ -1114,7 +1111,7 @@ async fn turn_completed_explicit_error_cannot_be_downgraded_by_summarizer() {
     let url = spawn_mock_summarizer("completed", "Everything looked fine.", None).await;
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
 
-    let mut agent = support::sample_agent("a-err", AgentCli::Omp, 5003);
+    let mut agent = hypersession_core::test_support::sample_agent("a-err", AgentCli::Omp, 5003);
     agent.status = AgentStatus::Running;
     store.upsert_agent(&agent).unwrap();
 
@@ -1155,7 +1152,7 @@ async fn turn_completed_stale_summary_discarded_after_dispatch_to_agent() {
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
     let mut rx = runtime.subscribe_events();
 
-    let mut agent = support::sample_agent("race-dispatch", AgentCli::Omp, 6002);
+    let mut agent = hypersession_core::test_support::sample_agent("race-dispatch", AgentCli::Omp, 6002);
     agent.status = AgentStatus::Running;
     agent.last_summary = Some("Previous summary.".into());
     store.upsert_agent(&agent).unwrap();
@@ -1210,7 +1207,7 @@ async fn needs_input_stale_summary_discarded_after_question_answered() {
     let (runtime, _backend, store) = make_runtime_with_summarizer(url);
     let mut rx = runtime.subscribe_events();
 
-    let mut agent = support::sample_agent("race-needs", AgentCli::Omp, 6003);
+    let mut agent = hypersession_core::test_support::sample_agent("race-needs", AgentCli::Omp, 6003);
     agent.status = AgentStatus::Running;
     agent.last_summary = Some("Working on auth.".into());
     store.upsert_agent(&agent).unwrap();
@@ -1273,7 +1270,7 @@ async fn in_flight_summary_discarded_when_agent_archived_or_interrupted() {
         let (runtime, _backend, store) = make_runtime_with_summarizer(url);
         let mut rx = runtime.subscribe_events();
 
-        let mut agent = support::sample_agent(id, AgentCli::Omp, pid);
+        let mut agent = hypersession_core::test_support::sample_agent(id, AgentCli::Omp, pid);
         agent.status = AgentStatus::Running;
         agent.last_summary = Some("Before shutdown.".into());
         store.upsert_agent(&agent).unwrap();

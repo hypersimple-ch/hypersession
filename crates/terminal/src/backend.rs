@@ -21,22 +21,12 @@ use crate::questions::{
 use crate::run_agent::consume_clean_exit_marker;
 use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
 use crate::transcripts::{
-    TranscriptEntry, default_agy_transcript_path, default_omp_sessions_dir, read_transcript_tail,
+    default_agy_transcript_path, default_omp_sessions_dir, read_transcript_tail,
     resolve_omp_transcript_path,
 };
 use crate::transport::{KittyWindowInfo, OmpIpcRequest, TerminalTransport, TransportError};
 
-/// Recent Agent context returned by `AgentBackend::read_context`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgentContext {
-    Transcript {
-        path: PathBuf,
-        entries: Vec<TranscriptEntry>,
-    },
-    ScreenText {
-        text: String,
-    },
-}
+pub use hypersession_core::AgentContext;
 
 /// Short neutral prompt submitted when restoring an interrupted `agy` turn without an explicit prompt.
 pub const DEFAULT_RESTORE_PROMPT: &str = "Continue where you left off.";
