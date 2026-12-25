@@ -871,39 +871,38 @@ impl TurnSummarizer {
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn resolve_gate_outcome(
     raw: RawPromptGatePayload,
     input: &PromptGateInput,
     fallback: &str,
 ) -> PromptGateOutcome {
     let outcome = raw.outcome.trim();
+    let can_clarify =
+        input.allow_clarification && input.clarification_round < input.max_clarification_rounds;
     match outcome {
-        "needs_clarification" if input.allow_clarification => {
-            let question = raw.question.unwrap_or_default().trim().to_string();
-            if question.is_empty() {
-                PromptGateOutcome::Ready {
+        "needs_clarification" if can_clarify => {
+            let Some(question) = non_empty_trimmed(raw.question.as_deref()).map(str::to_string)
+            else {
+                return PromptGateOutcome::Ready {
                     prompt: fallback.to_string(),
-                }
-            } else {
-                let default_suggestion = raw
-                    .default_suggestion
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                PromptGateOutcome::NeedsClarification {
-                    question,
-                    default_suggestion,
-                }
+                };
+            };
+            let default_suggestion =
+                non_empty_trimmed(raw.default_suggestion.as_deref()).map(str::to_string);
+            PromptGateOutcome::NeedsClarification {
+                question,
+                default_suggestion,
             }
         }
         "ready" => {
-            let prompt = raw.prompt.unwrap_or_default().trim().to_string();
-            if prompt.is_empty() {
-                PromptGateOutcome::Ready {
-                    prompt: fallback.to_string(),
-                }
-            } else {
-                PromptGateOutcome::Ready { prompt }
-            }
+            let prompt = non_empty_trimmed(raw.prompt.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback.to_string());
+            PromptGateOutcome::Ready { prompt }
         }
         _ => PromptGateOutcome::Ready {
             prompt: fallback.to_string(),
@@ -931,39 +930,19 @@ fn build_prompt_gate_user_prompt(input: &PromptGateInput) -> String {
             format!("name: {}", agent.name.trim()),
             format!("status: {}", agent.status.trim()),
         ];
-        if let Some(branch) = agent
-            .branch_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(branch) = non_empty_trimmed(agent.branch_name.as_deref()) {
             meta.push(format!("branch_name: {branch}"));
         }
-        if let Some(summary) = agent
-            .last_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(summary) = non_empty_trimmed(agent.last_summary.as_deref()) {
             meta.push(format!("last_summary: {summary}"));
         }
-        if let Some(needs) = agent
-            .needs_from_user
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(needs) = non_empty_trimmed(agent.needs_from_user.as_deref()) {
             meta.push(format!("needs_from_user: {needs}"));
         }
         parts.push(format!("Target Agent:\n{}", meta.join("\n")));
     }
 
-    if let Some(draft) = input
-        .orchestrator_draft
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(draft) = non_empty_trimmed(input.orchestrator_draft.as_deref()) {
         parts.push(format!("orchestrator_draft:\n{draft}"));
     }
 
@@ -1086,21 +1065,11 @@ pub fn build_user_prompt(input: &SummaryInput) -> String {
     parts.push(format!("Agent: {}", input.agent_name));
     parts.push(format!("Event reason: {}", input.reason.as_str()));
 
-    if let Some(q) = input
-        .pending_question_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(q) = non_empty_trimmed(input.pending_question_text.as_deref()) {
         parts.push(format!("Pending structured question: {q}"));
     }
 
-    if let Some(err) = input
-        .error_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(err) = non_empty_trimmed(input.error_message.as_deref()) {
         parts.push(format!("Error: {err}"));
     }
 
@@ -1222,12 +1191,7 @@ pub fn deterministic_fallback_refined_prompt(input: &PromptRefinementInput) -> S
 }
 
 pub fn deterministic_fallback_gate_prompt(input: &PromptGateInput) -> String {
-    if let Some(draft) = input
-        .orchestrator_draft
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(draft) = non_empty_trimmed(input.orchestrator_draft.as_deref()) {
         return draft.to_string();
     }
     input

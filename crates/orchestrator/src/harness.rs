@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, PromptClarificationMode,
-    ToolSpec, VoiceProvider, VoiceState,
+    AgentStatus, ContextUsage, OrchestratorMessage, OrchestratorRole, ToolSpec, VoiceProvider,
+    VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolProgressEvent, ToolRegistry};
@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::prompt::prompt_clarification_mode_from_entries;
 use crate::tool_runner::{
     CompletedToolOutcome, ToolCompletion, ToolRunner, is_active_focus_switch,
 };
@@ -324,11 +325,7 @@ impl OrchestratorHarness {
         {
             self.config.idle_sleep_ms = ms;
         }
-        if let Some(raw) = entries
-            .get("prompt_clarification_mode")
-            .and_then(|v| v.as_deref())
-            .and_then(PromptClarificationMode::parse)
-        {
+        if let Some(raw) = prompt_clarification_mode_from_entries(&entries) {
             self.runtime.set_prompt_clarification_mode(raw);
         }
         for model in self.models.values() {
@@ -474,8 +471,7 @@ impl OrchestratorHarness {
         self.session_resumed = false;
         self.standby.clear_audio();
         self.awaiting_tool_response_since = None;
-        self.tool_runner.clear_last_dispatch();
-        self.tool_runner.clear_clarification_rounds();
+        self.tool_runner.reset_dispatch_state();
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
@@ -728,8 +724,7 @@ impl OrchestratorHarness {
                     "clearing spoken transcript buffer on active Agent Focus switch"
                 );
                 self.transcript_buffer.clear();
-                self.tool_runner.clear_last_dispatch();
-                self.tool_runner.clear_clarification_rounds();
+                self.tool_runner.reset_dispatch_state();
             }
         }
         self.last_focused_agent_id = current_focus;
@@ -762,8 +757,7 @@ impl OrchestratorHarness {
             let next = st.provider;
             self.provider = next;
             self.awaiting_tool_response_since = None;
-            self.tool_runner.clear_last_dispatch();
-            self.tool_runner.clear_clarification_rounds();
+            self.tool_runner.reset_dispatch_state();
             self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
@@ -1035,8 +1029,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.awaiting_tool_response_since = None;
-                self.tool_runner.clear_last_dispatch();
-                self.tool_runner.clear_clarification_rounds();
+                self.tool_runner.reset_dispatch_state();
                 self.cancel_all_in_flight_tools();
                 self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
@@ -1195,7 +1188,7 @@ impl OrchestratorHarness {
                     arguments,
                     self.registry.clone(),
                     self.runtime.clone(),
-                    &self.transcript_buffer,
+                    &mut self.transcript_buffer,
                     tool_done_tx.clone(),
                     progress_tx.clone(),
                 );

@@ -3801,10 +3801,17 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_
         let dispatches = backend.dispatches.lock().unwrap();
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].agent_id, "w-auth");
-        // Active Focus switch w-nav -> w-auth clears Nav's buffered transcript so it cannot leak.
-        assert_eq!(dispatches[0].message, "refactor expiry");
+        // Active Focus switch w-nav -> w-auth discards Nav's buffered transcript while still evaluating the Gate.
+        assert_eq!(dispatches[0].message, refined_auth);
     }
-    assert_eq!(captured.lock().await.len(), 0);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let prompt = gate_user_prompt_from_req(&reqs[0]);
+        assert!(prompt.contains("orchestrator_draft:\nrefactor expiry"), "{prompt}");
+        assert!(!prompt.contains("Dialogue:"), "{prompt}");
+        assert!(prompt.contains("clarification_round: 0 / 2"), "{prompt}");
+    }
 
     // Case B: Switch from Idle Auth onto NeedsInput Nav + dispatch verbatim answer in the same turn.
     model.emit(ModelEvent::UserTranscriptCompleted {
@@ -3839,7 +3846,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_
         assert_eq!(answers[0].agent_id, "w-nav");
         assert_eq!(answers[0].answer, "Postgres");
     }
-    assert_eq!(captured.lock().await.len(), 0);
+    assert_eq!(captured.lock().await.len(), 1);
 
     // Confirm buffer was cleared by Case B.
     model.emit(ModelEvent::ToolCallRequested {
@@ -3860,7 +3867,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_
         backend.dispatches.lock().unwrap()[1].message,
         "after same turn answer"
     );
-    assert_eq!(captured.lock().await.len(), 0);
+    assert_eq!(captured.lock().await.len(), 1);
 
     handle.shutdown().await;
 }
@@ -4004,10 +4011,12 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     .await;
 
     let created_id = store.get_focus().unwrap().expect("agent focused");
-    let dispatches = backend.dispatches.lock().unwrap();
-    assert_eq!(dispatches.len(), 1);
-    assert_eq!(dispatches[0].agent_id, created_id);
-    assert_eq!(dispatches[0].message, refined);
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].agent_id, created_id);
+        assert_eq!(dispatches[0].message, refined);
+    }
     assert_eq!(captured.lock().await.len(), 1);
 
     handle.shutdown().await;
@@ -5792,12 +5801,20 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
     let projects_root = dir.path().join("projects");
     init_temp_project_repo(&projects_root, "alpha");
 
+    let refined_cross = "Check nav routing cleanly.";
     let refined_same = "Keep discussing Nav's pagination bug and add a unit test.";
-    let (url, captured, _server) = spawn_refiner_mock(vec![(
-        "200 OK",
-        refiner_ok_body(refined_same),
-        Duration::ZERO,
-    )])
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            refiner_ok_body(refined_cross),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            refiner_ok_body(refined_same),
+            Duration::ZERO,
+        ),
+    ])
     .await;
 
     let db = dir.path().join("hs.db");
@@ -5932,9 +5949,25 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
     assert_eq!(backend.dispatches.lock().unwrap()[1].agent_id, "w-nav");
     assert_eq!(
         backend.dispatches.lock().unwrap()[1].message,
-        "check nav routing"
+        refined_cross
     );
-    assert_eq!(captured.lock().await.len(), 0);
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let cross_prompt = gate_user_prompt_from_req(&reqs[0]);
+        assert!(
+            cross_prompt.contains("orchestrator_draft:\ncheck nav routing"),
+            "cross-agent dispatch must still pass orchestrator_draft to Gate: {cross_prompt}"
+        );
+        assert!(
+            !cross_prompt.contains("Auth secret context"),
+            "cross-agent dispatch must never leak Auth's spoken chatter: {cross_prompt}"
+        );
+        assert!(
+            !cross_prompt.contains("Dialogue:"),
+            "cross-agent dispatch must send empty dialogue: {cross_prompt}"
+        );
+    }
 
     // 3. Keeping Focus on the same Agent (Nav -> Nav) preserves buffered dialogue.
     model.emit(ModelEvent::UserTranscriptCompleted {
@@ -5971,7 +6004,7 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
     .await;
     assert_eq!(backend.dispatches.lock().unwrap()[2].agent_id, "w-nav");
     assert_eq!(backend.dispatches.lock().unwrap()[2].message, refined_same);
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 2);
 
     // 4. create_agent (focus: true) from active Nav -> new Agent clears buffered Nav speech.
     model.emit(ModelEvent::UserTranscriptCompleted {
@@ -6014,7 +6047,7 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
         backend.dispatches.lock().unwrap()[3].message,
         "run smoke tests"
     );
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 2);
 
     // 5. restore_agent (focus: true) from active created agent -> Stopped clears buffered speech.
     model.emit(ModelEvent::UserTranscriptCompleted {
@@ -6053,7 +6086,7 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
     .await;
     assert_eq!(backend.dispatches.lock().unwrap()[4].agent_id, "w-stopped");
     assert_eq!(backend.dispatches.lock().unwrap()[4].message, "resume work");
-    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(captured.lock().await.len(), 2);
 
     handle.shutdown().await;
 }
@@ -7436,6 +7469,178 @@ async fn harness_supervisor_inline_create_agent_from_active_focus_preserves_buff
         p1.contains("Spawn a new agent on alpha to fix the bug."),
         "transcript buffer must survive focus shift from w-prev to newly created agent: {p1}"
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_cross_agent_dispatch_and_call_skill_gate_without_previous_agent_chatter()
+{
+    use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        // 1. Cross-agent dispatch Auth -> Nav returns needs_clarification
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Which Nav endpoint should be updated?",
+                Some("Update /api/nav."),
+            ),
+            Duration::ZERO,
+        ),
+        // 2. Follow-up dispatch to Nav (proves Auth's buffer was purged even after needs_clarification)
+        (
+            "200 OK",
+            refiner_ok_body("Update /api/nav endpoint."),
+            Duration::ZERO,
+        ),
+        // 3. Cross-agent call_skill Nav -> Auth returns needs_clarification
+        (
+            "200 OK",
+            gate_needs_clarification_body(
+                "Which auth check should grill-me focus on?",
+                Some("Token expiry."),
+            ),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let (_runtime, store, backend, model, state, handle) =
+        setup_dispatch_harness(gate_url, Some("sk-cross-gate"));
+
+    let mut auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    auth.pid = 3002;
+    auth.session_id = Some("s-auth".into());
+    store.upsert_agent(&auth).unwrap();
+    store.set_focus(Some("w-auth")).unwrap();
+
+    backend.skills.lock().unwrap().push(SkillEntry {
+        name: "grill-me".into(),
+        slash_command: "/grill-me".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+    });
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Cross-agent dispatch_to_agent from Auth -> Nav enters Gate with empty dialogue and returns needs_clarification.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-auth-secret".into()),
+        transcript: "Auth private context that must be purged immediately.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-cross-dp-1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "update the nav endpoint" }),
+    });
+    wait_for("c-cross-dp-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-cross-dp-1")
+    })
+    .await;
+
+    let out1 = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-cross-dp-1")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(out1["status"], "needs_clarification");
+    assert_eq!(out1["question"], "Which Nav endpoint should be updated?");
+    assert_eq!(out1["round"], 1);
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 0);
+
+    // 2. Follow-up answer to Nav must NOT contain Auth's purged speech.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-nav-followup".into()),
+        transcript: "Use /api/nav.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-cross-dp-2".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "agent": "Nav", "message": "update /api/nav" }),
+    });
+    wait_for("c-cross-dp-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-cross-dp-2")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 1);
+
+    // 3. Cross-agent call_skill(prompt) from Nav -> Auth enters Gate with empty dialogue and returns needs_clarification.
+    store.set_focus(Some("w-nav")).unwrap();
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-nav-secret".into()),
+        transcript: "Nav private chatter that must not leak into Auth skill.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-cross-skill".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "agent": "Auth", "skill": "grill-me", "prompt": "review auth" }),
+    });
+    wait_for("c-cross-skill done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-cross-skill")
+    })
+    .await;
+    let out3 = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-cross-skill")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(out3["status"], "needs_clarification");
+    assert_eq!(out3["question"], "Which auth check should grill-me focus on?");
+    assert_eq!(backend.slash_dispatches.lock().unwrap().len(), 0);
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting for gate server");
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 3);
+
+    let p0 = gate_user_prompt_from_req(&reqs[0]);
+    assert!(p0.contains("orchestrator_draft:\nupdate the nav endpoint"), "{p0}");
+    assert!(!p0.contains("Auth private context"), "{p0}");
+    assert!(!p0.contains("Dialogue:"), "{p0}");
+    assert!(p0.contains("clarification_round: 0 / 2"), "{p0}");
+
+    let p1 = gate_user_prompt_from_req(&reqs[1]);
+    assert!(!p1.contains("Auth private context"), "Auth buffer must remain purged after needs_clarification: {p1}");
+    assert!(!p1.contains("Dialogue:"), "still cross-agent since needs_clarification did not shift Focus: {p1}");
+    assert!(p1.contains("orchestrator_draft:\nupdate /api/nav"), "{p1}");
+
+    let p2 = gate_user_prompt_from_req(&reqs[2]);
+    assert!(p2.contains("orchestrator_draft:\nreview auth"), "{p2}");
+    assert!(!p2.contains("Nav private chatter"), "{p2}");
+    assert!(!p2.contains("Dialogue:"), "{p2}");
+    assert!(p2.contains("clarification_round: 0 / 2"), "{p2}");
 
     handle.shutdown().await;
 }

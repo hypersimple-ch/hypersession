@@ -1129,6 +1129,37 @@ async fn evaluate_prompt_gate_sends_strict_json_schema_and_parses_outcomes() {
     let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
     let user_content = payload["messages"][1]["content"].as_str().unwrap();
     assert!(user_content.contains("allow_clarification: false"));
+
+    // 4. When clarification_round >= max_clarification_rounds, NeedsClarification is coerced to Ready
+    //    even if allow_clarification is true.
+    let round_cap_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "outcome": "needs_clarification",
+                    "prompt": null,
+                    "question": "One more question past the cap?",
+                    "default_suggestion": "No."
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, _, handle) = spawn_http_server("200 OK", round_cap_body).await;
+    let summarizer =
+        TurnSummarizer::new(url, Some("sk-gate".into()), "gemini-3.5-flash-lite".into());
+    let mut at_cap = sample_input.clone();
+    at_cap.allow_clarification = true;
+    at_cap.clarification_round = 2;
+    at_cap.max_clarification_rounds = 2;
+    let outcome = summarizer.evaluate_prompt_gate(&at_cap).await;
+    handle.await.unwrap();
+    assert_eq!(
+        outcome,
+        PromptGateOutcome::Ready {
+            prompt: "Refactor retry logic in reconnect.rs".into()
+        }
+    );
 }
 
 #[tokio::test]

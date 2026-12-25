@@ -19,6 +19,7 @@ use crate::transcript_buffer::{TranscriptBuffer, TranscriptWatermark};
 
 const DISPATCH_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 const SHORT_STEER_FOLLOWUP_MAX_WORDS: usize = 12;
+const NEEDS_CLARIFICATION_STATUS: &str = "needs_clarification";
 
 struct InFlightTool {
     cancel_tx: watch::Sender<bool>,
@@ -75,9 +76,9 @@ enum ToolTranscriptPlan {
         target_field: &'static str,
         summarizer: TurnSummarizer,
         dialogue: Vec<PromptDialogueTurn>,
-        watermark: TranscriptWatermark,
+        watermark: Option<TranscriptWatermark>,
+        clear_on_needs_clarification: bool,
         runtime: Arc<DaemonRuntime>,
-        allow_clarification: bool,
         clarification_round: u8,
     },
     /// Defers `is_dispatch_answering_question` until in-flight Focus-changing
@@ -120,6 +121,11 @@ impl ToolRunner {
     }
 
     pub(crate) fn clear_clarification_rounds(&mut self) {
+        self.clarification_rounds.clear();
+    }
+
+    pub(crate) fn reset_dispatch_state(&mut self) {
+        self.last_dispatch = None;
         self.clarification_rounds.clear();
     }
 
@@ -196,7 +202,7 @@ impl ToolRunner {
         mut arguments: Value,
         registry: Arc<ToolRegistry>,
         runtime: Arc<DaemonRuntime>,
-        transcript_buffer: &TranscriptBuffer,
+        transcript_buffer: &mut TranscriptBuffer,
         tool_done_tx: mpsc::UnboundedSender<ToolCompletion>,
         progress_tx: mpsc::Sender<ToolProgressEvent>,
     ) {
@@ -262,12 +268,10 @@ impl ToolRunner {
                     summarizer,
                     dialogue,
                     watermark,
+                    clear_on_needs_clarification,
                     runtime,
-                    allow_clarification,
                     clarification_round,
                 } => {
-                    let is_inline_create =
-                        matches!(mode, PromptRefinementMode::InlineAgentCreate);
                     let target_agent = if matches!(
                         mode,
                         PromptRefinementMode::Dispatch | PromptRefinementMode::Skill { .. }
@@ -276,98 +280,31 @@ impl ToolRunner {
                     } else {
                         None
                     };
-                    let allow_clarification = allow_clarification
-                        && compute_allow_clarification(
-                            &mode,
-                            &arguments,
-                            target_agent.as_ref(),
-                            &dialogue,
-                            clarification_round,
-                            &runtime,
-                        );
-                    match evaluate_gate_and_apply_prompt(
-                        &summarizer,
+                    match run_gate_step(GateStepRequest {
+                        summarizer: &summarizer,
                         mode,
                         dialogue,
                         target_field,
-                        &mut arguments,
-                        target_agent.as_ref(),
-                        allow_clarification,
+                        arguments: &mut arguments,
+                        args_for_log: &args_for_log,
+                        target_agent: target_agent.as_ref(),
                         clarification_round,
-                        &cancel_rx_check,
-                        &call_id_task,
-                        &name_task,
-                    )
+                        runtime: &runtime,
+                        registry: &registry,
+                        ctx: &ctx,
+                        done_tx: &done_tx,
+                        tool_done_tx: &tool_done_tx,
+                        cancel_rx: &cancel_rx_check,
+                        call_id: &call_id_task,
+                        tool: &name_task,
+                        watermark,
+                        clear_on_needs_clarification,
+                        pending_inline_create_clarifications: &pending_inline_create_clarifications,
+                    })
                     .await
                     {
-                        GateStepOutcome::Cancelled => {
-                            send_cancelled_completion(
-                                &done_tx,
-                                &tool_done_tx,
-                                call_id_task,
-                                name_task,
-                                args_for_log,
-                            );
-                            return;
-                        }
-                        GateStepOutcome::NeedsClarification(clarification_output) => {
-                            if is_inline_create {
-                                pending_inline_create_clarifications
-                                    .fetch_add(1, Ordering::AcqRel);
-                                if let Some(obj) = arguments.as_object_mut() {
-                                    obj.remove(target_field);
-                                }
-                                let mut output =
-                                    registry.execute(&name_task, arguments, ctx).await;
-                                if output.get("ok").and_then(Value::as_bool) == Some(true)
-                                    && let (Some(out_obj), Some(clar_obj)) = (
-                                        output.as_object_mut(),
-                                        clarification_output.as_object(),
-                                    )
-                                {
-                                    for key in [
-                                        "status",
-                                        "question",
-                                        "defaultSuggestion",
-                                        "round",
-                                        "maxRounds",
-                                    ] {
-                                        if let Some(val) = clar_obj.get(key) {
-                                            out_obj.insert(key.to_string(), val.clone());
-                                        }
-                                    }
-                                }
-                                let _ = done_tx.send(true);
-                                let cancelled = *cancel_rx_check.borrow();
-                                let _ = tool_done_tx.send(ToolCompletion {
-                                    call_id: call_id_task,
-                                    name: name_task,
-                                    arguments: args_for_log,
-                                    dispatched_message: None,
-                                    output,
-                                    cancelled,
-                                    transcript_watermark: None,
-                                    clear_transcript_on_error: false,
-                                    inline_create_clarification: true,
-                                });
-                                return;
-                            }
-                            let _ = done_tx.send(true);
-                            let cancelled = *cancel_rx_check.borrow();
-                            let _ = tool_done_tx.send(ToolCompletion {
-                                call_id: call_id_task,
-                                name: name_task,
-                                arguments: args_for_log,
-                                dispatched_message: None,
-                                output: clarification_output,
-                                cancelled,
-                                transcript_watermark: None,
-                                clear_transcript_on_error: false,
-                                inline_create_clarification: false,
-                            });
-                            return;
-                        }
-                        GateStepOutcome::Ready => (Some(watermark), false),
+                        Some(pair) => pair,
+                        None => return,
                     }
                 }
                 ToolTranscriptPlan::DeferredDispatch {
@@ -379,16 +316,11 @@ impl ToolRunner {
                     clarification_round,
                 } => {
                     let current_focus = runtime.store().get_focus().ok().flatten();
-                    if is_active_focus_switch(initial_focus.as_deref(), current_focus.as_deref()) {
-                        debug!(
-                            call_id = %call_id_task,
-                            tool = %name_task,
-                            previous_focus = initial_focus.as_deref().unwrap_or(""),
-                            next_focus = current_focus.as_deref().unwrap_or(""),
-                            "discarding stale transcript snapshot after active Agent Focus switch"
-                        );
-                        (None, false)
-                    } else if is_dispatch_answering_question(&arguments, &runtime) {
+                    let focus_switched = is_active_focus_switch(
+                        initial_focus.as_deref(),
+                        current_focus.as_deref(),
+                    );
+                    if is_dispatch_answering_question(&arguments, &runtime) {
                         debug!(
                             call_id = %call_id_task,
                             tool = %name_task,
@@ -397,58 +329,47 @@ impl ToolRunner {
                         );
                         (Some(watermark), false)
                     } else {
+                        let (dialogue, clarification_round, clear_on_needs_clarification) =
+                            if focus_switched {
+                                debug!(
+                                    call_id = %call_id_task,
+                                    tool = %name_task,
+                                    previous_focus = initial_focus.as_deref().unwrap_or(""),
+                                    next_focus = current_focus.as_deref().unwrap_or(""),
+                                    "discarding stale transcript snapshot after active Agent Focus switch; still running Gate"
+                                );
+                                (Vec::new(), 0, true)
+                            } else {
+                                (dialogue, clarification_round, false)
+                            };
                         let target_agent = runtime
                             .find_target_agent(arguments.get("agent").and_then(Value::as_str));
-                        let allow_clarification = compute_allow_clarification(
-                            &PromptRefinementMode::Dispatch,
-                            &arguments,
-                            target_agent.as_ref(),
-                            &dialogue,
-                            clarification_round,
-                            &runtime,
-                        );
-                        match evaluate_gate_and_apply_prompt(
-                            &summarizer,
-                            PromptRefinementMode::Dispatch,
+                        match run_gate_step(GateStepRequest {
+                            summarizer: &summarizer,
+                            mode: PromptRefinementMode::Dispatch,
                             dialogue,
-                            "message",
-                            &mut arguments,
-                            target_agent.as_ref(),
-                            allow_clarification,
+                            target_field: "message",
+                            arguments: &mut arguments,
+                            args_for_log: &args_for_log,
+                            target_agent: target_agent.as_ref(),
                             clarification_round,
-                            &cancel_rx_check,
-                            &call_id_task,
-                            &name_task,
-                        )
+                            runtime: &runtime,
+                            registry: &registry,
+                            ctx: &ctx,
+                            done_tx: &done_tx,
+                            tool_done_tx: &tool_done_tx,
+                            cancel_rx: &cancel_rx_check,
+                            call_id: &call_id_task,
+                            tool: &name_task,
+                            watermark: Some(watermark),
+                            clear_on_needs_clarification,
+                            pending_inline_create_clarifications:
+                                &pending_inline_create_clarifications,
+                        })
                         .await
                         {
-                            GateStepOutcome::Cancelled => {
-                                send_cancelled_completion(
-                                    &done_tx,
-                                    &tool_done_tx,
-                                    call_id_task,
-                                    name_task,
-                                    args_for_log,
-                                );
-                                return;
-                            }
-                            GateStepOutcome::NeedsClarification(output) => {
-                                let _ = done_tx.send(true);
-                                let cancelled = *cancel_rx_check.borrow();
-                                let _ = tool_done_tx.send(ToolCompletion {
-                                    call_id: call_id_task,
-                                    name: name_task,
-                                    arguments: args_for_log,
-                                    dispatched_message: None,
-                                    output,
-                                    cancelled,
-                                    transcript_watermark: None,
-                                    clear_transcript_on_error: false,
-                                    inline_create_clarification: false,
-                                });
-                                return;
-                            }
-                            GateStepOutcome::Ready => (Some(watermark), false),
+                            Some(pair) => pair,
+                            None => return,
                         }
                     }
                 }
@@ -521,7 +442,7 @@ impl ToolRunner {
             .output
             .get("status")
             .and_then(Value::as_str)
-            == Some("needs_clarification");
+            == Some(NEEDS_CLARIFICATION_STATUS);
         if is_needs_clarification {
             if is_dedup_tool {
                 self.last_dispatch = None;
@@ -600,7 +521,7 @@ fn normalize_dispatch_message(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '…'))
+        .trim_end_matches(['.', '!', '?', '…'])
         .trim()
         .to_lowercase()
 }
@@ -713,7 +634,7 @@ fn plan_tool_transcript(
     policy: ToolTranscriptPolicy,
     arguments: &Value,
     runtime: &Arc<DaemonRuntime>,
-    transcript_buffer: &TranscriptBuffer,
+    transcript_buffer: &mut TranscriptBuffer,
     defer_focus_check: bool,
     changes_focus: bool,
     clarification_round: u8,
@@ -743,30 +664,36 @@ fn plan_tool_transcript(
             }
         }
         ToolTranscriptPolicy::Refine { mode, target_field } => {
-            if runtime.prompt_clarification_mode() == PromptClarificationMode::Live
-                || targets_other_active_agent
-            {
+            if runtime.prompt_clarification_mode() == PromptClarificationMode::Live {
                 let (_, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::ClearOnly {
                     watermark,
                     clear_on_error: false,
                 }
+            } else if targets_other_active_agent {
+                let (_, watermark) = transcript_buffer.snapshot();
+                transcript_buffer.clear_up_to(watermark);
+                ToolTranscriptPlan::Refine {
+                    mode,
+                    target_field,
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue: Vec::new(),
+                    watermark: None,
+                    clear_on_needs_clarification: false,
+                    runtime: runtime.clone(),
+                    clarification_round: 0,
+                }
             } else {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
-                let allow_clarification = true;
                 ToolTranscriptPlan::Refine {
                     mode,
                     target_field,
                     summarizer: runtime.summarizer().clone(),
                     dialogue,
-                    watermark,
+                    watermark: Some(watermark),
+                    clear_on_needs_clarification: false,
                     runtime: runtime.clone(),
-                    allow_clarification,
-                    clarification_round: if allow_clarification {
-                        clarification_round
-                    } else {
-                        0
-                    },
+                    clarification_round,
                 }
             }
         }
@@ -788,12 +715,24 @@ fn plan_tool_transcript(
                     initial_focus,
                     clarification_round,
                 }
-            } else if targets_other_active_agent || is_dispatch_answering_question(arguments, runtime)
-            {
+            } else if is_dispatch_answering_question(arguments, runtime) {
                 let (_, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::ClearOnly {
                     watermark,
                     clear_on_error: false,
+                }
+            } else if targets_other_active_agent {
+                let (_, watermark) = transcript_buffer.snapshot();
+                transcript_buffer.clear_up_to(watermark);
+                ToolTranscriptPlan::Refine {
+                    mode: PromptRefinementMode::Dispatch,
+                    target_field: "message",
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue: Vec::new(),
+                    watermark: None,
+                    clear_on_needs_clarification: false,
+                    runtime: runtime.clone(),
+                    clarification_round: 0,
                 }
             } else {
                 let (dialogue, watermark) = transcript_buffer.snapshot();
@@ -802,9 +741,9 @@ fn plan_tool_transcript(
                     target_field: "message",
                     summarizer: runtime.summarizer().clone(),
                     dialogue,
-                    watermark,
+                    watermark: Some(watermark),
+                    clear_on_needs_clarification: false,
                     runtime: runtime.clone(),
-                    allow_clarification: true,
                     clarification_round,
                 }
             }
@@ -878,39 +817,161 @@ fn build_prompt_agent_context(agent: &Agent) -> PromptAgentContext {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_gate_and_apply_prompt(
-    summarizer: &TurnSummarizer,
+struct GateRequest<'a> {
+    summarizer: &'a TurnSummarizer,
     mode: PromptRefinementMode,
     dialogue: Vec<PromptDialogueTurn>,
-    target_field: &str,
-    arguments: &mut Value,
-    target_agent: Option<&Agent>,
+    target_field: &'static str,
+    target_agent: Option<&'a Agent>,
     allow_clarification: bool,
     clarification_round: u8,
-    cancel_rx: &watch::Receiver<bool>,
-    call_id: &str,
-    tool: &str,
+    cancel_rx: &'a watch::Receiver<bool>,
+    call_id: &'a str,
+    tool: &'a str,
+}
+
+struct GateStepRequest<'a> {
+    summarizer: &'a TurnSummarizer,
+    mode: PromptRefinementMode,
+    dialogue: Vec<PromptDialogueTurn>,
+    target_field: &'static str,
+    arguments: &'a mut Value,
+    args_for_log: &'a Value,
+    target_agent: Option<&'a Agent>,
+    clarification_round: u8,
+    runtime: &'a DaemonRuntime,
+    registry: &'a ToolRegistry,
+    ctx: &'a ToolContext,
+    done_tx: &'a watch::Sender<bool>,
+    tool_done_tx: &'a mpsc::UnboundedSender<ToolCompletion>,
+    cancel_rx: &'a watch::Receiver<bool>,
+    call_id: &'a str,
+    tool: &'a str,
+    watermark: Option<TranscriptWatermark>,
+    clear_on_needs_clarification: bool,
+    pending_inline_create_clarifications: &'a Arc<AtomicUsize>,
+}
+
+async fn run_gate_step(
+    req: GateStepRequest<'_>,
+) -> Option<(Option<TranscriptWatermark>, bool)> {
+    let is_inline_create = matches!(req.mode, PromptRefinementMode::InlineAgentCreate);
+    let allow_clarification = compute_allow_clarification(
+        &req.mode,
+        req.arguments,
+        req.target_agent,
+        &req.dialogue,
+        req.clarification_round,
+        req.runtime,
+    );
+    match evaluate_gate_and_apply_prompt(
+        GateRequest {
+            summarizer: req.summarizer,
+            mode: req.mode,
+            dialogue: req.dialogue,
+            target_field: req.target_field,
+            target_agent: req.target_agent,
+            allow_clarification,
+            clarification_round: req.clarification_round,
+            cancel_rx: req.cancel_rx,
+            call_id: req.call_id,
+            tool: req.tool,
+        },
+        req.arguments,
+    )
+    .await
+    {
+        GateStepOutcome::Cancelled => {
+            send_cancelled_completion(
+                req.done_tx,
+                req.tool_done_tx,
+                req.call_id.to_string(),
+                req.tool.to_string(),
+                req.args_for_log.clone(),
+            );
+            None
+        }
+        GateStepOutcome::NeedsClarification(clarification_output) => {
+            let (output, inline_create_clarification) = if is_inline_create {
+                req.pending_inline_create_clarifications
+                    .fetch_add(1, Ordering::AcqRel);
+                let mut exec_args = req.arguments.clone();
+                if let Some(obj) = exec_args.as_object_mut() {
+                    obj.remove(req.target_field);
+                }
+                let mut output = req
+                    .registry
+                    .execute(req.tool, exec_args, req.ctx.clone())
+                    .await;
+                if output.get("ok").and_then(Value::as_bool) == Some(true)
+                    && let (Some(out_obj), Some(clar_obj)) = (
+                        output.as_object_mut(),
+                        clarification_output.as_object(),
+                    )
+                {
+                    for key in [
+                        "status",
+                        "question",
+                        "defaultSuggestion",
+                        "round",
+                        "maxRounds",
+                    ] {
+                        if let Some(val) = clar_obj.get(key) {
+                            out_obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                (output, true)
+            } else {
+                (clarification_output, false)
+            };
+            let _ = req.done_tx.send(true);
+            let cancelled = *req.cancel_rx.borrow();
+            let transcript_watermark = if req.clear_on_needs_clarification {
+                req.watermark
+            } else {
+                None
+            };
+            let _ = req.tool_done_tx.send(ToolCompletion {
+                call_id: req.call_id.to_string(),
+                name: req.tool.to_string(),
+                arguments: req.args_for_log.clone(),
+                dispatched_message: None,
+                output,
+                cancelled,
+                transcript_watermark,
+                clear_transcript_on_error: req.clear_on_needs_clarification,
+                inline_create_clarification,
+            });
+            None
+        }
+        GateStepOutcome::Ready => Some((req.watermark, false)),
+    }
+}
+
+async fn evaluate_gate_and_apply_prompt(
+    req: GateRequest<'_>,
+    arguments: &mut Value,
 ) -> GateStepOutcome {
     let orchestrator_draft = arguments
-        .get(target_field)
+        .get(req.target_field)
         .and_then(Value::as_str)
         .map(str::to_string);
     let input = PromptGateInput {
-        mode,
+        mode: req.mode,
         orchestrator_draft,
-        target_agent: target_agent.map(build_prompt_agent_context),
-        dialogue,
-        allow_clarification,
-        clarification_round,
+        target_agent: req.target_agent.map(build_prompt_agent_context),
+        dialogue: req.dialogue,
+        allow_clarification: req.allow_clarification,
+        clarification_round: req.clarification_round,
         max_clarification_rounds: DEFAULT_MAX_CLARIFICATION_ROUNDS,
     };
-    let outcome = summarizer.evaluate_prompt_gate(&input).await;
-    if *cancel_rx.borrow() {
+    let outcome = req.summarizer.evaluate_prompt_gate(&input).await;
+    if *req.cancel_rx.borrow() {
         debug!(
-            call_id = %call_id,
-            tool = %tool,
-            target_field,
+            call_id = %req.call_id,
+            tool = %req.tool,
+            target_field = req.target_field,
             "prompt gate result discarded because tool call was cancelled"
         );
         return GateStepOutcome::Cancelled;
@@ -920,8 +981,8 @@ async fn evaluate_gate_and_apply_prompt(
             question,
             default_suggestion,
         } => {
-            let next_round = clarification_round.saturating_add(1);
-            let agent_json = target_agent.map(|a| {
+            let next_round = req.clarification_round.saturating_add(1);
+            let agent_json = req.target_agent.map(|a| {
                 json!({
                     "id": a.id,
                     "name": a.name,
@@ -929,15 +990,15 @@ async fn evaluate_gate_and_apply_prompt(
                 })
             });
             info!(
-                call_id = %call_id,
-                tool = %tool,
+                call_id = %req.call_id,
+                tool = %req.tool,
                 round = next_round,
                 max_rounds = DEFAULT_MAX_CLARIFICATION_ROUNDS,
                 "prompt sufficiency gate requested clarification"
             );
             GateStepOutcome::NeedsClarification(json!({
                 "ok": true,
-                "status": "needs_clarification",
+                "status": NEEDS_CLARIFICATION_STATUS,
                 "question": question,
                 "defaultSuggestion": default_suggestion,
                 "round": next_round,
@@ -950,28 +1011,28 @@ async fn evaluate_gate_and_apply_prompt(
                 && let Some(obj) = arguments.as_object_mut()
             {
                 let before = obj
-                    .get(target_field)
+                    .get(req.target_field)
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let changed = before.as_deref() != Some(prompt.as_str());
                 info!(
-                    call_id = %call_id,
-                    tool = %tool,
-                    target_field,
+                    call_id = %req.call_id,
+                    tool = %req.tool,
+                    target_field = req.target_field,
                     changed,
                     before_chars = before.as_deref().map_or(0, |s| s.chars().count()),
                     after_chars = prompt.chars().count(),
                     "applied gated prompt to tool arguments"
                 );
                 debug!(
-                    call_id = %call_id,
-                    tool = %tool,
-                    target_field,
+                    call_id = %req.call_id,
+                    tool = %req.tool,
+                    target_field = req.target_field,
                     before = before.as_deref().unwrap_or(""),
                     after = %prompt,
                     "gated tool prompt diff"
                 );
-                obj.insert(target_field.to_string(), Value::String(prompt));
+                obj.insert(req.target_field.to_string(), Value::String(prompt));
             }
             GateStepOutcome::Ready
         }
