@@ -5,7 +5,9 @@ use hypersession_core::{ToolSpec, WorkerCli};
 use hypersession_daemon::{CreateWorkerParams, DaemonRuntime};
 use serde_json::{Value, json};
 
-use crate::groups::helpers::{opt_str, req_str, resolve_optional_worker_id, resolve_worker_id};
+use crate::groups::helpers::{
+    compact_worker_json, opt_str, req_str, resolve_optional_worker_id, resolve_worker_id,
+};
 use crate::{Tool, ToolContext};
 
 pub const GROUP_WORKERS_LIFECYCLE: &str = "workers.lifecycle";
@@ -80,7 +82,7 @@ impl Tool for CreateWorkerTool {
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
-            "worker": created.worker,
+            "worker": compact_worker_json(&created.worker),
             "baseBranch": created.base_branch,
         }))
     }
@@ -114,7 +116,7 @@ impl Tool for CancelWorkerTool {
             .cancel_worker(worker_id.as_deref())
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({ "worker": compact_worker_json(&worker) }))
     }
 }
 
@@ -128,7 +130,7 @@ impl Tool for ArchiveWorkerTool {
         ToolSpec {
             name: "archive_worker".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Archive a finished Worker while retaining its worktree in the reusable pool. Never auto-deletes worktrees, auto-merges, or deletes branches.".to_string(),
+            description: "Archive a Worker while retaining its worktree in the pool.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -149,7 +151,7 @@ impl Tool for ArchiveWorkerTool {
             .archive_worker(&worker_id, force)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({ "worker": compact_worker_json(&worker) }))
     }
 }
 
@@ -163,7 +165,7 @@ impl Tool for ResetWorkerBranchTool {
         ToolSpec {
             name: "reset_worker_branch".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Recreate a Worker's branch on the same worktree from a different local base branch via git checkout -B (never rebasing, cherry-picking, or running git fetch), update SQLite branch_name, and send /clear to reset conversation context. Refuses dirty worktrees unless force is true.".to_string(),
+            description: "Reset a Worker's branch from a local base branch via git checkout -B and send /clear.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -187,6 +189,6 @@ impl Tool for ResetWorkerBranchTool {
             .reset_worker_branch(worker_id.as_deref(), base_branch, branch_name, force)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({ "worker": compact_worker_json(&worker) }))
     }
 }

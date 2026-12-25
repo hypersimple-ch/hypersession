@@ -795,6 +795,70 @@ async fn harness_wakes_on_local_speech_flushes_preroll_and_sleeps_when_idle() {
 }
 
 #[tokio::test]
+async fn harness_streams_connected_mic_continuously_and_defaults_to_15s_idle_sleep() {
+    assert_eq!(HarnessConfig::default().idle_sleep_ms, 15_000);
+
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let emit_speech = Arc::new(AtomicBool::new(false));
+    let audio_io = Box::new(FakeAudioIo::new(emit_speech.clone()));
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 400,
+            idle_check_interval: Duration::from_millis(40),
+            auto_connect: false,
+            enable_audio_io: true,
+        },
+    );
+    let handle = harness.spawn_with_audio(Some(audio_io), true);
+
+    // Silence in Standby must neither wake nor stream audio.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(state.lock().unwrap().connect_calls.is_empty());
+    assert!(state.lock().unwrap().sent_audio.is_empty());
+    assert_eq!(runtime.status().voice_state, VoiceState::Standby);
+
+    // Speech wakes out of Standby and flushes pre-roll frames.
+    emit_speech.store(true, Ordering::Relaxed);
+    wait_for("wake on local speech", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+    wait_for("pre-roll audio flushed", || {
+        !state.lock().unwrap().sent_audio.is_empty()
+    })
+    .await;
+
+    // While connected, silence frames must keep streaming continuously (Option A).
+    emit_speech.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sent_after_speech = state.lock().unwrap().sent_audio.len();
+    wait_for("connected silence continues streaming", || {
+        state.lock().unwrap().sent_audio.len() > sent_after_speech
+    })
+    .await;
+    assert_eq!(state.lock().unwrap().close_count, 0);
+
+    // Idle sleep still disconnects once silence exceeds idle_sleep_ms.
+    wait_for("idle sleep closes session after silence", || {
+        state.lock().unwrap().close_count >= 1
+    })
+    .await;
+    assert_eq!(runtime.status().voice_state, VoiceState::Standby);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn harness_forwards_silent_context_sync_directly_to_session() {
     let (runtime, store) = test_runtime();
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));

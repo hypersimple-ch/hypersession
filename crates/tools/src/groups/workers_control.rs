@@ -6,7 +6,9 @@ use hypersession_daemon::{CallSkillResult, DaemonRuntime};
 use hypersession_terminal::CliControlAction;
 use serde_json::{Value, json};
 
-use crate::groups::helpers::{opt_str, req_str, resolve_optional_worker_id, resolve_worker_id};
+use crate::groups::helpers::{
+    compact_worker_json, opt_str, req_str, resolve_optional_worker_id, resolve_worker_id,
+};
 use crate::{Tool, ToolContext};
 
 pub const GROUP_WORKERS_CONTROL: &str = "workers.control";
@@ -75,7 +77,7 @@ impl Tool for DispatchToWorkerTool {
             .dispatch_to_worker(worker_id.as_deref(), message, mode)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker, "mode": mode }))
+        Ok(json!({ "worker": compact_worker_json(&worker), "mode": mode }))
     }
 }
 
@@ -139,6 +141,9 @@ impl Tool for CallSkillTool {
         let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let is_dispatched = matches!(result, CallSkillResult::Dispatched { .. });
         if let Some(obj) = value.as_object_mut() {
+            if let CallSkillResult::Dispatched { ref worker, .. } = result {
+                obj.insert("worker".to_string(), compact_worker_json(worker));
+            }
             obj.insert("ok".to_string(), Value::Bool(is_dispatched));
         }
         Ok(value)
@@ -179,7 +184,7 @@ impl Tool for AnswerWorkerQuestionTool {
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
-            "worker": worker,
+            "worker": compact_worker_json(&worker),
             "delivery": result,
         }))
     }
@@ -195,7 +200,7 @@ impl Tool for SwitchFocusTool {
         ToolSpec {
             name: "switch_focus".to_string(),
             group: GROUP_WORKERS_CONTROL.to_string(),
-            description: "Switch logical Focus (with optional visual presentation of the Worker's surface) and acknowledge the Worker from the Attention Queue.".to_string(),
+            description: "Switch Focus to a Worker and clear it from the Attention Queue.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -214,7 +219,7 @@ impl Tool for SwitchFocusTool {
             .switch_focus(&worker_id)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({ "worker": compact_worker_json(&worker) }))
     }
 }
 
@@ -272,6 +277,6 @@ impl Tool for ControlWorkerCliTool {
             .control_worker_cli(worker_id.as_deref(), action)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "worker": worker }))
+        Ok(json!({ "worker": compact_worker_json(&worker) }))
     }
 }
