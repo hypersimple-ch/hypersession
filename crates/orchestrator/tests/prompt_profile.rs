@@ -108,6 +108,8 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("Reserve fuller spoken replies"));
     assert!(instructions.contains("reply solely with \"Vas-y.\" or \"OK, let's go.\"."));
     assert!(instructions.contains("call tools silently with no spoken preamble"));
+    assert!(instructions.contains("wait for the user to drive"));
+    assert!(instructions.contains("never volunteer suggestions, alternatives, next steps, or offers to act"));
     assert!(!instructions.contains("Bien sûr"));
     assert!(!instructions.contains("D'accord, je vais"));
     assert!(!instructions.contains("c'est parti"));
