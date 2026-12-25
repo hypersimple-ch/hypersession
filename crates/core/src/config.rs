@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{VoiceProvider, AgentCli};
+use crate::{AgentCli, PromptClarificationMode, VoiceProvider};
 
 pub const DEFAULT_VOICE_SPEED: f32 = 1.15;
 pub const MIN_VOICE_SPEED: f32 = 0.25;
@@ -27,6 +27,7 @@ pub const DEFAULT_SUMMARIZER_MODEL: &str = "gemini-3.5-flash-lite";
 pub const OPENAI_FALLBACK_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const OPENAI_FALLBACK_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
 pub const DEFAULT_AGENT_CLI: AgentCli = AgentCli::Omp;
+pub const DEFAULT_PROMPT_CLARIFICATION_MODE: PromptClarificationMode = PromptClarificationMode::Live;
 pub const DEFAULT_TUI_FOCUS_SHORTCUT: &str = "super+section";
 
 /// Parsed, validated, and canonically formatted keyboard shortcut chord.
@@ -164,6 +165,8 @@ pub enum ConfigError {
     InvalidVoiceProvider(String),
     #[error("invalid DEFAULT_AGENT_CLI value '{0}' (expected 'omp' or 'agy')")]
     InvalidAgentCli(String),
+    #[error("invalid PROMPT_CLARIFICATION_MODE value '{0}' (expected 'live' or 'supervisor')")]
+    InvalidPromptClarificationMode(String),
     #[error("invalid TUI_FOCUS_SHORTCUT value: {0}")]
     InvalidShortcut(String),
     #[error("invalid numeric value for {key}: '{value}'")]
@@ -202,6 +205,7 @@ pub struct AppConfig {
     pub summarizer_api_url: String,
     pub summarizer_api_key: Option<String>,
     pub summarizer_model: String,
+    pub prompt_clarification_mode: PromptClarificationMode,
     pub project_roots: Vec<PathBuf>,
     pub default_agent_cli: AgentCli,
     pub default_agent_model: Option<String>,
@@ -329,6 +333,12 @@ impl AppConfig {
                 openai_api_key.as_deref(),
             );
 
+        let prompt_clarification_mode = match get("PROMPT_CLARIFICATION_MODE") {
+            Some(raw) => PromptClarificationMode::parse(&raw)
+                .ok_or(ConfigError::InvalidPromptClarificationMode(raw))?,
+            None => DEFAULT_PROMPT_CLARIFICATION_MODE,
+        };
+
         let project_roots = match get("PROJECT_ROOTS") {
             Some(raw) => parse_project_roots(&raw),
             None => vec![expand_tilde("~/Codes")],
@@ -405,6 +415,7 @@ impl AppConfig {
             summarizer_api_url,
             summarizer_api_key,
             summarizer_model,
+            prompt_clarification_mode,
             project_roots,
             default_agent_cli,
             default_agent_model,
@@ -439,6 +450,7 @@ impl AppConfig {
             summarizer_api_url: DEFAULT_SUMMARIZER_API_URL.to_string(),
             summarizer_api_key: None,
             summarizer_model: DEFAULT_SUMMARIZER_MODEL.to_string(),
+            prompt_clarification_mode: DEFAULT_PROMPT_CLARIFICATION_MODE,
             project_roots: vec![expand_tilde("~/Codes")],
             default_agent_cli: DEFAULT_AGENT_CLI,
             default_agent_model: None,
@@ -519,6 +531,10 @@ impl AppConfig {
             ("summarizer_api_url", Some(self.summarizer_api_url.clone())),
             ("summarizer_api_key", clean(&self.summarizer_api_key)),
             ("summarizer_model", Some(self.summarizer_model.clone())),
+            (
+                "prompt_clarification_mode",
+                Some(self.prompt_clarification_mode.as_str().to_string()),
+            ),
             ("project_roots", Some(project_roots_joined)),
             (
                 "default_agent_cli",
@@ -638,6 +654,10 @@ impl AppConfig {
             cfg.summarizer_api_key = explicit_summarizer_key;
         } else {
             cfg.summarizer_api_key = resolved_key;
+        }
+        if let Some(raw) = opt("prompt_clarification_mode") {
+            cfg.prompt_clarification_mode = PromptClarificationMode::parse(&raw)
+                .ok_or(ConfigError::InvalidPromptClarificationMode(raw))?;
         }
         if let Some(raw_opt) = entries.get("project_roots") {
             cfg.project_roots = raw_opt
