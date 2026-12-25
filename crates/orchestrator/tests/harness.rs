@@ -904,3 +904,89 @@ fn harness_refreshes_voice_config_from_sqlite_live() {
     );
     assert_eq!(state.lock().unwrap().close_count, 0);
 }
+
+#[tokio::test]
+async fn harness_compacts_orchestrator_history_asynchronously_on_sleep() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    for i in 1..=14 {
+        store
+            .append_orchestrator_message(&OrchestratorMessage {
+                id: format!("hm-{i:02}"),
+                role: if i % 2 == 1 {
+                    OrchestratorRole::User
+                } else {
+                    OrchestratorRole::Assistant
+                },
+                text: format!("conversation turn {i}"),
+                tool_name: None,
+                tool_ok: None,
+                provider: Some(VoiceProvider::Openai),
+                created_at: format!("2026-12-25T00:00:{i:02}Z"),
+                updated_at: format!("2026-12-25T00:00:{i:02}Z"),
+            })
+            .unwrap();
+    }
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 120,
+            idle_check_interval: Duration::from_millis(30),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // Idle sleep closes the session and triggers async rolling compaction.
+    wait_for("idle sleep and compaction", || {
+        state.lock().unwrap().close_count >= 1
+            && store
+                .get_orchestrator_history_summary()
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+
+    let (summary, cursor) = store
+        .get_orchestrator_history_summary()
+        .unwrap()
+        .expect("compacted summary persisted");
+    assert!(summary.contains("conversation turn 1"));
+    assert_eq!(cursor, "hm-08");
+
+    // Waking again sends the rolling summary and only post-cursor recent messages.
+    let _ = runtime.handle_request(CtlRequest::PttDown);
+    wait_for("reconnect after sleep", || {
+        state.lock().unwrap().connect_calls.len() >= 2
+    })
+    .await;
+
+    let resumed_instructions = state.lock().unwrap().connect_calls[1].0.instructions.clone();
+    let summary_pos = resumed_instructions
+        .find("Earlier conversation summary:")
+        .expect("resumed prompt includes earlier summary");
+    let recent_pos = resumed_instructions
+        .find("Recent conversation context (oldest to newest):")
+        .expect("resumed prompt includes recent context");
+    assert!(summary_pos < recent_pos);
+    let recent = &resumed_instructions[recent_pos..];
+    assert!(recent.contains("conversation turn 9"));
+    assert!(recent.contains("conversation turn 14"));
+
+    handle.shutdown().await;
+}

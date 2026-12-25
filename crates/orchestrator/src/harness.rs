@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -19,7 +20,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::{PromptProfile, build_session_config};
+use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
 
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
@@ -133,6 +134,7 @@ pub struct OrchestratorHarness {
     last_voice_enabled: bool,
     last_runtime_provider: VoiceProvider,
     last_ptt: bool,
+    compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
 }
 
@@ -171,6 +173,7 @@ impl OrchestratorHarness {
             last_voice_enabled: initial_status.voice_enabled,
             last_runtime_provider: initial_status.provider,
             last_ptt: initial_status.ptt_active,
+            compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
         }
     }
@@ -377,10 +380,32 @@ impl OrchestratorHarness {
         self.activity.reset();
         self.standby.clear_audio();
         self.runtime.clear_all_streaming_messages();
+        self.spawn_history_compaction();
         self.emit_event(HarnessEvent::Slept {
             provider: self.provider,
         });
         self.sync_voice_state_to_runtime();
+    }
+
+    fn spawn_history_compaction(&self) {
+        if self
+            .compacting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let store = self.runtime.store().clone();
+        let summarizer = self.runtime.summarizer().clone();
+        let flag = self.compacting.clone();
+        tokio::spawn(async move {
+            match compact_orchestrator_history(&store, &summarizer).await {
+                Ok(true) => debug!("compacted orchestrator conversation history on sleep"),
+                Ok(false) => {}
+                Err(err) => warn!(%err, "failed to compact orchestrator conversation history"),
+            }
+            flag.store(false, Ordering::Release);
+        });
     }
 
     fn cancel_all_in_flight_tools(&mut self) {
