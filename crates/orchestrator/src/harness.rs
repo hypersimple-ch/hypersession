@@ -475,6 +475,7 @@ impl OrchestratorHarness {
         self.standby.clear_audio();
         self.awaiting_tool_response_since = None;
         self.tool_runner.clear_last_dispatch();
+        self.tool_runner.clear_clarification_rounds();
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
@@ -721,6 +722,7 @@ impl OrchestratorHarness {
             );
             self.transcript_buffer.clear();
             self.tool_runner.clear_last_dispatch();
+            self.tool_runner.clear_clarification_rounds();
         }
         self.last_focused_agent_id = current_focus;
     }
@@ -753,6 +755,7 @@ impl OrchestratorHarness {
             self.provider = next;
             self.awaiting_tool_response_since = None;
             self.tool_runner.clear_last_dispatch();
+            self.tool_runner.clear_clarification_rounds();
             self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
@@ -891,6 +894,7 @@ impl OrchestratorHarness {
                         Ok(None) => {
                             self.session = None;
                             self.cancel_pending_visual_switches();
+                            self.tool_runner.clear_clarification_rounds();
                             self.transcript_buffer.clear();
                             self.runtime.clear_all_streaming_messages();
                             self.sync_voice_state_to_runtime();
@@ -1024,6 +1028,7 @@ impl OrchestratorHarness {
                 self.pending_tools_sync = false;
                 self.awaiting_tool_response_since = None;
                 self.tool_runner.clear_last_dispatch();
+                self.tool_runner.clear_clarification_rounds();
                 self.cancel_all_in_flight_tools();
                 self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();

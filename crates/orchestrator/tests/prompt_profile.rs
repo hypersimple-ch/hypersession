@@ -699,6 +699,10 @@ fn ultra_brief_profile_emits_live_clarification_and_shared_prompt_hygiene_rules(
         sup.contains("defaultSuggestion") || sup.contains("default_suggestion"),
         "supervisor instructions must speak returned default suggestion aloud: {sup}"
     );
+    assert!(
+        sup.contains("skip_clarification: true"),
+        "supervisor instructions must direct passing skip_clarification: true on direct send requests: {sup}"
+    );
 
     // build_session_config reads mode from SQLite settings; build_session_config_with_mode overrides.
     let store = Store::open_in_memory().unwrap();

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use hypersession_core::{
     Agent, AgentStatus, DEFAULT_MAX_CLARIFICATION_ROUNDS, PromptAgentContext,
-    PromptClarificationMode, PromptDialogueTurn, PromptGateInput, PromptGateOutcome,
-    PromptRefinementMode, TurnSummarizer,
+    PromptClarificationMode, PromptDialogueRole, PromptDialogueTurn, PromptGateInput,
+    PromptGateOutcome, PromptRefinementMode, TurnSummarizer,
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry, ToolTranscriptPolicy};
@@ -17,6 +17,7 @@ use tracing::{debug, info};
 use crate::transcript_buffer::{TranscriptBuffer, TranscriptWatermark};
 
 const DISPATCH_DEDUP_WINDOW: Duration = Duration::from_secs(5);
+const SHORT_STEER_FOLLOWUP_MAX_WORDS: usize = 12;
 
 struct InFlightTool {
     cancel_tx: watch::Sender<bool>,
@@ -113,6 +114,10 @@ impl ToolRunner {
 
     pub(crate) fn clear_last_dispatch(&mut self) {
         self.last_dispatch = None;
+    }
+
+    pub(crate) fn clear_clarification_rounds(&mut self) {
+        self.clarification_rounds.clear();
     }
 
     pub(crate) fn cancel_all(&mut self) {
@@ -255,6 +260,15 @@ impl ToolRunner {
                     } else {
                         None
                     };
+                    let allow_clarification = allow_clarification
+                        && compute_allow_clarification(
+                            &mode,
+                            &arguments,
+                            target_agent.as_ref(),
+                            &dialogue,
+                            clarification_round,
+                            &runtime,
+                        );
                     match evaluate_gate_and_apply_prompt(
                         &summarizer,
                         mode,
@@ -327,6 +341,14 @@ impl ToolRunner {
                     } else {
                         let target_agent = runtime
                             .find_target_agent(arguments.get("agent").and_then(Value::as_str));
+                        let allow_clarification = compute_allow_clarification(
+                            &PromptRefinementMode::Dispatch,
+                            &arguments,
+                            target_agent.as_ref(),
+                            &dialogue,
+                            clarification_round,
+                            &runtime,
+                        );
                         match evaluate_gate_and_apply_prompt(
                             &summarizer,
                             PromptRefinementMode::Dispatch,
@@ -334,7 +356,7 @@ impl ToolRunner {
                             "message",
                             &mut arguments,
                             target_agent.as_ref(),
-                            true,
+                            allow_clarification,
                             clarification_round,
                             &cancel_rx_check,
                             &call_id_task,
@@ -480,6 +502,18 @@ impl ToolRunner {
                 }
                 self.last_dispatch = None;
             }
+        } else if matches!(
+            registry.transcript_policy(&done.name, &done.arguments),
+            ToolTranscriptPolicy::ClearOnly {
+                clear_on_error: true
+            }
+        ) {
+            self.clarification_rounds.clear();
+        } else if !is_needs_clarification
+            && ok
+            && let Some(agent_id) = done.output.pointer("/agent/id").and_then(Value::as_str)
+        {
+            self.clarification_rounds.remove(agent_id);
         }
         if (ok || done.clear_transcript_on_error)
             && let Some(wm) = done.transcript_watermark
@@ -518,6 +552,77 @@ fn dispatch_mode_str(args: &Value) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("steer")
+}
+
+fn is_skip_clarification_requested(arguments: &Value) -> bool {
+    arguments
+        .get("skip_clarification")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn is_short_mid_turn_steer_followup(
+    arguments: &Value,
+    target_agent: Option<&Agent>,
+    dialogue: &[PromptDialogueTurn],
+    clarification_round: u8,
+) -> bool {
+    if clarification_round > 0 {
+        return false;
+    }
+    if dispatch_mode_str(arguments) != "steer" {
+        return false;
+    }
+    let Some(agent) = target_agent else {
+        return false;
+    };
+    if agent.status != AgentStatus::Running {
+        return false;
+    }
+    let text = arguments
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            dialogue
+                .iter()
+                .rev()
+                .find(|t| t.role == PromptDialogueRole::User)
+                .map(|t| t.text.trim())
+        })
+        .unwrap_or("");
+    let words = text.split_whitespace().count();
+    words > 0 && words <= SHORT_STEER_FOLLOWUP_MAX_WORDS
+}
+
+fn compute_allow_clarification(
+    mode: &PromptRefinementMode,
+    arguments: &Value,
+    target_agent: Option<&Agent>,
+    dialogue: &[PromptDialogueTurn],
+    clarification_round: u8,
+    runtime: &DaemonRuntime,
+) -> bool {
+    if !matches!(mode, PromptRefinementMode::Dispatch) {
+        return false;
+    }
+    if is_skip_clarification_requested(arguments) {
+        return false;
+    }
+    if dispatch_mode_str(arguments) == "interrupt" {
+        return false;
+    }
+    if is_dispatch_answering_question(arguments, runtime) {
+        return false;
+    }
+    if clarification_round >= DEFAULT_MAX_CLARIFICATION_ROUNDS {
+        return false;
+    }
+    if is_short_mid_turn_steer_followup(arguments, target_agent, dialogue, clarification_round) {
+        return false;
+    }
+    true
 }
 
 fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) -> bool {
