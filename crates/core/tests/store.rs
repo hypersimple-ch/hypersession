@@ -52,6 +52,9 @@ fn store_enables_wal_and_persists_agents_with_live_uniqueness() {
             selected: false,
         }],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-24T00:00:01Z".into(),
     });
@@ -563,4 +566,108 @@ fn store_list_recent_project_paths_deduplicates_orders_and_limits() {
             PathBuf::from("/tmp/proj-alpha"),
         ]
     );
+}
+
+#[test]
+fn pending_question_multi_roundtrip_and_legacy_json_deserialization() {
+    use hypersession_core::QuestionItem;
+
+    // Legacy single-question JSON (without questions / current_index / answered) must deserialize.
+    let legacy_json = r#"{
+        "request_id": "legacy-1",
+        "question": "Continue?",
+        "options": [{"id": "y", "label": "Yes"}],
+        "multi_select": false,
+        "created_at": "2026-12-24T00:00:00Z"
+    }"#;
+    let mut legacy: PendingQuestion = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.total_questions(), 1);
+    assert_eq!(legacy.current_index, 0);
+    assert!(legacy.questions.is_empty());
+    assert!(legacy.answered.is_empty());
+    assert!(!legacy.is_multi_question());
+    assert!(!legacy.advance("Yes".into()));
+    assert_eq!(legacy.current_index, 1);
+    assert_eq!(legacy.answered, vec!["Yes"]);
+
+    // Multi-question round-trip through SQLite.
+    let store = Store::open_in_memory().unwrap();
+    let mut agent = sample_agent("w-mq", AgentCli::Agy, 2001, Some(777));
+    agent.pending_question = Some(PendingQuestion {
+        request_id: "mq-1".into(),
+        question: "Which DB?".into(),
+        options: vec![
+            QuestionOption {
+                id: "pg".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "sq".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: Some("db".into()),
+                header: Some("DB".into()),
+                question: "Which DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "pg".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "sq".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: Some(0),
+            },
+            QuestionItem {
+                id: Some("features".into()),
+                header: Some("Features".into()),
+                question: "Which features?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "auth".into(),
+                        label: "Auth".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "cache".into(),
+                        label: "Cache".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: true,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    });
+    store.upsert_agent(&agent).unwrap();
+    let loaded = store.get_agent("w-mq").unwrap().unwrap();
+    let pq = loaded.pending_question.unwrap();
+    assert!(pq.is_multi_question());
+    assert_eq!(pq.total_questions(), 2);
+    assert_eq!(pq.remaining_count(), 2);
+    let rendered = pq.format_remaining_for_context();
+    assert!(rendered.contains("Q1/2 [active]: [DB] Which DB?"));
+    assert!(rendered.contains("1. Postgres (Recommended)"));
+    assert!(rendered.contains("Q2/2 [multi-select]: [Features] Which features?"));
 }

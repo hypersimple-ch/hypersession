@@ -47,6 +47,8 @@ pub enum DaemonError {
     AgentNotFound(String),
     #[error("agent is not awaiting input: {0}")]
     AgentNotAwaitingInput(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("failed to connect to control socket {path}: {source}")]
     Connect {
         path: PathBuf,

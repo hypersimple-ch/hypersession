@@ -424,6 +424,9 @@ async fn answer_question_delivers_via_kitty_adapter() {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-01-01T00:00:00Z".into(),
     };

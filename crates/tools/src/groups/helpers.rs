@@ -1,4 +1,4 @@
-use hypersession_core::{Agent, AgentStatus};
+use hypersession_core::{Agent, AgentStatus, PendingQuestion};
 use hypersession_daemon::{DaemonError, DaemonRuntime};
 use serde_json::{Map, Value, json};
 
@@ -25,17 +25,57 @@ pub(crate) fn compact_agent_json(agent: &Agent) -> Value {
     {
         let mut pq = Map::new();
         pq.insert("question".to_string(), json!(q.question));
-        if !q.options.is_empty() {
-            let options: Vec<String> = q
-                .options
-                .iter()
-                .enumerate()
-                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
-                .collect();
-            pq.insert("options".to_string(), json!(options));
+        let current_item = q.current_item();
+        if let Some(ref item) = current_item {
+            if !item.options.is_empty() {
+                let options: Vec<String> = (0..item.options.len())
+                    .map(|i| PendingQuestion::format_option_label(item, i))
+                    .collect();
+                pq.insert("options".to_string(), json!(options));
+            }
+            if item.multi_select {
+                pq.insert("multi_select".to_string(), json!(true));
+            }
+        } else {
+            if !q.options.is_empty() {
+                let options: Vec<String> = q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                    .collect();
+                pq.insert("options".to_string(), json!(options));
+            }
+            if q.multi_select {
+                pq.insert("multi_select".to_string(), json!(true));
+            }
         }
-        if q.multi_select {
-            pq.insert("multi_select".to_string(), json!(true));
+        if q.is_multi_question() {
+            pq.insert("question_number".to_string(), json!(q.current_index + 1));
+            pq.insert("total_questions".to_string(), json!(q.total_questions()));
+            let remaining: Vec<Value> = q
+                .remaining_items()
+                .into_iter()
+                .map(|(idx, item)| {
+                    let mut entry = Map::new();
+                    entry.insert("number".to_string(), json!(idx + 1));
+                    entry.insert("question".to_string(), json!(item.question));
+                    if let Some(header) = item.header.as_deref().filter(|s| !s.is_empty()) {
+                        entry.insert("header".to_string(), json!(header));
+                    }
+                    if !item.options.is_empty() {
+                        let opts: Vec<String> = (0..item.options.len())
+                            .map(|i| PendingQuestion::format_option_label(&item, i))
+                            .collect();
+                        entry.insert("options".to_string(), json!(opts));
+                    }
+                    if item.multi_select {
+                        entry.insert("multi_select".to_string(), json!(true));
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            pq.insert("remaining_questions".to_string(), Value::Array(remaining));
         }
         obj.insert("pending_question".to_string(), Value::Object(pq));
     }

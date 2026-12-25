@@ -256,6 +256,92 @@ function parseKittyWindowId(): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function parseQuestionOption(opt: unknown, idx: number): Record<string, unknown> | null {
+  if (typeof opt === "string") {
+    const label = opt.trim();
+    if (!label) return null;
+    return {
+      id: `opt_${idx + 1}`,
+      label,
+      selected: false,
+    };
+  }
+  if (!opt || typeof opt !== "object") return null;
+  const obj = opt as Record<string, unknown>;
+  const rawLabel =
+    typeof obj.label === "string"
+      ? obj.label
+      : typeof obj.text === "string"
+        ? obj.text
+        : "";
+  const label = rawLabel.trim();
+  if (!label) return null;
+  const id =
+    typeof obj.id === "string" && obj.id.trim().length > 0
+      ? obj.id.trim()
+      : `opt_${idx + 1}`;
+  const description =
+    typeof obj.description === "string" && obj.description.trim().length > 0
+      ? obj.description.trim()
+      : undefined;
+  const selected = Boolean(obj.selected);
+  const out: Record<string, unknown> = { id, label, selected };
+  if (description !== undefined) out.description = description;
+  return out;
+}
+
+function decodeQuestionsArray(value: unknown): Array<Record<string, unknown>> {
+  let raw: unknown = value;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      raw = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const parsed: Array<Record<string, unknown>> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const question =
+      typeof obj.question === "string" && obj.question.trim().length > 0
+        ? obj.question.trim()
+        : "User input requested";
+    const options = Array.isArray(obj.options)
+      ? obj.options
+          .map((opt, idx) => parseQuestionOption(opt, idx))
+          .filter((o): o is Record<string, unknown> => o !== null)
+      : [];
+    const multi_select = Boolean(
+      obj.multi ?? obj.is_multi_select ?? obj.multi_select ?? obj.multiSelect ?? false,
+    );
+    const out: Record<string, unknown> = {
+      question,
+      options,
+      multi_select,
+    };
+    if (typeof obj.id === "string" && obj.id.trim().length > 0) {
+      out.id = obj.id.trim();
+    }
+    if (typeof obj.header === "string" && obj.header.trim().length > 0) {
+      out.header = obj.header.trim();
+    }
+    if (
+      typeof obj.recommended === "number" &&
+      Number.isInteger(obj.recommended) &&
+      obj.recommended >= 0 &&
+      obj.recommended < options.length
+    ) {
+      out.recommended = obj.recommended;
+    }
+    parsed.push(out);
+  }
+  return parsed;
+}
+
 function buildPendingQuestion(event: Record<string, unknown>): Record<string, unknown> {
   const args = (event.input ?? event.args ?? {}) as Record<string, unknown>;
   const rawHtml = typeof args.html === "string" ? args.html : undefined;
@@ -263,6 +349,21 @@ function buildPendingQuestion(event: Record<string, unknown>): Record<string, un
     typeof event.toolCallId === "string" && event.toolCallId.length > 0
       ? event.toolCallId
       : `omp-ask-${Date.now()}`;
+  const parsedQuestions = decodeQuestionsArray(args.questions);
+  if (parsedQuestions.length > 0) {
+    const first = parsedQuestions[0];
+    return {
+      request_id: requestId,
+      question: first.question,
+      options: first.options,
+      multi_select: first.multi_select,
+      questions: parsedQuestions,
+      current_index: 0,
+      answered: [],
+      raw_html: rawHtml,
+      created_at: new Date().toISOString(),
+    };
+  }
   const stripped = rawHtml ? rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : "";
   const question =
     typeof args.question === "string" && args.question.trim().length > 0
@@ -273,6 +374,9 @@ function buildPendingQuestion(event: Record<string, unknown>): Record<string, un
     question,
     options: [],
     multi_select: false,
+    questions: [],
+    current_index: 0,
+    answered: [],
     raw_html: rawHtml,
     created_at: new Date().toISOString(),
   };

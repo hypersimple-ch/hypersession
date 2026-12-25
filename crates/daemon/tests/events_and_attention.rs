@@ -166,6 +166,9 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
                 question: "Pick option?".into(),
                 options: Vec::new(),
                 multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
                 raw_html: None,
                 created_at: "2026-12-24T00:00:00Z".into(),
             },
@@ -238,6 +241,9 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
                 question: "Confirm deploy?".into(),
                 options: Vec::new(),
                 multi_select: false,
+                questions: Vec::new(),
+                current_index: 0,
+                answered: Vec::new(),
                 raw_html: None,
                 created_at: "2026-12-24T00:00:00Z".into(),
             },
@@ -572,4 +578,111 @@ async fn registered_event_resolves_git_metadata_and_preserves_canonical_repo_pat
     assert_eq!(w2.repo_path, canonical_main);
     assert_eq!(w2.worktree_path, None);
     assert_eq!(w2.branch_name.as_deref(), Some("main"));
+}
+
+#[tokio::test]
+async fn drain_attention_queue_embeds_all_questions_in_confirm_next_prompt() {
+    use hypersession_core::{QuestionItem, QuestionOption};
+
+    let (runtime, _transport, store) = make_runtime();
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Agy,
+            pid: 9001,
+            proc_start_time: Some(99),
+            cwd: PathBuf::from("/tmp/mq"),
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(91),
+            session_id: Some("sess-mq".into()),
+            title: Some("MultiQ".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    let pq = PendingQuestion {
+        request_id: "mq-att".into(),
+        question: "First?".into(),
+        options: vec![
+            QuestionOption {
+                id: "a".into(),
+                label: "Alpha".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "b".into(),
+                label: "Beta".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: None,
+                header: Some("H1".into()),
+                question: "First?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "a".into(),
+                        label: "Alpha".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "b".into(),
+                        label: "Beta".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: Some(0),
+            },
+            QuestionItem {
+                id: None,
+                header: Some("H2".into()),
+                question: "Second?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "x".into(),
+                        label: "Xray".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "y".into(),
+                        label: "Yankee".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: true,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    };
+
+    runtime
+        .process_agent_event(AgentEvent::NeedsInput {
+            cli: AgentCli::Agy,
+            pid: 9001,
+            question: pq,
+        })
+        .await
+        .unwrap();
+
+    let (_decision, prompt) = runtime.drain_attention_queue().await.unwrap();
+    let prompt = prompt.expect("expected confirm_next prompt");
+    assert!(prompt.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"), "{prompt}");
+    assert!(prompt.contains("Q1/2 [active]: [H1] First?"), "{prompt}");
+    assert!(prompt.contains("1. Alpha (Recommended)"), "{prompt}");
+    assert!(prompt.contains("Q2/2 [multi-select]: [H2] Second?"), "{prompt}");
+    assert!(prompt.contains("2. Yankee"), "{prompt}");
+    assert!(!store.list_attention().unwrap().is_empty());
 }

@@ -3015,6 +3015,9 @@ fn sample_pending_question(id: &str) -> hypersession_core::PendingQuestion {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-25T00:00:00Z".into(),
     }
@@ -4349,6 +4352,9 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
             },
         ],
         multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
         raw_html: None,
         created_at: "2026-12-25T00:00:00Z".into(),
     });

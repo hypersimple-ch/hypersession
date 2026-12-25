@@ -354,3 +354,56 @@ fn hook_handles_namespaced_tool_name_and_stringified_object_args() {
     assert_eq!(question.question, "Continue?");
     assert_eq!(question.options.len(), 2);
 }
+
+#[test]
+fn parse_ask_question_preserves_all_questions_and_omp_metadata() {
+    let multi_payload = json!({
+        "questions": [
+            {
+                "id": "codegraph_scope",
+                "header": "Codegraph",
+                "question": "Where should initialization run?",
+                "multi": false,
+                "recommended": 0,
+                "options": [
+                    { "label": "Every worktree", "description": "All checkouts" },
+                    { "label": "Primary only", "description": "Main only" }
+                ]
+            },
+            {
+                "id": "extras",
+                "header": "Extras",
+                "question": "Which extras?",
+                "is_multi_select": true,
+                "options": ["Metrics", "Tracing", "Alerts"]
+            },
+            {
+                "question": "Commit setup locally?",
+                "options": ["Yes", "No"]
+            }
+        ]
+    });
+
+    let pq = parse_ask_question_payload(Some(&multi_payload), Some("req-multi"));
+    assert_eq!(pq.request_id, "req-multi");
+    assert_eq!(pq.total_questions(), 3);
+    assert_eq!(pq.questions.len(), 3);
+    assert_eq!(pq.question, "Where should initialization run?");
+    assert_eq!(pq.questions[0].header.as_deref(), Some("Codegraph"));
+    assert_eq!(pq.questions[0].id.as_deref(), Some("codegraph_scope"));
+    assert_eq!(pq.questions[0].recommended, Some(0));
+    assert!(!pq.questions[0].multi_select);
+    assert!(pq.questions[1].multi_select);
+    assert_eq!(pq.questions[1].options.len(), 3);
+    assert_eq!(pq.questions[2].question, "Commit setup locally?");
+    assert_eq!(pq.questions[2].recommended, None);
+
+    // Stringified JSON variant also preserves all questions.
+    let string_payload = json!({
+        "questions": serde_json::to_string(&multi_payload["questions"]).unwrap()
+    });
+    let pq2 = parse_ask_question_payload(Some(&string_payload), Some("req-multi-str"));
+    assert_eq!(pq2.questions.len(), 3);
+    assert_eq!(pq2.questions[1].question, "Which extras?");
+    assert!(pq2.questions[1].multi_select);
+}

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use hypersession_core::{DispatchMode, PendingQuestion, Agent, AgentCli};
 use tracing::{debug, warn};
@@ -12,7 +13,10 @@ use crate::adapters::{
 use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
-use crate::questions::{AnswerQuestionResult, answer_agy_question, answer_omp_question};
+use crate::questions::{
+    AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput,
+    answer_agent_questions_with_delay,
+};
 use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
 use crate::transcripts::{
     TranscriptEntry, default_agy_transcript_path, default_omp_sessions_dir, read_transcript_tail,
@@ -101,6 +105,66 @@ pub trait AgentBackend: Send + Sync {
         question: &PendingQuestion,
         answer: &str,
     ) -> Result<AnswerQuestionResult, TransportError>;
+
+    async fn answer_question_steps(
+        &self,
+        agent: &Agent,
+        question: &PendingQuestion,
+        answers: &[QuestionAnswerInput],
+    ) -> Result<AnswerQuestionResult, TransportError> {
+        let mut current = question.clone();
+        let mut last_result = None;
+        let mut answered_count = 0usize;
+        let mut confirmed_submit = false;
+
+        for ans in answers {
+            let answer_str = if !ans.options.is_empty() {
+                if current.current_item().is_some_and(|it| it.multi_select) {
+                    ans.options
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    ans.options[0].to_string()
+                }
+            } else {
+                ans.text.clone()
+            };
+            let res = self.answer_question(agent, &current, &answer_str).await?;
+            confirmed_submit |= res.confirmed_submit;
+            answered_count += 1;
+            let used_fallback = res.used_fallback;
+            let label = if !res.matched_options.is_empty() {
+                res.matched_options
+                    .iter()
+                    .map(|m| m.option.label.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else if let Some(ref m) = res.matched_option {
+                m.option.label.clone()
+            } else {
+                answer_str
+            };
+            last_result = Some(res);
+            if used_fallback {
+                let mut out = last_result.expect("set above");
+                out.answered_count = question.remaining_count();
+                out.remaining_count = 0;
+                out.confirmed_submit = confirmed_submit;
+                return Ok(out);
+            }
+            let _ = current.advance(label);
+        }
+
+        let mut out = last_result.ok_or_else(|| {
+            TransportError::Other("at least one answer is required".to_string())
+        })?;
+        out.answered_count = answered_count;
+        out.remaining_count = question.remaining_count().saturating_sub(answered_count);
+        out.confirmed_submit = confirmed_submit;
+        Ok(out)
+    }
 
     async fn cancel(&self, agent: &Agent) -> Result<(), TransportError>;
 
@@ -196,6 +260,7 @@ pub struct KittyAgentBackend {
     discovery_paths: DiscoveryPaths,
     agy_settings_path: Option<PathBuf>,
     skill_paths: SkillSearchPaths,
+    question_settle_delay: Duration,
 }
 
 impl KittyAgentBackend {
@@ -205,7 +270,14 @@ impl KittyAgentBackend {
             discovery_paths,
             agy_settings_path: default_agy_settings_path(),
             skill_paths: SkillSearchPaths::default_paths(),
+            question_settle_delay: DEFAULT_QUESTION_SETTLE_DELAY,
         }
+    }
+
+    /// Overrides the settle delay between question keypresses and screen verification.
+    pub fn with_question_settle_delay(mut self, delay: Duration) -> Self {
+        self.question_settle_delay = delay;
+        self
     }
 
     /// Overrides the AGY `settings.json` path used to auto-trust new Agent workspaces.
@@ -435,15 +507,26 @@ impl AgentBackend for KittyAgentBackend {
         question: &PendingQuestion,
         answer: &str,
     ) -> Result<AnswerQuestionResult, TransportError> {
+        let input = [QuestionAnswerInput::text(answer)];
+        self.answer_question_steps(agent, question, &input).await
+    }
+
+    async fn answer_question_steps(
+        &self,
+        agent: &Agent,
+        question: &PendingQuestion,
+        answers: &[QuestionAnswerInput],
+    ) -> Result<AnswerQuestionResult, TransportError> {
         let target = agent_target(agent);
-        match agent.cli {
-            AgentCli::Agy => {
-                answer_agy_question(self.transport.as_ref(), target, question, answer).await
-            }
-            AgentCli::Omp => {
-                answer_omp_question(self.transport.as_ref(), target, question, answer).await
-            }
-        }
+        answer_agent_questions_with_delay(
+            self.transport.as_ref(),
+            agent.cli,
+            target,
+            question,
+            answers,
+            self.question_settle_delay,
+        )
+        .await
     }
 
     async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {

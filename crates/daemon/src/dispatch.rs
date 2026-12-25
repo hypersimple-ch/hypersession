@@ -1,13 +1,14 @@
 use chrono::Utc;
-use hypersession_core::{DispatchMode, TurnSource, Agent, AgentCli, AgentStatus};
+use hypersession_core::{Agent, AgentCli, AgentStatus, DispatchMode, TurnSource};
 use hypersession_terminal::{
-    AnswerQuestionResult, CliControlAction, SkillEntry, SkillMatchOutcome,
+    AnswerQuestionResult, CliControlAction, QuestionAnswerInput, SkillEntry, SkillMatchOutcome,
     format_skill_invocation, is_other_option, match_skill,
 };
 use serde::{Deserialize, Serialize};
 
 pub use hypersession_terminal::AgentContext;
 
+use crate::questions::apply_question_answers;
 use crate::{DaemonError, DaemonRuntime};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,8 +122,8 @@ impl DaemonRuntime {
     /// Dispatches a message (or answers a `NeedsInput` `pending_question` when `mode != Interrupt`).
     ///
     /// When `option` is a valid 1-based index pointing to a non-"Other" option on the pending
-    /// question, that option index is forwarded to `backend().answer_question(...)` so the TUI
-    /// selector picks it deterministically instead of falling into free-text.
+    /// question, that option index is forwarded to `backend().answer_question_steps(...)` so the
+    /// TUI selector picks it deterministically instead of falling into free-text.
     pub async fn dispatch_to_agent_detailed(
         &self,
         agent_id: Option<&str>,
@@ -130,43 +131,70 @@ impl DaemonRuntime {
         mode: DispatchMode,
         option: Option<usize>,
     ) -> Result<DispatchResult, DaemonError> {
+        self.dispatch_to_agent_with_answers(agent_id, Some(message), mode, option, None, None)
+            .await
+    }
+
+    /// Dispatches a message or answers one or more consecutive `NeedsInput` questions
+    /// (`option` for single-select, `options` for multi-select, or `answers` for batch replies).
+    pub async fn dispatch_to_agent_with_answers(
+        &self,
+        agent_id: Option<&str>,
+        message: Option<&str>,
+        mode: DispatchMode,
+        option: Option<usize>,
+        options: Option<Vec<usize>>,
+        answers: Option<Vec<QuestionAnswerInput>>,
+    ) -> Result<DispatchResult, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
         if agent.status == AgentStatus::NeedsInput
             && let Some(question) = agent.pending_question.clone()
             && mode != DispatchMode::Interrupt
         {
-            let answer_input = match option {
-                Some(opt_idx)
-                    if opt_idx >= 1
-                        && question
-                            .options
-                            .get(opt_idx - 1)
-                            .is_some_and(|opt| !is_other_option(opt)) =>
+            let step_inputs = if let Some(list) = answers.filter(|l| !l.is_empty()) {
+                list
+            } else {
+                let text = message.unwrap_or_default().to_string();
+                let current_opts = question
+                    .current_item()
+                    .map(|it| it.options)
+                    .unwrap_or_default();
+                let resolved_options = if let Some(opts) = options.filter(|o| !o.is_empty()) {
+                    opts
+                } else if let Some(opt_idx) = option
+                    && opt_idx >= 1
+                    && current_opts
+                        .get(opt_idx - 1)
+                        .is_some_and(|opt| !is_other_option(opt))
                 {
-                    opt_idx.to_string()
-                }
-                _ => message.to_string(),
+                    vec![opt_idx]
+                } else {
+                    Vec::new()
+                };
+                vec![QuestionAnswerInput {
+                    text,
+                    options: resolved_options,
+                }]
             };
-            let delivery = self
-                .backend()
-                .answer_question(&agent, &question, &answer_input)
-                .await?;
 
-            agent.pending_question = None;
-            agent.needs_from_user = None;
-            agent.status = AgentStatus::Running;
-            agent.last_turn_source = Some(TurnSource::Voice);
-            agent.updated_at = Utc::now().to_rfc3339();
-            self.store().upsert_agent(&agent)?;
-            let _ = self.store().remove_attention_for_agent(&agent.id)?;
-            self.notify_changed();
+            let delivery =
+                apply_question_answers(self, &mut agent, question, &step_inputs).await?;
             return Ok(DispatchResult {
                 agent,
                 answer_delivery: Some(delivery),
             });
         }
 
-        self.backend().dispatch(&agent, message, mode).await?;
+        let trimmed_message = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DaemonError::InvalidInput("missing required 'message' for dispatch".to_string())
+            })?;
+
+        self.backend()
+            .dispatch(&agent, trimmed_message, mode)
+            .await?;
         if mode == DispatchMode::Interrupt && agent.status == AgentStatus::NeedsInput {
             agent.pending_question = None;
             agent.needs_from_user = None;

@@ -257,7 +257,10 @@ fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) ->
     {
         return false;
     }
-    if arguments.get("option").is_some_and(|v| !v.is_null()) {
+    if arguments.get("option").is_some_and(|v| !v.is_null())
+        || arguments.get("options").is_some_and(|v| !v.is_null())
+        || arguments.get("answers").is_some_and(|v| !v.is_null())
+    {
         return true;
     }
     let agent_arg = arguments.get("agent").and_then(Value::as_str);

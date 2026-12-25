@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use hypersession_core::{PendingQuestion, QuestionOption, AgentCli};
+use hypersession_core::{AgentCli, PendingQuestion};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -231,79 +231,25 @@ fn extract_agy_recorded_answer(content: &str) -> Option<String> {
 }
 
 fn parse_agy_ask_question(args: &Value, timestamp: Option<&str>) -> Option<PendingQuestion> {
-    let questions_val = args.get("questions")?;
-    let owned_parsed: Value;
-    let list = match questions_val {
-        Value::Array(arr) => arr,
-        Value::String(encoded) => {
-            owned_parsed = serde_json::from_str(encoded).ok()?;
-            owned_parsed.as_array()?
-        }
-        _ => return None,
-    };
-
-    let first = list.first()?;
-    let question_text = first
-        .get("question")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    let multi_select = first
-        .get("is_multi_select")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let options = first
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter_map(|(idx, opt)| match opt {
-                    Value::String(label) => Some(QuestionOption {
-                        id: (idx + 1).to_string(),
-                        label: label.clone(),
-                        description: None,
-                        selected: false,
-                    }),
-                    Value::Object(obj) => {
-                        let label = obj.get("label").and_then(Value::as_str)?.to_string();
-                        let id = obj
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| (idx + 1).to_string());
-                        let description = obj
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        Some(QuestionOption {
-                            id,
-                            label,
-                            description,
-                            selected: false,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Some(PendingQuestion {
-        request_id: args
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("ask_question")
-            .to_string(),
-        question: question_text,
-        options,
-        multi_select,
-        raw_html: None,
-        created_at: timestamp.unwrap_or_default().to_string(),
-    })
+    let req_id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("ask_question");
+    if args.get("questions").is_none() {
+        return None;
+    }
+    let mut pq = crate::hook::parse_ask_question_payload(Some(args), Some(req_id));
+    if pq.questions.is_empty() {
+        return None;
+    }
+    pq.created_at = timestamp.unwrap_or_default().to_string();
+    Some(pq)
 }
 
 fn format_question_summary(q: &PendingQuestion) -> String {
+    if q.is_multi_question() {
+        return q.format_remaining_for_context();
+    }
     if q.options.is_empty() {
         return q.question.clone();
     }
@@ -419,35 +365,64 @@ pub fn parse_omp_transcript_line(line: &str) -> Vec<TranscriptEntry> {
                                     .get("html")
                                     .and_then(Value::as_str)
                                     .map(ToOwned::to_owned);
-                                let text = raw_html
-                                    .as_deref()
-                                    .map(strip_html_tags)
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| {
-                                        args.get("question")
-                                            .and_then(Value::as_str)
-                                            .map(ToOwned::to_owned)
-                                    })
-                                    .unwrap_or_else(|| "ask".to_string());
                                 let request_id = item
                                     .get("id")
                                     .and_then(Value::as_str)
                                     .unwrap_or("ask")
                                     .to_string();
-                                out.push(TranscriptEntry {
-                                    role: TranscriptRole::ToolCall,
-                                    text: text.clone(),
-                                    tool_name: Some("ask".to_string()),
-                                    timestamp: timestamp.clone(),
-                                    question: Some(PendingQuestion {
-                                        request_id,
-                                        question: text,
-                                        options: Vec::new(),
-                                        multi_select: false,
-                                        raw_html,
-                                        created_at: timestamp.clone().unwrap_or_default(),
-                                    }),
-                                });
+                                let structured = if args.get("questions").is_some() {
+                                    let mut pq = crate::hook::parse_ask_question_payload(
+                                        Some(args),
+                                        Some(&request_id),
+                                    );
+                                    if pq.questions.is_empty() {
+                                        None
+                                    } else {
+                                        pq.raw_html = raw_html.clone();
+                                        pq.created_at = timestamp.clone().unwrap_or_default();
+                                        Some(pq)
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(pq) = structured {
+                                    let text = format_question_summary(&pq);
+                                    out.push(TranscriptEntry {
+                                        role: TranscriptRole::ToolCall,
+                                        text,
+                                        tool_name: Some("ask".to_string()),
+                                        timestamp: timestamp.clone(),
+                                        question: Some(pq),
+                                    });
+                                } else {
+                                    let text = raw_html
+                                        .as_deref()
+                                        .map(strip_html_tags)
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            args.get("question")
+                                                .and_then(Value::as_str)
+                                                .map(ToOwned::to_owned)
+                                        })
+                                        .unwrap_or_else(|| "ask".to_string());
+                                    out.push(TranscriptEntry {
+                                        role: TranscriptRole::ToolCall,
+                                        text: text.clone(),
+                                        tool_name: Some("ask".to_string()),
+                                        timestamp: timestamp.clone(),
+                                        question: Some(PendingQuestion {
+                                            request_id,
+                                            question: text,
+                                            options: Vec::new(),
+                                            multi_select: false,
+                                            questions: Vec::new(),
+                                            current_index: 0,
+                                            answered: Vec::new(),
+                                            raw_html,
+                                            created_at: timestamp.clone().unwrap_or_default(),
+                                        }),
+                                    });
+                                }
                             }
                         }
                         _ => {}
