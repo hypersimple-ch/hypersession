@@ -146,6 +146,27 @@ impl VoiceState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummarizerState {
+    Up,
+    Working,
+    #[default]
+    Down,
+    Error,
+}
+
+impl SummarizerState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Working => "working",
+            Self::Down => "down",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchMode {
@@ -364,6 +385,8 @@ pub struct DaemonStatus {
     pub muted: bool,
     pub ptt_active: bool,
     pub aec_enabled: bool,
+    #[serde(default)]
+    pub summarizer_state: SummarizerState,
     pub focused_agent_id: Option<String>,
     pub agent_count: usize,
     pub attention_count: usize,

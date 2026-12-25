@@ -16,7 +16,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use hypersession_core::{
     AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
-    OrchestratorRole, RuntimeFrontend, VoiceState, AgentCli, AgentStatus,
+    OrchestratorRole, RuntimeFrontend, SummarizerState, VoiceState, AgentCli, AgentStatus,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -507,7 +507,7 @@ pub fn render_snapshot_with_state(
         .split(frame.area());
 
     render_status_bar(frame, chunks[0], snapshot);
-    render_context_window_bar(frame, chunks[1], snapshot.status.context_usage.as_ref());
+    render_telemetry_bar(frame, chunks[1], snapshot);
 
     if let Some(settings) = &state.settings {
         let body = Layout::default()
@@ -570,6 +570,37 @@ fn context_progress_bar(pct: f64, width: usize) -> (String, String) {
     let filled = filled.min(width);
     let empty = width.saturating_sub(filled);
     ("█".repeat(filled), "░".repeat(empty))
+}
+
+fn summarizer_badge(state: SummarizerState) -> (&'static str, &'static str, Color) {
+    match state {
+        SummarizerState::Up => ("●", "SUM:UP", Color::Green),
+        SummarizerState::Working => ("◉", "SUM:WORKING", Color::Cyan),
+        SummarizerState::Down => ("○", "SUM:DOWN", Color::Yellow),
+        SummarizerState::Error => ("✗", "SUM:ERROR", Color::Red),
+    }
+}
+
+fn render_telemetry_bar(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendSnapshot) {
+    let (dot, label, color) = summarizer_badge(snapshot.status.summarizer_state);
+    // "│ " (2) + "{dot} " (2) + label + " " (1)
+    let badge_width = (2 + 2 + label.len() + 1).min(area.width as usize) as u16;
+    let bar_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(badge_width)])
+        .split(area);
+
+    render_context_window_bar(frame, bar_chunks[0], snapshot.status.context_usage.as_ref());
+
+    let badge = Paragraph::new(Line::from(vec![
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{dot} {label} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ]))
+    .alignment(Alignment::Right);
+    frame.render_widget(badge, bar_chunks[1]);
 }
 
 fn render_context_window_bar(frame: &mut Frame<'_>, area: Rect, usage: Option<&ContextUsage>) {

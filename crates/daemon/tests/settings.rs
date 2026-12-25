@@ -168,3 +168,113 @@ async fn runtime_apply_settings_config_updates_summarizer_live_and_notifies() {
     assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-live-daemon"));
     assert!(raw_req.contains("\"model\":\"gemini-live-test\""));
 }
+
+#[tokio::test]
+async fn runtime_status_exposes_live_summarizer_state_and_notifies() {
+    use hypersession_core::{
+        PromptDialogueRole, PromptDialogueTurn, PromptRefinementInput, PromptRefinementMode,
+        SummarizerState,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": { "content": "Clean prompt." }
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = Arc::new(DaemonRuntime::new(&cfg, store));
+    let mut rev_rx = runtime.subscribe();
+
+    assert_eq!(runtime.status().summarizer_state, SummarizerState::Down);
+
+    cfg.summarizer_api_url = format!("http://{addr}/v1/chat/completions");
+    cfg.summarizer_api_key = Some("sk-live-state".into());
+    runtime.apply_settings_config(&cfg);
+    assert_eq!(runtime.status().summarizer_state, SummarizerState::Up);
+    assert!(rev_rx.has_changed().unwrap());
+    let _ = rev_rx.borrow_and_update();
+
+    let rt_clone = runtime.clone();
+    let task = tokio::spawn(async move {
+        rt_clone
+            .summarizer()
+            .refine_prompt(&PromptRefinementInput {
+                mode: PromptRefinementMode::Dispatch,
+                dialogue: vec![PromptDialogueTurn {
+                    role: PromptDialogueRole::User,
+                    text: "Run tests.".into(),
+                }],
+            })
+            .await
+    });
+
+    accepted_rx.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), rev_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.status().summarizer_state, SummarizerState::Working);
+
+    let _ = release_tx.send(());
+    assert_eq!(task.await.unwrap(), "Clean prompt.");
+    server.await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), rev_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.status().summarizer_state, SummarizerState::Up);
+}

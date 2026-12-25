@@ -6,8 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::{
     AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
-    OrchestratorRole, RuntimeFrontend, StreamingMessage, TurnSource, VoiceProvider, VoiceState,
-    Agent, AgentCli, AgentStatus,
+    OrchestratorRole, RuntimeFrontend, StreamingMessage, SummarizerState, TurnSource,
+    VoiceProvider, VoiceState, Agent, AgentCli, AgentStatus,
 };
 use hypersession_tui::{
     KeyAction, SettingsField, SettingsKeyOutcome, SettingsState, SpawnForm, SpawnKeyOutcome,
@@ -139,6 +139,7 @@ fn base_status(provider: VoiceProvider) -> DaemonStatus {
         muted: false,
         ptt_active: false,
         aec_enabled: true,
+        summarizer_state: SummarizerState::Up,
         focused_agent_id: None,
         agent_count: 0,
         attention_count: 0,
@@ -1256,4 +1257,50 @@ fn settings_save_notice_reports_summarizer_changes_apply_immediately() {
             && openai_lower.contains("reconnect"),
         "unexpected openai_api_key notice: {openai_notice}"
     );
+}
+
+#[test]
+fn tui_renders_summarizer_state_badges() {
+    use hypersession_core::ContextUsage;
+
+    let mut snap = empty_snapshot(VoiceProvider::Gemini);
+    snap.status.context_usage = Some(ContextUsage {
+        used_tokens: 6_000,
+        limit_tokens: Some(12_000),
+        prompt_tokens: 5_200,
+        response_tokens: 800,
+        total_tokens: 6_000,
+    });
+
+    let cases = [
+        (SummarizerState::Up, "SUM:UP"),
+        (SummarizerState::Working, "SUM:WORKING"),
+        (SummarizerState::Down, "SUM:DOWN"),
+        (SummarizerState::Error, "SUM:ERROR"),
+    ];
+
+    for (width, check_breakdown) in [(100, true), (80, false)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        for (state, expected) in cases {
+            snap.status.summarizer_state = state;
+            terminal
+                .draw(|frame| render_snapshot(frame, &snap))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains(expected),
+                "width={width} missing badge {expected}:\n{text}"
+            );
+            assert!(
+                text.contains("CTX") && text.contains("6.0k / 12k"),
+                "width={width} missing CTX meter alongside {expected}:\n{text}"
+            );
+            if check_breakdown {
+                assert!(
+                    text.contains("in:5.2k out:800"),
+                    "width={width} missing token breakdown alongside {expected}:\n{text}"
+                );
+            }
+        }
+    }
 }

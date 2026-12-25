@@ -780,3 +780,167 @@ async fn refine_prompt_falls_back_deterministically_to_user_turns_only_without_t
     assert_eq!(deterministic_fallback_refined_prompt(&orch_only), "");
     assert_eq!(no_key.refine_prompt(&orch_only).await, "");
 }
+
+async fn spawn_gated_http_server(
+    status_line: &'static str,
+    body: String,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+    let handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(header_end) = s.find("\r\n\r\n") {
+                            let content_len = s[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (
+        format!("http://{addr}/v1/chat/completions"),
+        accepted_rx,
+        release_tx,
+        handle,
+    )
+}
+
+#[tokio::test]
+async fn summarizer_state_tracks_config_working_success_error_and_cancellation() {
+    use hypersession_core::SummarizerState;
+    use std::collections::HashMap;
+
+    let refine_input = PromptRefinementInput {
+        mode: PromptRefinementMode::Dispatch,
+        dialogue: vec![PromptDialogueTurn {
+            role: PromptDialogueRole::User,
+            text: "Fix the failing test.".into(),
+        }],
+    };
+    let ok_body = serde_json::json!({
+        "choices": [{
+            "message": { "content": "Fix the failing test." }
+        }]
+    })
+    .to_string();
+
+    // Unconfigured starts Down and stays Down on fallback calls.
+    let summarizer = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gemini-3.5-flash-lite".into(),
+    );
+    let mut rx = summarizer.subscribe_state();
+    assert_eq!(summarizer.state(), SummarizerState::Down);
+    assert_eq!(summarizer.refine_prompt(&refine_input).await, "Fix the failing test.");
+    assert_eq!(summarizer.state(), SummarizerState::Down);
+
+    // Configuring a key transitions Down -> Up.
+    let (ok_url, ok_accepted, ok_release, ok_server) =
+        spawn_gated_http_server("200 OK", ok_body.clone()).await;
+    let mut cfg = AppConfig::defaults(
+        std::path::PathBuf::from("/tmp/hs.db"),
+        std::path::PathBuf::from("/tmp/hs.sock"),
+    );
+    cfg.summarizer_api_url = ok_url;
+    cfg.summarizer_api_key = Some("sk-ok".into());
+    summarizer.apply_config(&cfg);
+    assert_eq!(summarizer.state(), SummarizerState::Up);
+    assert_eq!(*rx.borrow_and_update(), SummarizerState::Up);
+
+    // 200 OK: Up -> Working -> Up.
+    let sum_clone = summarizer.clone();
+    let input_clone = refine_input.clone();
+    let req_task = tokio::spawn(async move { sum_clone.refine_prompt(&input_clone).await });
+    ok_accepted.await.unwrap();
+    assert_eq!(summarizer.state(), SummarizerState::Working);
+    let _ = ok_release.send(());
+    assert_eq!(req_task.await.unwrap(), "Fix the failing test.");
+    ok_server.await.unwrap();
+    assert_eq!(summarizer.state(), SummarizerState::Up);
+
+    // 500 error: Up -> Working -> Error.
+    let (err_url, err_accepted, err_release, err_server) =
+        spawn_gated_http_server("500 Internal Server Error", "{}".into()).await;
+    let mut err_entries = HashMap::new();
+    err_entries.insert("summarizer_api_url".into(), Some(err_url));
+    err_entries.insert("summarizer_api_key".into(), Some("sk-err".into()));
+    summarizer.apply_settings_entries(&err_entries);
+    assert_eq!(summarizer.state(), SummarizerState::Up);
+
+    let sum_clone = summarizer.clone();
+    let input_clone = refine_input.clone();
+    let err_task = tokio::spawn(async move { sum_clone.refine_prompt(&input_clone).await });
+    err_accepted.await.unwrap();
+    assert_eq!(summarizer.state(), SummarizerState::Working);
+    let _ = err_release.send(());
+    let _ = err_task.await.unwrap();
+    err_server.await.unwrap();
+    assert_eq!(summarizer.state(), SummarizerState::Error);
+
+    // Reapplying config clears Error back to Up.
+    let (cancel_url, cancel_accepted, cancel_release, cancel_server) =
+        spawn_gated_http_server("200 OK", ok_body).await;
+    cfg.summarizer_api_url = cancel_url;
+    cfg.summarizer_api_key = Some("sk-cancel".into());
+    summarizer.apply_config(&cfg);
+    assert_eq!(summarizer.state(), SummarizerState::Up);
+
+    // Dropping an in-flight request mid-flight returns Working -> Up (not stuck in Working).
+    let sum_clone = summarizer.clone();
+    let input_clone = refine_input.clone();
+    let cancel_task = tokio::spawn(async move { sum_clone.refine_prompt(&input_clone).await });
+    cancel_accepted.await.unwrap();
+    assert_eq!(summarizer.state(), SummarizerState::Working);
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    let _ = cancel_release.send(());
+    let _ = cancel_server.await;
+    assert_eq!(summarizer.state(), SummarizerState::Up);
+
+    // Clearing the API key transitions Up -> Down.
+    let mut cleared = HashMap::new();
+    cleared.insert("summarizer_api_url".into(), Some("https://custom.invalid/v1".into()));
+    cleared.insert("summarizer_api_key".into(), None);
+    summarizer.apply_settings_entries(&cleared);
+    assert_eq!(summarizer.state(), SummarizerState::Down);
+}

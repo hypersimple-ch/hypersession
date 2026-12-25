@@ -109,6 +109,15 @@ pub struct DaemonRuntime {
     event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
     revision_tx: watch::Sender<u64>,
+    summarizer_forwarder: Option<JoinHandle<()>>,
+}
+
+impl Drop for DaemonRuntime {
+    fn drop(&mut self) {
+        if let Some(handle) = self.summarizer_forwarder.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl DaemonRuntime {
@@ -130,12 +139,23 @@ impl DaemonRuntime {
     ) -> Self {
         let (revision_tx, _) = watch::channel(0u64);
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let summarizer = TurnSummarizer::from_config(config);
+        let summarizer_forwarder = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let mut sum_rx = summarizer.subscribe_state();
+            let rev_tx = revision_tx.clone();
+            handle.spawn(async move {
+                while sum_rx.changed().await.is_ok() {
+                    let _ = sum_rx.borrow_and_update();
+                    rev_tx.send_modify(|r| *r += 1);
+                }
+            })
+        });
         Self {
             socket_path: config.socket_path.clone(),
             project_roots: config.project_roots.clone(),
             store,
             backend,
-            events: EventProcessor::new(TurnSummarizer::from_config(config)),
+            events: EventProcessor::new(summarizer),
             event_tx,
             state: Mutex::new(RuntimeState {
                 voice_enabled: true,
@@ -148,6 +168,7 @@ impl DaemonRuntime {
                 streaming_messages: Vec::new(),
             }),
             revision_tx,
+            summarizer_forwarder,
         }
     }
 
@@ -647,6 +668,7 @@ impl DaemonRuntime {
             muted: st.muted,
             ptt_active: st.ptt_active,
             aec_enabled: st.aec_enabled,
+            summarizer_state: self.events.summarizer().state(),
             focused_agent_id,
             agent_count,
             attention_count,
