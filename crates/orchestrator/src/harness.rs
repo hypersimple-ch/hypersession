@@ -1696,6 +1696,12 @@ impl OrchestratorHarness {
                         .get("focus")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    "dispatch_to_agent"
+                    | "call_skill"
+                    | "read_agent_context"
+                    | "cancel_agent"
+                    | "reset_agent_branch"
+                    | "control_agent_cli" => has_non_empty_str_arg(&arguments, "agent"),
                     _ => false,
                 };
                 let transcript_plan = plan_tool_transcript(
