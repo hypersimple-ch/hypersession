@@ -1,10 +1,14 @@
+#[path = "support/mod.rs"]
+mod support;
+
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, CtlRequest, CtlResponse, Store, TurnSource, VoiceProvider, VoiceState, AgentCli,
-    AgentEvent,
+    Agent, AgentCli, AgentEvent, AgentStatus, AppConfig, CtlRequest, CtlResponse, Store,
+    TurnSource, VoiceProvider, VoiceState,
 };
 use hypersession_daemon::{DaemonError, DaemonRuntime, send_ctl_request, start_ctl_server};
+use support::FakeAgentBackend;
 use tokio::net::UnixListener;
 
 fn test_config(socket: std::path::PathBuf, db: std::path::PathBuf) -> AppConfig {
@@ -237,6 +241,121 @@ async fn ctl_focus_tui_errors_in_headless_mode_and_succeeds_with_tui_target() {
         CtlResponse::Err { error } => assert!(!error.contains("headless"), "should have dispatched to backend, got: {error}"),
         CtlResponse::Ok { message, .. } => assert_eq!(message.as_deref(), Some("tui_focused")),
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctl_list_stopped_and_restore_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+    let repo = dir.path().join("repo");
+    let wt_ok = dir.path().join("wt-ok");
+    let wt_missing = dir.path().join("wt-missing");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&wt_ok).unwrap();
+
+    let cfg = test_config(sock.clone(), db.clone());
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
+
+    let now = "2026-12-25T10:00:00Z".to_string();
+    for (id, name, wt, prev) in [
+        ("omp-1", "Milou", wt_ok.clone(), Some(AgentStatus::Running)),
+        ("agy-2", "Paf", wt_missing.clone(), Some(AgentStatus::Idle)),
+    ] {
+        store
+            .upsert_agent(&Agent {
+                id: id.into(),
+                cli: if id.starts_with("omp") {
+                    AgentCli::Omp
+                } else {
+                    AgentCli::Agy
+                },
+                name: name.into(),
+                adopted: false,
+                pid: 0,
+                proc_start_time: None,
+                kitty_socket: None,
+                kitty_window_id: None,
+                session_id: Some(format!("sess-{id}")),
+                session_name: None,
+                transcript_path: None,
+                repo_path: repo.clone(),
+                worktree_path: Some(wt),
+                branch_name: Some("agent/test".into()),
+                model: Some("model-x".into()),
+                status: AgentStatus::Interrupted,
+                previous_status: prev,
+                last_summary: None,
+                needs_from_user: None,
+                pending_question: None,
+                last_turn_source: None,
+                last_cursor: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    let server = start_ctl_server(sock.clone(), runtime).await.unwrap();
+
+    // list-stopped
+    let resp = send_ctl_request(&sock, &CtlRequest::ListStopped)
+        .await
+        .unwrap();
+    let CtlResponse::Ok {
+        stopped_agents: Some(stopped),
+        ..
+    } = resp
+    else {
+        panic!("expected Ok with stopped_agents, got {resp:?}");
+    };
+    assert_eq!(stopped.len(), 2);
+
+    // restore --all reports partial success without crashing
+    let resp = send_ctl_request(
+        &sock,
+        &CtlRequest::Restore {
+            agent: None,
+            all: true,
+            resume_turn: Some(false),
+            prompt: Some("custom".into()),
+            focus: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let CtlResponse::Ok {
+        restored_agents: Some(restored),
+        failed_restores: Some(failed),
+        ..
+    } = resp
+    else {
+        panic!("expected Ok with partial restore results, got {resp:?}");
+    };
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "omp-1");
+    assert_eq!(restored[0].status, AgentStatus::Idle);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].agent_id, "agy-2");
+
+    // restore single missing agent returns Err
+    let resp = send_ctl_request(
+        &sock,
+        &CtlRequest::Restore {
+            agent: Some("agy-2".into()),
+            all: false,
+            resume_turn: None,
+            prompt: None,
+            focus: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, CtlResponse::Err { .. }));
 
     server.shutdown().await;
 }

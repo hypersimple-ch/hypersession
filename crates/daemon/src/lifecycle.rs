@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use hypersession_core::{
-    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_AGENT_CLI, DiscoveredProject, Agent, AgentCli,
-    AgentStatus, discover_projects, resolve_project,
+    DEFAULT_PROJECT_SCAN_DEPTH, DEFAULT_AGENT_CLI, DiscoveredProject, RestoreFailureInfo, Agent,
+    AgentCli, AgentStatus, discover_projects, resolve_project,
 };
 use hypersession_terminal::{
-    CliControlAction, DEFAULT_DIFF_MAX_BYTES, SpawnAgentRequest, acquire_worktree_from_pool,
-    branch_exists, checkout_existing_branch, checkout_new_branch, get_uncommitted_diff,
-    remove_worktree, reset_worktree_branch, resolve_base_branch, resolve_git_metadata,
-    slugify_branch_name, validate_branch_name,
+    CliControlAction, DEFAULT_DIFF_MAX_BYTES, RestoreAgentRequest, SpawnAgentRequest,
+    acquire_worktree_from_pool, branch_exists, checkout_existing_branch, checkout_new_branch,
+    get_uncommitted_diff, remove_worktree, reset_worktree_branch, resolve_base_branch,
+    resolve_git_metadata, slugify_branch_name, validate_branch_name,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -86,6 +86,31 @@ const KNOWN_MODELS: &[&str] = &[
 pub struct CreatedAgent {
     pub agent: Agent,
     pub base_branch: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreAgentParams {
+    pub agent: Option<String>,
+    pub resume_turn: Option<bool>,
+    pub prompt: Option<String>,
+    pub focus: bool,
+}
+
+impl Default for RestoreAgentParams {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            resume_turn: None,
+            prompt: None,
+            focus: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatchRestoreResult {
+    pub restored: Vec<Agent>,
+    pub failed: Vec<RestoreFailureInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -564,5 +589,149 @@ impl DaemonRuntime {
             .await?;
 
         Ok(agent)
+    }
+
+    /// Returns all currently `Interrupted` Agents.
+    pub fn list_stopped_agents(&self) -> Result<Vec<Agent>, DaemonError> {
+        Ok(self
+            .store
+            .list_agents(false)?
+            .into_iter()
+            .filter(|a| a.status == AgentStatus::Interrupted)
+            .collect())
+    }
+
+    fn resolve_agent_by_id_or_name(&self, reference: &str) -> Result<Agent, DaemonError> {
+        let needle = reference.trim();
+        if needle.is_empty() {
+            return Err(DaemonError::InvalidInput(
+                "agent identifier or name is required".to_string(),
+            ));
+        }
+        if let Some(found) = self.store.get_agent(needle)? {
+            return Ok(found);
+        }
+        let lower = needle.to_lowercase();
+        let all = self.store.list_agents(true)?;
+        if let Some(found) = all.iter().find(|a| {
+            a.status == AgentStatus::Interrupted && a.name.to_lowercase() == lower
+        }) {
+            return Ok(found.clone());
+        }
+        all.into_iter()
+            .find(|a| a.name.to_lowercase() == lower)
+            .ok_or_else(|| DaemonError::AgentNotFound(needle.to_string()))
+    }
+
+    /// Restores a single `Interrupted` Agent in place, keeping its ID, name, worktree, branch,
+    /// and history. Validates that the Agent is `Interrupted` and its working directory exists.
+    pub async fn restore_agent(&self, params: RestoreAgentParams) -> Result<Agent, DaemonError> {
+        let target_ref = params
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DaemonError::InvalidInput("agent identifier or name is required".to_string())
+            })?;
+        let mut agent = self.resolve_agent_by_id_or_name(target_ref)?;
+        if agent.status != AgentStatus::Interrupted {
+            return Err(DaemonError::InvalidInput(format!(
+                "agent '{}' is {} (expected interrupted)",
+                agent.id,
+                agent.status.as_str()
+            )));
+        }
+
+        let cwd = agent
+            .worktree_path
+            .as_deref()
+            .unwrap_or(&agent.repo_path)
+            .to_path_buf();
+        if !cwd.is_dir() {
+            return Err(DaemonError::InvalidInput(format!(
+                "working directory does not exist for agent '{}': {}",
+                agent.name,
+                cwd.display()
+            )));
+        }
+
+        let effective_resume_turn = params
+            .resume_turn
+            .unwrap_or_else(|| matches!(agent.previous_status, Some(AgentStatus::Running)));
+        let req = RestoreAgentRequest {
+            cli: agent.cli,
+            cwd,
+            name: Some(agent.name.clone()),
+            model: agent.model.clone(),
+            session_id: agent.session_id.clone(),
+            resume_turn: effective_resume_turn,
+            prompt: if effective_resume_turn {
+                params.prompt.clone()
+            } else {
+                None
+            },
+        };
+
+        let handle = self.backend.restore_agent(&req).await?;
+
+        agent.pid = handle.pid;
+        agent.proc_start_time = handle.proc_start_time;
+        agent.kitty_socket = handle.kitty_socket;
+        agent.kitty_window_id = handle.kitty_window_id;
+        if handle.session_id.is_some() {
+            agent.session_id = handle.session_id;
+        }
+        if handle.transcript_path.is_some() {
+            agent.transcript_path = handle.transcript_path;
+        }
+        agent.status = if effective_resume_turn {
+            AgentStatus::Running
+        } else {
+            AgentStatus::Idle
+        };
+        agent.previous_status = None;
+        agent.pending_question = None;
+        agent.needs_from_user = None;
+        agent.updated_at = Utc::now().to_rfc3339();
+
+        self.store.upsert_agent(&agent)?;
+        crate::events::sync_attention_for_agent_status(&self.store, &agent)?;
+
+        if params.focus {
+            self.store.set_focus(Some(&agent.id))?;
+            self.backend.present_agent(&agent).await?;
+        }
+
+        self.notify_changed();
+        Ok(agent)
+    }
+
+    /// Restores all currently `Interrupted` Agents without shifting Focus.
+    /// Individual failures are collected without aborting valid Agents.
+    pub async fn restore_all_interrupted(
+        &self,
+        resume_turn: Option<bool>,
+        prompt: Option<&str>,
+    ) -> Result<BatchRestoreResult, DaemonError> {
+        let stopped = self.list_stopped_agents()?;
+        let mut result = BatchRestoreResult::default();
+        for agent in stopped {
+            let params = RestoreAgentParams {
+                agent: Some(agent.id.clone()),
+                resume_turn,
+                prompt: prompt.map(str::to_string),
+                focus: false,
+            };
+            match self.restore_agent(params).await {
+                Ok(restored) => result.restored.push(restored),
+                Err(err) => result.failed.push(RestoreFailureInfo {
+                    agent_id: agent.id,
+                    name: agent.name,
+                    error: err.to_string(),
+                }),
+            }
+        }
+        Ok(result)
     }
 }

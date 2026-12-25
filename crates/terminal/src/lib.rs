@@ -19,8 +19,9 @@ pub use adapters::{
     dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
-    KittyAgentBackend, SpawnAgentRequest, SpawnedAgentHandle, TuiWindowTarget, AgentBackend,
-    AgentContext, AgentLivenessReport, resolve_transcript_path,
+    DEFAULT_RESTORE_PROMPT, KittyAgentBackend, RestoreAgentRequest, SpawnAgentRequest,
+    SpawnedAgentHandle, TuiWindowTarget, AgentBackend, AgentContext, AgentLivenessReport,
+    resolve_transcript_path,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,

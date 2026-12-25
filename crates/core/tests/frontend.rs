@@ -48,6 +48,9 @@ impl RuntimeFrontend for FakeFrontend {
                     response: CtlResponse::Ok {
                         message: Some("toggled".into()),
                         status: Some(snap.status.clone()),
+                        stopped_agents: None,
+                        restored_agents: None,
+                        failed_restores: None,
                     },
                 })
             }
@@ -198,6 +201,9 @@ fn frontend_types_roundtrip_json() {
             response: CtlResponse::Ok {
                 message: Some("ok".into()),
                 status: None,
+                stopped_agents: None,
+                restored_agents: None,
+                failed_restores: None,
             },
         },
         FrontendOutcome::AgentSpawned {

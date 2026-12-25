@@ -37,6 +37,9 @@ pub enum AgentContext {
     },
 }
 
+/// Short neutral prompt submitted when restoring an interrupted `agy` turn without an explicit prompt.
+pub const DEFAULT_RESTORE_PROMPT: &str = "Continue where you left off.";
+
 /// Request payload for spawning a new Agent through a `AgentBackend`.
 #[derive(Debug, Clone)]
 pub struct SpawnAgentRequest {
@@ -44,6 +47,18 @@ pub struct SpawnAgentRequest {
     pub cwd: PathBuf,
     pub name: Option<String>,
     pub model: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Request payload for restoring an interrupted Agent through an `AgentBackend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreAgentRequest {
+    pub cli: AgentCli,
+    pub cwd: PathBuf,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub resume_turn: bool,
     pub prompt: Option<String>,
 }
 
@@ -119,6 +134,11 @@ pub trait AgentBackend: Send + Sync {
     async fn spawn_agent(
         &self,
         request: &SpawnAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError>;
+
+    async fn restore_agent(
+        &self,
+        request: &RestoreAgentRequest,
     ) -> Result<SpawnedAgentHandle, TransportError>;
 
     async fn dispatch(
@@ -300,6 +320,59 @@ fn build_agent_command(
     }
 }
 
+fn build_restore_command(request: &RestoreAgentRequest, hypersession_bin: &str) -> Vec<String> {
+    let Some(session_id) = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return build_agent_command(
+            request.cli,
+            request.model.as_deref(),
+            request.prompt.as_deref(),
+            hypersession_bin,
+        );
+    };
+
+    match request.cli {
+        AgentCli::Omp => {
+            let flag = if request.resume_turn {
+                "--restore"
+            } else {
+                "--resume"
+            };
+            vec!["omp".to_string(), flag.to_string(), session_id.to_string()]
+        }
+        AgentCli::Agy => {
+            let mut inner = vec![
+                "agy".to_string(),
+                "--conversation".to_string(),
+                session_id.to_string(),
+            ];
+            if request.resume_turn {
+                let prompt = request
+                    .prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_RESTORE_PROMPT);
+                inner.push("--prompt-interactive".to_string());
+                inner.push(prompt.to_string());
+            }
+            let mut wrapped = vec![
+                hypersession_bin.to_string(),
+                "run-agent".to_string(),
+                "--cli".to_string(),
+                "agy".to_string(),
+                "--".to_string(),
+            ];
+            wrapped.extend(inner);
+            wrapped
+        }
+    }
+}
+
 /// Resolves the JSONL transcript file path for an `agy` or `omp` Agent if it exists.
 pub fn resolve_transcript_path(agent: &Agent) -> Option<PathBuf> {
     if let Some(path) = &agent.transcript_path
@@ -403,6 +476,77 @@ impl KittyAgentBackend {
     fn agy_dispatch_config(&self) -> AgyDispatchConfig {
         AgyDispatchConfig::load_from_settings_path(self.agy_settings_path.as_deref())
     }
+
+    async fn launch_agent_in_kitty(
+        &self,
+        cli: AgentCli,
+        cwd: &Path,
+        name: Option<&str>,
+        cmd: &[String],
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        if cli == AgentCli::Agy
+            && let Some(settings_path) = &self.agy_settings_path
+        {
+            match ensure_agy_workspace_trusted(settings_path, cwd) {
+                Ok(true) => {
+                    debug!(
+                        cwd = %cwd.display(),
+                        settings = %settings_path.display(),
+                        "added workspace to agy trustedWorkspaces"
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(
+                        %err,
+                        cwd = %cwd.display(),
+                        settings = %settings_path.display(),
+                        "failed to auto-trust workspace in agy settings.json"
+                    );
+                }
+            }
+        }
+
+        let sockets = self.transport.discover_sockets().await?;
+        let socket = sockets.into_iter().next().ok_or_else(|| {
+            TransportError::SocketUnavailable("no kitty socket found".to_string())
+        })?;
+
+        let window_id = self.transport.launch_tab(&socket, cwd, name, cmd).await?;
+
+        // Best-effort lookup of the spawned foreground process PID from Kitty.
+        let pid = self
+            .transport
+            .list_windows(&socket)
+            .await
+            .ok()
+            .and_then(|wins| {
+                wins.into_iter()
+                    .find(|w| w.window_id == window_id)
+                    .map(|w| {
+                        w.foreground_processes
+                            .iter()
+                            .find(|fp| {
+                                fp.cmdline
+                                    .first()
+                                    .and_then(|c| Path::new(c).file_name())
+                                    .is_some_and(|n| n.to_string_lossy() == cli.as_str())
+                            })
+                            .map(|fp| fp.pid)
+                            .unwrap_or(w.pid)
+                    })
+            })
+            .unwrap_or(0);
+
+        Ok(SpawnedAgentHandle {
+            pid,
+            proc_start_time: None,
+            kitty_socket: Some(socket),
+            kitty_window_id: Some(window_id),
+            session_id: None,
+            transcript_path: None,
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -501,77 +645,31 @@ impl AgentBackend for KittyAgentBackend {
         &self,
         request: &SpawnAgentRequest,
     ) -> Result<SpawnedAgentHandle, TransportError> {
-        if request.cli == AgentCli::Agy
-            && let Some(settings_path) = &self.agy_settings_path
-        {
-            match ensure_agy_workspace_trusted(settings_path, &request.cwd) {
-                Ok(true) => {
-                    debug!(
-                        cwd = %request.cwd.display(),
-                        settings = %settings_path.display(),
-                        "added workspace to agy trustedWorkspaces"
-                    );
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    warn!(
-                        %err,
-                        cwd = %request.cwd.display(),
-                        settings = %settings_path.display(),
-                        "failed to auto-trust workspace in agy settings.json"
-                    );
-                }
-            }
-        }
-
-        let sockets = self.transport.discover_sockets().await?;
-        let socket = sockets.into_iter().next().ok_or_else(|| {
-            TransportError::SocketUnavailable("no kitty socket found".to_string())
-        })?;
-
         let cmd = build_agent_command(
             request.cli,
             request.model.as_deref(),
             request.prompt.as_deref(),
             &self.hypersession_bin,
         );
-        let window_id = self
-            .transport
-            .launch_tab(&socket, &request.cwd, request.name.as_deref(), &cmd)
-            .await?;
-
-        // Best-effort lookup of the spawned foreground process PID from Kitty.
-        let pid = self
-            .transport
-            .list_windows(&socket)
+        self.launch_agent_in_kitty(request.cli, &request.cwd, request.name.as_deref(), &cmd)
             .await
-            .ok()
-            .and_then(|wins| {
-                wins.into_iter()
-                    .find(|w| w.window_id == window_id)
-                    .map(|w| {
-                        w.foreground_processes
-                            .iter()
-                            .find(|fp| {
-                                fp.cmdline
-                                    .first()
-                                    .and_then(|c| Path::new(c).file_name())
-                                    .is_some_and(|n| n.to_string_lossy() == request.cli.as_str())
-                            })
-                            .map(|fp| fp.pid)
-                            .unwrap_or(w.pid)
-                    })
-            })
-            .unwrap_or(0);
+    }
 
-        Ok(SpawnedAgentHandle {
-            pid,
-            proc_start_time: None,
-            kitty_socket: Some(socket),
-            kitty_window_id: Some(window_id),
-            session_id: None,
-            transcript_path: None,
-        })
+    async fn restore_agent(
+        &self,
+        request: &RestoreAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        let cmd = build_restore_command(request, &self.hypersession_bin);
+        let mut handle = self
+            .launch_agent_in_kitty(request.cli, &request.cwd, request.name.as_deref(), &cmd)
+            .await?;
+        handle.session_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok(handle)
     }
 
     async fn dispatch(
