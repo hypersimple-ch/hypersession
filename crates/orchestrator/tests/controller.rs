@@ -513,3 +513,105 @@ async fn controller_tui_focus_lost_clears_previous_focus_target() {
         FocusTuiOutcome::TuiAlreadyFocused
     );
 }
+
+#[tokio::test]
+async fn controller_dispatches_all_async_ctl_request_variants() {
+    use hypersession_core::{AgentEvent, CtlResponse, TurnSource};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let existing_repo = tmp.path().join("repo-ctl");
+    std::fs::create_dir_all(&existing_repo).unwrap();
+
+    let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(fake_backend::FakeAgentBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &config,
+        store.clone(),
+        backend,
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime, registry);
+
+    let mut interrupted = sample_agent("w-stop", "Stopped");
+    interrupted.repo_path = existing_repo;
+    interrupted.status = AgentStatus::Interrupted;
+    interrupted.previous_status = Some(AgentStatus::Idle);
+    store.upsert_agent(&interrupted).unwrap();
+
+    // 1. FocusTui reaches the async handler (returns headless error, not sync-reject error).
+    let focus_err = controller
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::FocusTui,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        focus_err.message.contains("headless"),
+        "expected headless error from unified execute_ctl, got: {}",
+        focus_err.message
+    );
+
+    // 2. ListStopped returns the interrupted agent.
+    let FrontendOutcome::Ctl {
+        response: CtlResponse::Ok {
+            stopped_agents: Some(stopped),
+            ..
+        },
+    } = controller
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::ListStopped,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Ok with stopped_agents");
+    };
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].id, "w-stop");
+
+    // 3. Restore restores the interrupted agent cleanly.
+    let FrontendOutcome::Ctl {
+        response: CtlResponse::Ok {
+            restored_agents: Some(restored),
+            ..
+        },
+    } = controller
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::Restore {
+                agent: Some("w-stop".into()),
+                all: false,
+                resume_turn: Some(false),
+                prompt: None,
+                focus: Some(false),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Ok with restored_agents");
+    };
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "w-stop");
+    assert_eq!(restored[0].status, AgentStatus::Idle);
+
+    // 4. AgentEvent is processed asynchronously via process_agent_event.
+    let FrontendOutcome::Ctl {
+        response: CtlResponse::Ok { message, .. },
+    } = controller
+        .execute(FrontendCommand::Ctl {
+            request: CtlRequest::AgentEvent {
+                event: AgentEvent::TurnStarted {
+                    cli: AgentCli::Omp,
+                    pid: 99999,
+                    source: Some(TurnSource::Keyboard),
+                },
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Ok for AgentEvent");
+    };
+    assert_eq!(message.as_deref(), Some("agent_event_processed"));
+}
