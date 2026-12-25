@@ -20,8 +20,9 @@ use hypersession_core::{
     VoiceProvider, VoiceState, Agent, AgentStatus,
 };
 use hypersession_terminal::{
-    DiscoveredAgent, DiscoveryPaths, GitError, KittyOmpTransport, KittyAgentBackend,
-    TerminalTransport, TransportError, TuiWindowTarget, AgentBackend, resolve_git_metadata,
+    DiscoveredAgent, DiscoveryPaths, FocusTuiOutcome, GitError, KittyOmpTransport,
+    KittyAgentBackend, TerminalTransport, TransportError, TuiFocusController, TuiWindowTarget,
+    AgentBackend, resolve_git_metadata,
 };
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -120,6 +121,7 @@ pub struct DaemonRuntime {
     event_tx: broadcast::Sender<RuntimeEvent>,
     state: Mutex<RuntimeState>,
     tui_window: Mutex<Option<TuiWindowTarget>>,
+    tui_focus: Mutex<Option<Arc<TuiFocusController>>>,
     shortcut_sync: Mutex<Option<ShortcutSyncHook>>,
     revision_tx: watch::Sender<u64>,
     summarizer_forwarder: Option<JoinHandle<()>>,
@@ -181,6 +183,7 @@ impl DaemonRuntime {
                 streaming_messages: Vec::new(),
             }),
             tui_window: Mutex::new(None),
+            tui_focus: Mutex::new(None),
             shortcut_sync: Mutex::new(None),
             revision_tx,
             summarizer_forwarder,
@@ -217,6 +220,11 @@ impl DaemonRuntime {
         *self.tui_window.lock().expect("tui_window mutex poisoned") = target;
     }
 
+    /// Registers the desktop TUI focus controller (or `None` in `--headless` mode).
+    pub fn set_tui_focus_controller(&self, controller: Option<Arc<TuiFocusController>>) {
+        *self.tui_focus.lock().expect("tui_focus mutex poisoned") = controller;
+    }
+
     /// Registers a callback invoked when `tui_focus_shortcut` changes in Settings.
     pub fn set_shortcut_sync(&self, hook: ShortcutSyncHook) {
         *self
@@ -240,9 +248,7 @@ impl DaemonRuntime {
 
     /// Refocuses the Kitty tab/window hosting the Hypersession TUI, or toggles back
     /// to the remembered previous window when already focused on the TUI.
-    pub async fn focus_tui(
-        &self,
-    ) -> Result<hypersession_terminal::FocusTuiOutcome, DaemonError> {
+    pub async fn focus_tui(&self) -> Result<FocusTuiOutcome, DaemonError> {
         let target = self
             .tui_window
             .lock()
@@ -253,13 +259,31 @@ impl DaemonRuntime {
                     "hypersession is running in headless mode (no TUI window)".to_string(),
                 )
             })?;
-        let outcome = self.backend.focus_tui(&target, std::process::id()).await?;
+        let controller = self
+            .tui_focus
+            .lock()
+            .expect("tui_focus mutex poisoned")
+            .clone()
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(
+                    "hypersession is running in headless mode (no TUI focus controller)"
+                        .to_string(),
+                )
+            })?;
+        let outcome = controller.focus_tui(&target, std::process::id()).await?;
         Ok(outcome)
     }
 
     /// Clears any remembered previous `focus-tui` target (for example when the TUI loses focus).
     pub fn clear_previous_focus_target(&self) {
-        self.backend.clear_previous_focus_target();
+        let controller = self
+            .tui_focus
+            .lock()
+            .expect("tui_focus mutex poisoned")
+            .clone();
+        if let Some(controller) = controller {
+            controller.clear_previous_focus_target();
+        }
     }
 
     pub fn summarizer(&self) -> &TurnSummarizer {

@@ -12,6 +12,7 @@ pub mod run_agent;
 pub mod skills;
 pub mod transcripts;
 pub mod transport;
+pub mod tui_focus;
 
 pub use adapters::{
     AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
@@ -21,8 +22,8 @@ pub use adapters::{
     dispatch_slash_command, list_omp_models,
 };
 pub use backend::{
-    DEFAULT_RESTORE_PROMPT, FocusTuiOutcome, KittyAgentBackend, RestoreAgentRequest,
-    SpawnAgentRequest, SpawnedAgentHandle, TuiWindowTarget, AgentBackend, AgentContext,
+    DEFAULT_RESTORE_PROMPT, KittyAgentBackend, RestoreAgentRequest,
+    SpawnAgentRequest, SpawnedAgentHandle, AgentBackend, AgentContext,
     AgentLivenessReport, resolve_transcript_path,
 };
 pub use compositor::{
@@ -90,3 +91,4 @@ pub use transport::{
     KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,
     TransportError,
 };
+pub use tui_focus::{FocusTuiOutcome, TuiFocusController, TuiWindowTarget};

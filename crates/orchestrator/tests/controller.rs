@@ -484,15 +484,16 @@ async fn controller_tui_focus_lost_clears_previous_focus_target() {
     };
     let config = AppConfig::from_map(&std::collections::HashMap::new()).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let backend = Arc::new(
-        KittyAgentBackend::new(transport, paths).with_hyprland_raise(false),
-    );
+    let backend = Arc::new(KittyAgentBackend::new(transport.clone(), paths));
     let runtime = Arc::new(DaemonRuntime::with_backend(&config, store, backend));
     runtime.set_tui_window(Some(TuiWindowTarget {
         kitty_socket: Some(kitty_sock),
         kitty_window_id: Some(10),
         kitty_pid: Some(4242),
     }));
+    runtime.set_tui_focus_controller(Some(Arc::new(
+        hypersession_terminal::TuiFocusController::new(transport).with_hyprland_raise(false),
+    )));
     let registry = Arc::new(builtin_tool_registry(runtime.clone()));
     let controller = OrchestratorController::new(runtime.clone(), registry);
 
