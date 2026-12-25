@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod backend;
 pub mod browser;
+pub mod chrome_bridge;
 pub mod compositor;
 pub mod discovery;
 pub mod git;
@@ -31,7 +32,13 @@ pub use backend::{
     AgentBackend, AgentContext, AgentLivenessReport, DEFAULT_RESTORE_PROMPT, KittyAgentBackend,
     RestoreAgentRequest, SpawnAgentRequest, SpawnedAgentHandle, resolve_transcript_path,
 };
-pub use browser::{ChromeBrowserBackend, resolve_chrome_binary, shell_single_quote};
+pub use browser::{
+    ChromeBridgeHandle, ChromeBrowserBackend, resolve_chrome_binary, shell_single_quote,
+};
+pub use chrome_bridge::{
+    BridgeAction, BridgeRequest, BridgeResponse, DEFAULT_BRIDGE_REQUEST_TIMEOUT,
+    MAX_NATIVE_MESSAGE_BYTES, read_native_message, run_chrome_host_bridge, write_native_message,
+};
 pub use compositor::{
     ActiveWindow, ActiveWorkspace, CompositorClient, CompositorControl, CompositorError,
     HyprlandCompositor, check_dispatch_response, normalize_special_workspace,
