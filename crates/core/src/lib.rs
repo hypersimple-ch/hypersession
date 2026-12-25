@@ -22,8 +22,8 @@ pub use browser::{
 };
 pub use config::{
     AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
-    default_db_path, default_socket_path, expand_tilde, legacy_dotenv_paths, log_path_for_db,
-    parse_shortcut,
+    default_chrome_socket_path, default_db_path, default_socket_path, expand_tilde,
+    legacy_dotenv_paths, log_path_for_db, parse_shortcut,
 };
 pub use frontend::{
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,

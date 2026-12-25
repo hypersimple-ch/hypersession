@@ -193,6 +193,8 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
     let cfg = AppConfig {
         db_path: db_path.clone(),
         socket_path: sock_path.clone(),
+        chrome_bin: None,
+        chrome_socket_path: dir.path().join("hypersession-chrome.sock"),
         voice_provider: VoiceProvider::Gemini,
         voice_speed: 1.35,
         voice_idle_sleep_ms: 45_000,
