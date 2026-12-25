@@ -335,8 +335,8 @@ fn make_cfg(
         speed: 1.2,
         thinking_level: Some("low".into()),
         custom_vocabulary: Vec::new(),
-        compression_trigger_tokens: 12_000,
-        compression_target_tokens: 6_000,
+        compression_trigger_tokens: 24_000,
+        compression_target_tokens: 12_000,
         openai_direct_bearer: direct_bearer,
     }
 }
@@ -688,11 +688,11 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     );
     assert_eq!(
         msgs[0]["setup"]["contextWindowCompression"]["triggerTokens"],
-        12_000
+        24_000
     );
     assert_eq!(
         msgs[0]["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
-        6_000
+        12_000
     );
     assert!(
         msgs[0]["setup"].get("sessionResumption").is_none(),
@@ -1126,7 +1126,7 @@ async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_eve
         session.next_event().await.unwrap(),
         Some(ModelEvent::UsageUpdated {
             used_tokens: 600,
-            limit_tokens: Some(12_000),
+            limit_tokens: Some(128_000),
             prompt_tokens: 500,
             response_tokens: 100,
             total_tokens: 600,
@@ -1135,11 +1135,165 @@ async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_eve
     assert_eq!(
         session.next_event().await.unwrap(),
         Some(ModelEvent::UsageUpdated {
-            used_tokens: 775,
-            limit_tokens: Some(12_000),
+            used_tokens: 750,
+            limit_tokens: Some(128_000),
             prompt_tokens: 600,
             response_tokens: 150,
             total_tokens: 775,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Gemini,
+            response_id: None,
+        })
+    );
+
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Gemini,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn gemini_usage_suppresses_tool_response_prompt_spike_while_preserving_steady_updates() {
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    let model = GeminiLiveModel::new(cfg);
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Spike filter test.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Gemini,
+            resumed: false,
+        })
+    );
+
+    // 1. Normal turn usageMetadata establishes steady baseline.
+    server.push_event(json!({
+        "usageMetadata": {
+            "promptTokenCount": 2500,
+            "responseTokenCount": 50,
+            "thoughtsTokenCount": 30,
+            "totalTokenCount": 2580
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 2550,
+            limit_tokens: Some(128_000),
+            prompt_tokens: 2500,
+            response_tokens: 50,
+            total_tokens: 2580,
+        })
+    );
+
+    // 2. Model requests a tool call; client sends toolResponse.
+    server.push_event(json!({
+        "toolCall": {
+            "functionCalls": [{
+                "id": "call_1",
+                "name": "create_agent",
+                "args": {}
+            }]
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::ToolCallRequested {
+            call_id: "call_1".into(),
+            name: "create_agent".into(),
+            arguments: json!({}),
+        })
+    );
+    session
+        .send_tool_output("call_1", "create_agent", &json!({ "ok": true }))
+        .await
+        .unwrap();
+
+    // 3. Delayed normal usageMetadata from the toolCall turn (no turnComplete) is preserved.
+    server.push_event(json!({
+        "usageMetadata": {
+            "promptTokenCount": 2900,
+            "responseTokenCount": 80,
+            "thoughtsTokenCount": 2400,
+            "totalTokenCount": 5380
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 2980,
+            limit_tokens: Some(128_000),
+            prompt_tokens: 2900,
+            response_tokens: 80,
+            total_tokens: 5380,
+        })
+    );
+
+    // 4. Inflated toolResponse turn usageMetadata is suppressed before TurnBoundary.
+    server.push_event(json!({
+        "serverContent": {
+            "turnComplete": true,
+            "interactionStatus": "IDLE"
+        },
+        "usageMetadata": {
+            "promptTokenCount": 17000,
+            "responseTokenCount": 100,
+            "thoughtsTokenCount": 2800,
+            "totalTokenCount": 19900
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Gemini,
+            response_id: None,
+        })
+    );
+
+    // 5. Subsequent normal turn resumes reporting steady context usage.
+    server.push_event(json!({
+        "serverContent": {
+            "turnComplete": true,
+            "interactionStatus": "IDLE"
+        },
+        "usageMetadata": {
+            "promptTokenCount": 3400,
+            "responseTokenCount": 60,
+            "totalTokenCount": 3460
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 3460,
+            limit_tokens: Some(128_000),
+            prompt_tokens: 3400,
+            response_tokens: 60,
+            total_tokens: 3460,
         })
     );
     assert_eq!(

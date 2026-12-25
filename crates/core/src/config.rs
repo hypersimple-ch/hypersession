@@ -18,8 +18,8 @@ pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
 pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
 pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "low";
-pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 12_000;
-pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 6_000;
+pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 24_000;
+pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 12_000;
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const DEFAULT_SUMMARIZER_API_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";

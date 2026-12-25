@@ -125,8 +125,8 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.default_agent_cli, AgentCli::Omp);
     assert_eq!(cfg.default_agent_model, None);
     assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
-    assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
-    assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
+    assert_eq!(cfg.gemini_compression_trigger_tokens, 24_000);
+    assert_eq!(cfg.gemini_compression_target_tokens, 12_000);
 
     let expected_fallback = PathBuf::from(format!(
         "/tmp/hypersession-{}.sock",
