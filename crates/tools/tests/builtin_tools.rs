@@ -1471,3 +1471,244 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
     assert_eq!(rb["delivery"]["answered_count"], 2);
     assert_eq!(rb["delivery"]["remaining_count"], 0);
 }
+
+#[tokio::test]
+async fn single_agent_tools_auto_focus_and_present_explicit_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tools-autofocus.db");
+    let sock = dir.path().join("tools-autofocus.sock");
+    let repo = dir.path().join("repo-autofocus");
+    init_git_repo(&repo);
+
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::with_defaults());
+    *backend.skills.lock().unwrap() = vec![SkillEntry {
+        name: "code-review".into(),
+        slash_command: "/code-review".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: repo.join("SKILL.md"),
+    }];
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = builtin_tool_registry(runtime.clone());
+
+    let alpha = Agent {
+        id: "agent-alpha".into(),
+        name: "Alpha".into(),
+        cli: AgentCli::Omp,
+        pid: 6101,
+        proc_start_time: Some(100),
+        kitty_socket: Some("unix:/tmp/fake-kitty".into()),
+        kitty_window_id: Some(11),
+        adopted: false,
+        session_id: Some("sess-alpha".into()),
+        session_name: None,
+        transcript_path: None,
+        repo_path: repo.clone(),
+        worktree_path: Some(repo.clone()),
+        branch_name: Some("main".into()),
+        model: Some("anthropic/claude-sonnet-live".into()),
+        status: AgentStatus::Completed,
+        last_summary: Some("Alpha done".into()),
+        needs_from_user: None,
+        pending_question: None,
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: "2026-12-25T10:00:00Z".into(),
+        updated_at: "2026-12-25T10:00:00Z".into(),
+    };
+    let mut beta = alpha.clone();
+    beta.id = "agent-beta".into();
+    beta.name = "Beta".into();
+    beta.pid = 6102;
+    beta.kitty_window_id = Some(12);
+    beta.session_id = Some("sess-beta".into());
+    beta.last_summary = Some("Beta done".into());
+
+    store.upsert_agent(&alpha).unwrap();
+    store.upsert_agent(&beta).unwrap();
+    for (id, agent_id, name, summary) in [
+        ("att-alpha", "agent-alpha", "Alpha", "Alpha done"),
+        ("att-beta", "agent-beta", "Beta", "Beta done"),
+    ] {
+        store
+            .upsert_attention(&AttentionItem {
+                id: id.into(),
+                agent_id: agent_id.into(),
+                agent_name: name.into(),
+                reason: AttentionReason::Completed,
+                summary: summary.into(),
+                needs_from_user: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            })
+            .unwrap();
+    }
+    store.set_focus(Some("agent-alpha")).unwrap();
+
+    // 1. read_agent_context targeting Beta shifts Focus + presents Beta, keeps Beta queued.
+    let res = registry
+        .execute(
+            "read_agent_context",
+            json!({ "agent": "Beta" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-beta".to_string()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-beta")
+    );
+
+    // Targeting current Focus (explicitly or omitted) does not call present_agent again.
+    let res = registry
+        .execute(
+            "read_agent_context",
+            json!({ "agent": "Beta" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    let res = registry
+        .execute("read_agent_context", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-beta".to_string()]
+    );
+
+    // 2. cancel_agent targeting Alpha shifts Focus + presents Alpha, keeps Alpha queued.
+    backend.presented.lock().unwrap().clear();
+    let res = registry
+        .execute(
+            "cancel_agent",
+            json!({ "agent": "Alpha" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-alpha".to_string()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-alpha")
+    );
+
+    // 3. control_agent_cli targeting Beta shifts Focus + presents Beta, keeps Beta queued.
+    backend.presented.lock().unwrap().clear();
+    let res = registry
+        .execute(
+            "control_agent_cli",
+            json!({ "agent": "Beta", "action": "compact" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-beta".to_string()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-beta")
+    );
+
+    // 4. reset_agent_branch targeting Alpha shifts Focus + presents Alpha once, keeps Alpha queued.
+    backend.presented.lock().unwrap().clear();
+    let res = registry
+        .execute(
+            "reset_agent_branch",
+            json!({ "agent": "Alpha", "baseBranch": "main", "branchName": "agent/alpha-reset" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-alpha".to_string()]
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-alpha")
+    );
+
+    // 5. dispatch_to_agent targeting Beta shifts Focus + presents Beta, removes Beta from queue (now Running).
+    backend.presented.lock().unwrap().clear();
+    let res = registry
+        .execute(
+            "dispatch_to_agent",
+            json!({ "agent": "Beta", "message": "Check tests" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-beta"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-beta".to_string()]
+    );
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-beta")
+    );
+
+    // 6. call_skill targeting Alpha shifts Focus + presents Alpha, removes Alpha from queue (now Running).
+    backend.presented.lock().unwrap().clear();
+    let res = registry
+        .execute(
+            "call_skill",
+            json!({ "agent": "Alpha", "skill": "code-review" }),
+            ToolContext::default(),
+        )
+        .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("agent-alpha"));
+    assert_eq!(
+        *backend.presented.lock().unwrap(),
+        vec!["agent-alpha".to_string()]
+    );
+    assert!(
+        !store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .any(|i| i.agent_id == "agent-alpha")
+    );
+}

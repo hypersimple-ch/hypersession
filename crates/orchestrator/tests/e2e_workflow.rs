@@ -683,7 +683,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
     })
     .await;
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-two"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert!(
         agent_backend
             .presented_agent_ids

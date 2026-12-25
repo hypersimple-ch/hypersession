@@ -534,6 +534,7 @@ impl DaemonRuntime {
         force: bool,
     ) -> Result<Agent, DaemonError> {
         let mut agent = self.resolve_target_agent(agent_id)?;
+        self.auto_focus_if_explicit(agent_id, &agent).await?;
         let target_path = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
         let branch = branch_name
             .map(str::trim)
