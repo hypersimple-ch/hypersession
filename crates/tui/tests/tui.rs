@@ -142,6 +142,7 @@ fn base_status(provider: VoiceProvider) -> DaemonStatus {
         focused_worker_id: None,
         worker_count: 0,
         attention_count: 0,
+        context_usage: None,
     }
 }
 
@@ -1127,5 +1128,68 @@ fn settings_model_field_cycles_orchestrator_presets_with_arrows() {
     assert_eq!(
         state.config.default_worker_model.as_deref(),
         Some("gemini-pro-orchestrator-neon")
+    );
+}
+
+#[test]
+fn tui_renders_context_window_meter_and_percentage() {
+    use hypersession_core::ContextUsage;
+    use hypersession_tui::format_tokens;
+
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(850), "850");
+    assert_eq!(format_tokens(1_250), "1.2k");
+    assert_eq!(format_tokens(12_000), "12k");
+    assert_eq!(format_tokens(128_000), "128k");
+    assert_eq!(format_tokens(1_500_000), "1.5M");
+
+    // Empty / unavailable usage.
+    let mut snap = empty_snapshot(VoiceProvider::Gemini);
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot(frame, &snap))
+        .unwrap();
+    let empty_text = buffer_text(&terminal);
+    assert!(
+        empty_text.contains("CTX") && empty_text.contains("—%"),
+        "expected empty CTX meter:\n{empty_text}"
+    );
+
+    // Usage with limit and percentage.
+    snap.status.context_usage = Some(ContextUsage {
+        used_tokens: 6_000,
+        limit_tokens: Some(12_000),
+        prompt_tokens: 5_200,
+        response_tokens: 800,
+        total_tokens: 6_000,
+    });
+    terminal
+        .draw(|frame| render_snapshot(frame, &snap))
+        .unwrap();
+    let with_limit = buffer_text(&terminal);
+    assert!(
+        with_limit.contains("6.0k / 12k") && with_limit.contains("(50%)"),
+        "expected CTX usage and percentage:\n{with_limit}"
+    );
+    assert!(
+        with_limit.contains("in:5.2k out:800"),
+        "expected token breakdown:\n{with_limit}"
+    );
+
+    // Usage without limit.
+    snap.status.context_usage = Some(ContextUsage {
+        used_tokens: 3_400,
+        limit_tokens: None,
+        prompt_tokens: 3_000,
+        response_tokens: 400,
+        total_tokens: 3_400,
+    });
+    terminal
+        .draw(|frame| render_snapshot(frame, &snap))
+        .unwrap();
+    let without_limit = buffer_text(&terminal);
+    assert!(
+        without_limit.contains("3.4k tokens") && without_limit.contains("(—%)"),
+        "expected CTX without limit:\n{without_limit}"
     );
 }

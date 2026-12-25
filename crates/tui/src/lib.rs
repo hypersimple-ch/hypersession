@@ -15,7 +15,7 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use hypersession_core::{
-    AttentionReason, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
+    AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
     OrchestratorRole, RuntimeFrontend, VoiceState, WorkerCli, WorkerStatus,
 };
 use ratatui::backend::CrosstermBackend;
@@ -429,7 +429,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                     let rows = terminal
                                         .size()
                                         .map(|s| {
-                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                            ((s.height.saturating_sub(5) as usize * 66) / 100)
                                                 .saturating_sub(2)
                                                 .max(4)
                                         })
@@ -442,7 +442,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                     let rows = terminal
                                         .size()
                                         .map(|s| {
-                                            ((s.height.saturating_sub(4) as usize * 66) / 100)
+                                            ((s.height.saturating_sub(5) as usize * 66) / 100)
                                                 .saturating_sub(2)
                                                 .max(4)
                                         })
@@ -499,6 +499,7 @@ pub fn render_snapshot_with_state(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Percentage(34),
             Constraint::Percentage(66),
             Constraint::Length(1),
@@ -506,6 +507,7 @@ pub fn render_snapshot_with_state(
         .split(frame.area());
 
     render_status_bar(frame, chunks[0], snapshot);
+    render_context_window_bar(frame, chunks[1], snapshot.status.context_usage.as_ref());
 
     if let Some(settings) = &state.settings {
         let body = Layout::default()
@@ -515,26 +517,135 @@ pub fn render_snapshot_with_state(
                 chunks[1].x,
                 chunks[1].y,
                 chunks[1].width,
-                chunks[1].height.saturating_add(chunks[2].height),
+                chunks[1]
+                    .height
+                    .saturating_add(chunks[2].height)
+                    .saturating_add(chunks[3].height),
             ));
         render_settings_screen(frame, body[0], settings);
-        render_footer(frame, chunks[3], state);
+        render_footer(frame, chunks[4], state);
         return;
     }
 
     let middle = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(chunks[1]);
+        .split(chunks[2]);
 
     render_workers_pane(frame, middle[0], snapshot, state);
     render_attention_pane(frame, middle[1], snapshot);
-    render_orchestrator_pane(frame, chunks[2], snapshot, state);
-    render_footer(frame, chunks[3], state);
+    render_orchestrator_pane(frame, chunks[3], snapshot, state);
+    render_footer(frame, chunks[4], state);
 
     if let Some(form) = &state.spawn_form {
         render_spawn_modal(frame, form);
     }
+}
+
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn context_usage_color(pct: f64) -> Color {
+    if pct >= 85.0 {
+        Color::Red
+    } else if pct >= 60.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn context_progress_bar(pct: f64, width: usize) -> (String, String) {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+    ("█".repeat(filled), "░".repeat(empty))
+}
+
+fn render_context_window_bar(frame: &mut Frame<'_>, area: Rect, usage: Option<&ContextUsage>) {
+    let bar_width: usize = if area.width >= 90 { 24 } else if area.width >= 60 { 16 } else { 10 };
+
+    let line = match usage {
+        Some(ctx) => {
+            let used_str = format_tokens(ctx.used_tokens);
+            let mut spans = vec![Span::styled(
+                " CTX ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )];
+
+            if let (Some(limit), Some(pct)) = (ctx.limit_tokens, ctx.usage_percent()) {
+                let color = context_usage_color(pct);
+                let (filled, empty) = context_progress_bar(pct, bar_width);
+                let limit_str = format_tokens(limit);
+                spans.push(Span::styled("[", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(filled, Style::default().fg(color)));
+                spans.push(Span::styled(empty, Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled("] ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(
+                    format!("{used_str} / {limit_str}"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!(" ({pct:.0}%)"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    format!("{used_str} tokens"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" (—%)", Style::default().fg(Color::DarkGray)));
+            }
+
+            if area.width >= 72 && (ctx.prompt_tokens > 0 || ctx.response_tokens > 0) {
+                spans.push(Span::styled(
+                    format!(
+                        "  in:{} out:{}",
+                        format_tokens(ctx.prompt_tokens),
+                        format_tokens(ctx.response_tokens)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            Line::from(spans)
+        }
+        None => {
+            let (_, empty) = context_progress_bar(0.0, bar_width);
+            Line::from(vec![
+                Span::styled(
+                    " CTX ",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("[{empty}] "), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "Context window: — (—%)",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ])
+        }
+    };
+
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -893,7 +1004,32 @@ fn render_workers_pane(
             .collect()
     };
 
+    let running_count = snapshot
+        .workers
+        .iter()
+        .filter(|w| w.status == WorkerStatus::Running)
+        .count();
     let title = format!(" Workers ({}) ", snapshot.workers.len());
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+    if running_count > 0 {
+        block = block.title(
+            Line::from(Span::styled(
+                format!(" ● {running_count} running "),
+                Style::default().fg(Color::Green),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     let list = List::new(items)
         .highlight_symbol("▸ ")
         .highlight_style(
@@ -901,19 +1037,7 @@ fn render_workers_pane(
                 .bg(Color::Indexed(236))
                 .add_modifier(Modifier::BOLD),
         )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .padding(Padding::horizontal(1))
-                .title(Span::styled(
-                    title,
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        );
+        .block(block);
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
@@ -1144,7 +1268,7 @@ fn render_orchestrator_pane(
         )
     } else {
         Span::styled(
-            " ↑ SCROLLED ",
+            format!(" ↑ SCROLLED {}/{} ", scroll_y.saturating_add(1), max_scroll.saturating_add(1)),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),

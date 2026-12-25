@@ -331,6 +331,29 @@ pub enum WorkerEvent {
     },
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub response_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
+impl ContextUsage {
+    pub fn usage_percent(&self) -> Option<f64> {
+        let limit = self.limit_tokens?;
+        if limit == 0 {
+            return None;
+        }
+        Some((self.used_tokens as f64 / limit as f64) * 100.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
@@ -344,6 +367,8 @@ pub struct DaemonStatus {
     pub focused_worker_id: Option<String>,
     pub worker_count: usize,
     pub attention_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

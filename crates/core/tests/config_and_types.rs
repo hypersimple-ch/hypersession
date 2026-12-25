@@ -54,6 +54,7 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
             focused_worker_id: Some("w-1".into()),
             worker_count: 2,
             attention_count: 1,
+            context_usage: None,
         }),
     };
     let resp_json = serde_json::to_string(&resp).unwrap();

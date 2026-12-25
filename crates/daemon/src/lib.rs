@@ -13,9 +13,9 @@ pub use events::{EventProcessor, RuntimeEvent, build_summary_input, pending_ques
 
 use chrono::Utc;
 use hypersession_core::{
-    AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    OrchestratorRole, ProjectResolveError, Store, TurnSummarizer, VoiceProvider, VoiceState,
-    Worker, WorkerStatus,
+    AppConfig, AttentionItem, ContextUsage, CtlRequest, CtlResponse, DaemonStatus,
+    OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer,
+    VoiceProvider, VoiceState, Worker, WorkerStatus,
 };
 use hypersession_terminal::{
     DiscoveredWorker, DiscoveryPaths, GitError, KittyOmpTransport, KittyWorkerBackend,
@@ -96,6 +96,7 @@ struct RuntimeState {
     ptt_active: bool,
     aec_enabled: bool,
     voice_state: VoiceState,
+    context_usage: Option<ContextUsage>,
     streaming_messages: Vec<StreamingMessage>,
 }
 
@@ -143,6 +144,7 @@ impl DaemonRuntime {
                 ptt_active: false,
                 aec_enabled: true,
                 voice_state: VoiceState::Standby,
+                context_usage: None,
                 streaming_messages: Vec::new(),
             }),
             revision_tx,
@@ -608,6 +610,21 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn set_context_usage(&self, usage: Option<ContextUsage>) {
+        let changed = {
+            let mut st = self.state.lock().expect("runtime state mutex poisoned");
+            if st.context_usage == usage {
+                false
+            } else {
+                st.context_usage = usage;
+                true
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
     pub fn status(&self) -> DaemonStatus {
         let st = self.state.lock().expect("runtime state mutex poisoned");
         let focused_worker_id = self.store.get_focus().unwrap_or(None);
@@ -626,6 +643,7 @@ impl DaemonRuntime {
             focused_worker_id,
             worker_count,
             attention_count,
+            context_usage: st.context_usage.clone(),
         }
     }
 

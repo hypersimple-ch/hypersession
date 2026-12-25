@@ -74,6 +74,14 @@ pub enum ModelEvent {
         provider: VoiceProvider,
         response_id: Option<String>,
     },
+    /// Emitted when the provider reports token / context window usage.
+    UsageUpdated {
+        used_tokens: u64,
+        limit_tokens: Option<u64>,
+        prompt_tokens: u64,
+        response_tokens: u64,
+        total_tokens: u64,
+    },
     Error {
         message: String,
     },

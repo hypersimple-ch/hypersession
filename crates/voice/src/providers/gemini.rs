@@ -15,6 +15,7 @@ use crate::providers::WsJsonStream;
 use crate::realtime::{ProviderEndpointConfig, VoiceError};
 
 const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 
 /// Structured token usage breakdown parsed from Gemini Live `usageMetadata` frames.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -324,6 +325,11 @@ impl RealtimeModel for GeminiLiveModel {
             in_flight_tool_calls: 0,
             started_with_tools: !config.tools.is_empty(),
             non_minimal_thinking: is_non_minimal_thinking(cfg.thinking_level.as_deref()),
+            context_limit_tokens: if cfg.compression_trigger_tokens > 0 {
+                cfg.compression_trigger_tokens
+            } else {
+                GEMINI_DEFAULT_CONTEXT_WINDOW_TOKENS
+            },
             cumulative_usage: GeminiUsageMetadata::default(),
             usage_turns: 0,
             usage_summary_logged: false,
@@ -340,6 +346,7 @@ pub struct GeminiLiveSession {
     in_flight_tool_calls: usize,
     started_with_tools: bool,
     non_minimal_thinking: bool,
+    context_limit_tokens: u64,
     cumulative_usage: GeminiUsageMetadata,
     usage_turns: u64,
     usage_summary_logged: bool,
@@ -413,6 +420,16 @@ impl GeminiLiveSession {
                 cumulative_total_tokens = total.total_tokens,
                 "gemini live turn usage"
             );
+            let used_tokens = parsed
+                .total_tokens
+                .max(parsed.prompt_tokens.saturating_add(parsed.response_tokens));
+            out.push(ModelEvent::UsageUpdated {
+                used_tokens,
+                limit_tokens: Some(self.context_limit_tokens),
+                prompt_tokens: parsed.prompt_tokens,
+                response_tokens: parsed.response_tokens,
+                total_tokens: parsed.total_tokens,
+            });
         }
 
         if let Some(go_away) = event.get("goAway") {

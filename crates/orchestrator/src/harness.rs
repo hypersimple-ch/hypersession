@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    OrchestratorMessage, OrchestratorRole, ToolSpec, TurnBoundaryDecision, VoiceProvider,
-    VoiceState,
+    ContextUsage, OrchestratorMessage, OrchestratorRole, ToolSpec, TurnBoundaryDecision,
+    VoiceProvider, VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
@@ -822,6 +822,9 @@ impl OrchestratorHarness {
     ) {
         match ev {
             ModelEvent::Connected { provider, resumed } => {
+                if !resumed {
+                    self.runtime.set_context_usage(None);
+                }
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
                 self.emit_event(HarnessEvent::Connected { provider, resumed });
@@ -963,6 +966,21 @@ impl OrchestratorHarness {
                     self.drain_and_announce().await;
                 }
                 self.sync_voice_state_to_runtime();
+            }
+            ModelEvent::UsageUpdated {
+                used_tokens,
+                limit_tokens,
+                prompt_tokens,
+                response_tokens,
+                total_tokens,
+            } => {
+                self.runtime.set_context_usage(Some(ContextUsage {
+                    used_tokens,
+                    limit_tokens,
+                    prompt_tokens,
+                    response_tokens,
+                    total_tokens,
+                }));
             }
             ModelEvent::Error { message } => {
                 warn!(%message, "RealtimeSession reported error");

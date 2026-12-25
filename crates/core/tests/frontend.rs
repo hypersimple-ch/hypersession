@@ -82,6 +82,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             focused_worker_id: Some("w-1".into()),
             worker_count: 1,
             attention_count: 1,
+            context_usage: None,
         },
         workers: vec![Worker {
             id: "w-1".into(),

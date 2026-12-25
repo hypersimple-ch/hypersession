@@ -338,6 +338,28 @@ impl ElevenLabsRealtimeSession {
             }
             "response.done" => {
                 let response = event.get("response");
+                if let Some(usage) = response.and_then(|r| r.get("usage")) {
+                    let prompt_tokens = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let response_tokens = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total_tokens = usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(prompt_tokens.saturating_add(response_tokens));
+                    let used_tokens = total_tokens.max(prompt_tokens.saturating_add(response_tokens));
+                    out.push(ModelEvent::UsageUpdated {
+                        used_tokens,
+                        limit_tokens: None,
+                        prompt_tokens,
+                        response_tokens,
+                        total_tokens,
+                    });
+                }
                 let response_id = response
                     .and_then(|r| r.get("id"))
                     .and_then(Value::as_str)

@@ -1124,6 +1124,26 @@ async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_eve
     }));
     assert_eq!(
         session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 600,
+            limit_tokens: Some(12_000),
+            prompt_tokens: 500,
+            response_tokens: 100,
+            total_tokens: 600,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 775,
+            limit_tokens: Some(12_000),
+            prompt_tokens: 600,
+            response_tokens: 150,
+            total_tokens: 775,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
         Some(ModelEvent::TurnBoundary {
             provider: VoiceProvider::Gemini,
             response_id: None,
