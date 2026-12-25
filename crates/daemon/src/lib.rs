@@ -629,8 +629,15 @@ impl DaemonRuntime {
                     dirty = true;
                 }
                 if next.status != item.status && next.status != AgentStatus::Archived {
-                    next.status = item.status;
-                    dirty = true;
+                    let preserve_waiting = item.status == AgentStatus::Idle
+                        && matches!(
+                            next.status,
+                            AgentStatus::Completed | AgentStatus::Failed | AgentStatus::NeedsInput
+                        );
+                    if !preserve_waiting {
+                        next.status = item.status;
+                        dirty = true;
+                    }
                 }
 
                 if dirty {
