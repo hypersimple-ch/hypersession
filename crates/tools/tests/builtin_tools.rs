@@ -1104,7 +1104,11 @@ async fn read_worker_context_enforces_budgets_and_omits_transcript_path() {
     assert_eq!(screen["truncated"], true);
     let text = screen["text"].as_str().unwrap();
     assert!(text.starts_with("… [truncated]\n"));
-    assert!(text.chars().count() <= 4_020);
+    assert!(
+        text.chars().count() <= 4_000,
+        "screen text exceeded 4,000 chars: {}",
+        text.chars().count()
+    );
 
     // Oversized Transcript omits path, caps per-entry at 600 chars, keeps newest within 4,000 total.
     let entries: Vec<TranscriptEntry> = (0..10)

@@ -420,6 +420,10 @@ pub fn compact_text(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn is_bare_tool_ok(text: &str) -> bool {
+    text.ends_with(" ok") && !text.contains('(') && !text.contains(':')
+}
+
 pub fn deterministic_compact_history(
     previous_summary: Option<&str>,
     messages: &[crate::OrchestratorMessage],
@@ -448,7 +452,7 @@ pub fn deterministic_compact_history(
         if has_conversational
             && m.role == crate::OrchestratorRole::Tool
             && m.tool_ok == Some(true)
-            && text.ends_with(" ok")
+            && is_bare_tool_ok(&text)
         {
             continue;
         }

@@ -216,17 +216,11 @@ impl AppConfig {
             None => Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
         };
         let gemini_compression_trigger_tokens = match get("GEMINI_COMPRESSION_TRIGGER_TOKENS") {
-            Some(raw) => raw.parse::<u64>().map_err(|_| ConfigError::InvalidNumber {
-                key: "GEMINI_COMPRESSION_TRIGGER_TOKENS",
-                value: raw,
-            })?,
+            Some(raw) => parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?,
             None => DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
         };
         let gemini_compression_target_tokens = match get("GEMINI_COMPRESSION_TARGET_TOKENS") {
-            Some(raw) => raw.parse::<u64>().map_err(|_| ConfigError::InvalidNumber {
-                key: "GEMINI_COMPRESSION_TARGET_TOKENS",
-                value: raw,
-            })?,
+            Some(raw) => parse_u64("GEMINI_COMPRESSION_TARGET_TOKENS", raw)?,
             None => DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS,
         };
 
@@ -469,17 +463,11 @@ impl AppConfig {
         }
         if let Some(raw) = opt("gemini_compression_trigger_tokens") {
             cfg.gemini_compression_trigger_tokens =
-                raw.parse::<u64>().map_err(|_| ConfigError::InvalidNumber {
-                    key: "GEMINI_COMPRESSION_TRIGGER_TOKENS",
-                    value: raw,
-                })?;
+                parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?;
         }
         if let Some(raw) = opt("gemini_compression_target_tokens") {
             cfg.gemini_compression_target_tokens =
-                raw.parse::<u64>().map_err(|_| ConfigError::InvalidNumber {
-                    key: "GEMINI_COMPRESSION_TARGET_TOKENS",
-                    value: raw,
-                })?;
+                parse_u64("GEMINI_COMPRESSION_TARGET_TOKENS", raw)?;
         }
         if let Some(v) = opt("gemini_api_base_url") {
             cfg.gemini_api_base_url = v;
@@ -632,4 +620,9 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+fn parse_u64(key: &'static str, raw: String) -> Result<u64, ConfigError> {
+    raw.parse::<u64>()
+        .map_err(|_| ConfigError::InvalidNumber { key, value: raw })
 }

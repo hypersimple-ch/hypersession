@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-pub const DEFAULT_IDLE_SLEEP_MS: u64 = 15_000;
+pub const DEFAULT_IDLE_SLEEP_MS: u64 = hypersession_core::config::DEFAULT_VOICE_IDLE_SLEEP_MS;
 pub const SILENCE_TAIL_FRAMES: usize = 16;
 pub const PRE_ROLL_FRAMES: usize = 12;
 pub const WAKE_AUDIO_MAX_FRAMES: usize = 200;

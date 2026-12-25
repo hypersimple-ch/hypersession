@@ -349,6 +349,44 @@ async fn summarizer_compact_history_falls_back_deterministically_and_deprioritiz
     let compact_tool = deterministic_compact_history(None, &tool_only, MAX_COMPACTED_HISTORY_CHARS);
     assert!(compact_tool.contains("T: list_workers ok"));
 
+    // When conversational turns exist, bare "<tool> ok" lines are dropped
+    // while enriched tool logs with "(" / ":" context are preserved.
+    let mixed_tools = vec![
+        sample_msg("u1", OrchestratorRole::User, "Open nav and run grill-me", None, None),
+        sample_msg(
+            "t1",
+            OrchestratorRole::Tool,
+            "list_workers ok",
+            Some("list_workers"),
+            Some(true),
+        ),
+        sample_msg(
+            "t2",
+            OrchestratorRole::Tool,
+            "dispatch_to_worker(Nav): ok",
+            Some("dispatch_to_worker"),
+            Some(true),
+        ),
+        sample_msg(
+            "t3",
+            OrchestratorRole::Tool,
+            "call_skill(Nav, grill-me): ok",
+            Some("call_skill"),
+            Some(true),
+        ),
+    ];
+    let compact_mixed =
+        deterministic_compact_history(None, &mixed_tools, MAX_COMPACTED_HISTORY_CHARS);
+    assert!(!compact_mixed.contains("list_workers ok"), "{compact_mixed}");
+    assert!(
+        compact_mixed.contains("dispatch_to_worker(Nav): ok"),
+        "{compact_mixed}"
+    );
+    assert!(
+        compact_mixed.contains("call_skill(Nav, grill-me): ok"),
+        "{compact_mixed}"
+    );
+
     // Respects max_chars bound even with very long inputs.
     let huge = vec![
         sample_msg("h1", OrchestratorRole::User, &"x".repeat(500), None, None),

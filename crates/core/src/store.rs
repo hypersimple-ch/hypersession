@@ -433,45 +433,8 @@ impl Store {
             ORDER BY created_at ASC, rowid ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, role_raw, text, tool_name, tool_ok, provider_raw, created_at, updated_at) =
-                row?;
-            let role = OrchestratorRole::parse(&role_raw).ok_or(StoreError::InvalidEnum {
-                column: "role",
-                value: role_raw,
-            })?;
-            let provider = match provider_raw {
-                Some(raw) => Some(VoiceProvider::parse(&raw).ok_or(StoreError::InvalidEnum {
-                    column: "provider",
-                    value: raw,
-                })?),
-                None => None,
-            };
-            out.push(OrchestratorMessage {
-                id,
-                role,
-                text,
-                tool_name,
-                tool_ok: tool_ok.map(|v| v != 0),
-                provider,
-                created_at,
-                updated_at,
-            });
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![limit as i64], read_orchestrator_message_row)?;
+        collect_orchestrator_messages(rows)
     }
 
     pub fn get_orchestrator_history_summary(&self) -> Result<Option<(String, String)>, StoreError> {
@@ -558,45 +521,11 @@ impl Store {
             ORDER BY created_at ASC, rowid ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![cursor_rowid, limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, role_raw, text, tool_name, tool_ok, provider_raw, created_at, updated_at) =
-                row?;
-            let role = OrchestratorRole::parse(&role_raw).ok_or(StoreError::InvalidEnum {
-                column: "role",
-                value: role_raw,
-            })?;
-            let provider = match provider_raw {
-                Some(raw) => Some(VoiceProvider::parse(&raw).ok_or(StoreError::InvalidEnum {
-                    column: "provider",
-                    value: raw,
-                })?),
-                None => None,
-            };
-            out.push(OrchestratorMessage {
-                id,
-                role,
-                text,
-                tool_name,
-                tool_ok: tool_ok.map(|v| v != 0),
-                provider,
-                created_at,
-                updated_at,
-            });
-        }
-        Ok(out)
+        let rows = stmt.query_map(
+            params![cursor_rowid, limit as i64],
+            read_orchestrator_message_row,
+        )?;
+        collect_orchestrator_messages(rows)
     }
 
     pub fn has_settings(&self) -> Result<bool, StoreError> {
@@ -769,4 +698,59 @@ fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Sto
     };
 
     Ok(parse())
+}
+
+type OrchestratorMessageRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    String,
+    String,
+);
+
+fn read_orchestrator_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrchestratorMessageRow> {
+    Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, Option<String>>(3)?,
+        row.get::<_, Option<i64>>(4)?,
+        row.get::<_, Option<String>>(5)?,
+        row.get::<_, String>(6)?,
+        row.get::<_, String>(7)?,
+    ))
+}
+
+fn collect_orchestrator_messages(
+    rows: impl Iterator<Item = rusqlite::Result<OrchestratorMessageRow>>,
+) -> Result<Vec<OrchestratorMessage>, StoreError> {
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, role_raw, text, tool_name, tool_ok, provider_raw, created_at, updated_at) = row?;
+        let role = OrchestratorRole::parse(&role_raw).ok_or(StoreError::InvalidEnum {
+            column: "role",
+            value: role_raw,
+        })?;
+        let provider = match provider_raw {
+            Some(raw) => Some(VoiceProvider::parse(&raw).ok_or(StoreError::InvalidEnum {
+                column: "provider",
+                value: raw,
+            })?),
+            None => None,
+        };
+        out.push(OrchestratorMessage {
+            id,
+            role,
+            text,
+            tool_name,
+            tool_ok: tool_ok.map(|v| v != 0),
+            provider,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
 }
