@@ -37,7 +37,7 @@ impl Tool for CreateWorkerTool {
         ToolSpec {
             name: "create_worker".to_string(),
             group: GROUP_WORKERS_LIFECYCLE.to_string(),
-            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn using configured SQLite defaults (never ask for a model first). Call once the project and request are clear enough (or for an early read-only lookup). Returns the created Worker and resolved baseBranch.".to_string(),
+            description: "Fuzzy-match project, acquire a reusable git worktree from the sibling pool, assign a unique short fictional name if omitted, and spawn using configured SQLite defaults (never ask for a model or task first). Call immediately as soon as a project (plus any optional model, provider, branch, or name) is known, omitting prompt for an idle Worker so its terminal surface opens and receives Focus right away; include prompt only when a task is given in the same utterance. Returns the created Worker and resolved baseBranch.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -45,7 +45,7 @@ impl Tool for CreateWorkerTool {
                     "name": { "type": "string", "description": "Optional Worker display name (auto-assigned if omitted)." },
                     "model": { "type": "string", "description": "Optional model identifier override (defaults to configured SQLite default)." },
                     "provider": { "type": "string", "description": "Optional CLI provider override ('agy' or 'omp'; defaults to configured SQLite default)." },
-                    "prompt": { "type": "string", "description": "Full, faithful initial task prompt (or early read-only investigation prompt). Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity. Omit if launching an idle Worker before instructions are finalized." },
+                    "prompt": { "type": "string", "description": "Optional full, faithful initial task prompt when the user states a task in the same utterance. Preserve all user details, constraints, examples, and context; do NOT over-summarize to match spoken brevity. Omit by default to spawn an idle Worker immediately." },
                     "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
                     "branchName": { "type": "string", "description": "Optional branch name to check out (defaults to a new worker/<name> branch). Pass an existing branch like 'main' to work directly on that branch." },
                     "baseBranch": { "type": "string", "description": "Optional local base branch or ref to branch from when creating a new branch (defaults to local main, master, then HEAD)." },
