@@ -55,8 +55,9 @@ pub use git::{
 };
 pub use hook::{HookEnv, handle_agy_hook, parse_ask_question_payload};
 pub use installer::{
-    InstallOptions, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE, apply_tui_focus_shortcut,
-    ensure_agy_workspace_trusted, install, install_kitty_config, sync_hyprland_lua_keybind,
+    CHROME_NATIVE_HOST_NAME, InstallOptions, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE,
+    apply_tui_focus_shortcut, derive_chrome_extension_id, ensure_agy_workspace_trusted, install,
+    install_kitty_config, sync_hyprland_lua_keybind,
 };
 pub use kitty::{
     KittyOmpTransport, discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,

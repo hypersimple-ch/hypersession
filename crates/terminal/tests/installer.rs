@@ -34,6 +34,9 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
         kitty_config_dir: None,
         hypr_user_keybinds_path: None,
         tui_focus_shortcut: "super+section".to_string(),
+        chrome_extension_dir: None,
+        chrome_native_host_script_path: None,
+        chrome_native_messaging_hosts_dir: None,
     };
 
     let report1 = install(&opts).unwrap();
@@ -242,6 +245,9 @@ fn install_outputs_optional_agy_shell_wrapper_snippet() {
         kitty_config_dir: None,
         hypr_user_keybinds_path: None,
         tui_focus_shortcut: "super+h".to_string(),
+        chrome_extension_dir: None,
+        chrome_native_host_script_path: None,
+        chrome_native_messaging_hosts_dir: None,
     };
     let report = install(&opts).unwrap();
     assert!(
@@ -255,5 +261,147 @@ fn install_outputs_optional_agy_shell_wrapper_snippet() {
             .contains("/opt/hs/hypersession run-agent --cli agy -- command agy \"$@\""),
         "expected run-agent command agy wrapping in snippet: {}",
         report.shell_wrapper_snippet
+    );
+}
+
+#[test]
+fn derive_chrome_extension_id_matches_nist_sha256_and_bundled_manifest_key() {
+    use hypersession_terminal::installer::{
+        CHROME_EXTENSION_MANIFEST, derive_chrome_extension_id, sha256,
+    };
+
+    // Standard FIPS 180-4 SHA-256 test vectors.
+    let empty_hex: String = sha256(b"").iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        empty_hex,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let abc_hex: String = sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        abc_hex,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Independently verified via `base64 -d | sha256sum | cut -c1-32 | tr '0-9a-f' 'a-p'`.
+    let manifest: Value = serde_json::from_str(CHROME_EXTENSION_MANIFEST).unwrap();
+    let key = manifest["key"].as_str().expect("manifest must have key");
+    let ext_id = derive_chrome_extension_id(key).unwrap();
+    assert_eq!(ext_id, "lmnmjagemamgeklihjhdbkkfgolanoap");
+    assert_eq!(ext_id.len(), 32);
+    assert!(ext_id.chars().all(|c| ('a'..='p').contains(&c)));
+
+    // Rejects empty and invalid base64 keys.
+    assert!(derive_chrome_extension_id("").is_err());
+    assert!(derive_chrome_extension_id("!!!not-base64!!!").is_err());
+}
+
+#[test]
+fn install_materializes_chrome_extension_wrapper_and_native_host_manifest_idempotently() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use hypersession_terminal::installer::{
+        CHROME_EXTENSION_BACKGROUND_FILENAME, CHROME_EXTENSION_MANIFEST_FILENAME,
+        CHROME_NATIVE_HOST_MANIFEST_FILENAME, CHROME_NATIVE_HOST_NAME,
+        CHROME_NATIVE_HOST_SCRIPT_FILENAME, derive_chrome_extension_id,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = InstallOptions::default_for_home(
+        tmp.path(),
+        Some("/opt/hypersession/hypersession".to_string()),
+    );
+
+    let report1 = install(&opts).unwrap();
+
+    let ext_dir = report1
+        .chrome_extension_dir
+        .as_ref()
+        .expect("chrome_extension_dir should be populated");
+    assert_eq!(
+        ext_dir,
+        &tmp.path().join(".local/share/hypersession/chrome-extension")
+    );
+
+    let manifest_path = ext_dir.join(CHROME_EXTENSION_MANIFEST_FILENAME);
+    let background_path = ext_dir.join(CHROME_EXTENSION_BACKGROUND_FILENAME);
+    assert!(manifest_path.is_file());
+    assert!(background_path.is_file());
+
+    // Valid MV3 manifest with strictly tabs and nativeMessaging permissions.
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["manifest_version"], 3);
+    assert_eq!(manifest["permissions"], json!(["tabs", "nativeMessaging"]));
+    assert!(manifest.get("host_permissions").is_none());
+    assert_eq!(manifest["background"]["service_worker"], "background.js");
+    let derived_id = derive_chrome_extension_id(manifest["key"].as_str().unwrap()).unwrap();
+    assert_eq!(derived_id, "lmnmjagemamgeklihjhdbkkfgolanoap");
+    assert_eq!(
+        report1.chrome_extension_id.as_deref(),
+        Some(derived_id.as_str())
+    );
+
+    // background.js passes node syntax validation.
+    let node_check = Command::new("node")
+        .arg("--check")
+        .arg(&background_path)
+        .status()
+        .expect("node must be available to syntax check background.js");
+    assert!(node_check.success(), "background.js failed node --check");
+
+    // Executable wrapper script invoking hypersession chrome-host.
+    let script_path = report1
+        .chrome_native_host_script_path
+        .as_ref()
+        .expect("chrome_native_host_script_path should be populated");
+    assert_eq!(
+        script_path,
+        &tmp.path()
+            .join(".local/share/hypersession")
+            .join(CHROME_NATIVE_HOST_SCRIPT_FILENAME)
+    );
+    let mode = std::fs::metadata(script_path).unwrap().permissions().mode();
+    assert_ne!(
+        mode & 0o111,
+        0,
+        "wrapper script must be executable, got mode {mode:#o}"
+    );
+    let script_body = std::fs::read_to_string(script_path).unwrap();
+    assert!(script_body.starts_with("#!/usr/bin/env sh\n"));
+    assert!(script_body.contains("exec '/opt/hypersession/hypersession' chrome-host \"$@\""));
+
+    // Chrome Native Messaging host manifest aligned with derived extension ID.
+    let host_manifest_path = report1
+        .chrome_native_host_manifest_path
+        .as_ref()
+        .expect("chrome_native_host_manifest_path should be populated");
+    assert_eq!(
+        host_manifest_path,
+        &tmp.path()
+            .join(".config/google-chrome/NativeMessagingHosts")
+            .join(CHROME_NATIVE_HOST_MANIFEST_FILENAME)
+    );
+    let host_manifest_raw1 = std::fs::read_to_string(host_manifest_path).unwrap();
+    let host_manifest: Value = serde_json::from_str(&host_manifest_raw1).unwrap();
+    assert_eq!(host_manifest["name"], CHROME_NATIVE_HOST_NAME);
+    assert_eq!(host_manifest["type"], "stdio");
+    assert_eq!(host_manifest["path"], script_path.to_string_lossy().as_ref());
+    assert_eq!(
+        host_manifest["allowed_origins"],
+        json!([format!("chrome-extension://{derived_id}/")])
+    );
+
+    // Second install is byte-for-byte idempotent.
+    let manifest_raw1 = std::fs::read_to_string(&manifest_path).unwrap();
+    let bg_raw1 = std::fs::read_to_string(&background_path).unwrap();
+    let report2 = install(&opts).unwrap();
+    assert_eq!(report1, report2);
+    assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), manifest_raw1);
+    assert_eq!(std::fs::read_to_string(&background_path).unwrap(), bg_raw1);
+    assert_eq!(std::fs::read_to_string(script_path).unwrap(), script_body);
+    assert_eq!(
+        std::fs::read_to_string(host_manifest_path).unwrap(),
+        host_manifest_raw1
     );
 }

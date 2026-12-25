@@ -248,3 +248,61 @@ fn ctl_list_stopped_and_restore_flags_roundtrip() {
 
     kill_and_wait(child, "-TERM");
 }
+
+#[test]
+fn install_prints_chrome_extension_paths_and_load_unpacked_instructions() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("state/hs.db");
+    let sock = home.path().join("hs.sock");
+
+    let output = isolated_command(&bin_path())
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("install")
+        .output()
+        .expect("failed to invoke hypersession install");
+    assert!(
+        output.status.success(),
+        "install failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_ext_dir = home.path().join(".local/share/hypersession/chrome-extension");
+    let expected_script = home
+        .path()
+        .join(".local/share/hypersession/hypersession-chrome-host.sh");
+    let expected_host_manifest = home
+        .path()
+        .join(".config/google-chrome/NativeMessagingHosts/ch.hypersimple.hypersession.json");
+
+    assert!(
+        stdout.contains(&expected_ext_dir.display().to_string()),
+        "expected unpacked extension dir in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&expected_script.display().to_string()),
+        "expected native host wrapper script in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&expected_host_manifest.display().to_string()),
+        "expected native host manifest path in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("chrome://extensions"),
+        "expected chrome://extensions instructions in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Developer mode") && stdout.contains("Load unpacked"),
+        "expected Developer mode and Load unpacked instructions in stdout:\n{stdout}"
+    );
+    assert!(expected_ext_dir.join("manifest.json").is_file());
+    assert!(expected_ext_dir.join("background.js").is_file());
+    assert!(expected_script.is_file());
+    assert!(expected_host_manifest.is_file());
+}

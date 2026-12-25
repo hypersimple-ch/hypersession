@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Hypersession Browser Bridge",
+  "version": "0.1.0",
+  "description": "Minimal native messaging bridge letting Hypersession open, list, focus, and close web tabs.",
+  "permissions": [
+    "tabs",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx908RwEJ/Jg9TCiCec6Y9cuySKER47mLLPl97iWuI157UkZ4YrMjyu9y0vVMahB2oRcsR61bteclU6CeyTOgvU2Gisk79SeAQm+2354Xrct6WlhOx/nO43HGNjdkYmQ6Xaqkc+191hTGy1daV0tiJ0xs+OJogFHzeCXakNXu/P6PFqk70t2IrjwSGQ27+i0Tz6x0F+k7VZ2V9UTlhkeJetsRcJrrCn6Wj6qnREWto16StLr83heOoYPrHwTavKBETOzDjH3buQdW1KCJHwWz1aioMoGenxlPTR+3fTTCW3v9xp2lZxmZ39dun2ZfpX0BDesos8us9m+f+b+whh0t2QIDAQAB"
+}

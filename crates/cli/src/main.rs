@@ -318,6 +318,29 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(hypr_lua) = &report.hypr_keybinds_path {
                 println!("Updated Hyprland keybinds: {}", hypr_lua.display());
             }
+            if let Some(ext_dir) = &report.chrome_extension_dir {
+                println!("Installed Chrome extension: {}", ext_dir.display());
+            }
+            if let Some(script_path) = &report.chrome_native_host_script_path {
+                println!(
+                    "Installed Chrome native host wrapper: {}",
+                    script_path.display()
+                );
+            }
+            if let Some(host_manifest) = &report.chrome_native_host_manifest_path {
+                println!(
+                    "Installed Chrome native host manifest: {}",
+                    host_manifest.display()
+                );
+            }
+            if let (Some(ext_dir), Some(ext_id)) =
+                (&report.chrome_extension_dir, &report.chrome_extension_id)
+            {
+                println!(
+                    "\nChrome extension setup (one time):\n  1. Open chrome://extensions in Chrome.\n  2. Enable Developer mode.\n  3. Click \"Load unpacked\" and select: {}\n  Expected extension ID: {ext_id}",
+                    ext_dir.display()
+                );
+            }
             println!("\n{}", report.kitty_snippets);
             println!("\n{}", report.compositor_snippets);
             println!("\n{}", report.shell_wrapper_snippet);
