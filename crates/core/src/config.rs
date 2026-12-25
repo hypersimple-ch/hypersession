@@ -179,6 +179,8 @@ pub enum ConfigError {
 pub struct AppConfig {
     pub db_path: PathBuf,
     pub socket_path: PathBuf,
+    pub chrome_bin: Option<PathBuf>,
+    pub chrome_socket_path: PathBuf,
     pub voice_provider: VoiceProvider,
     pub voice_speed: f32,
     pub voice_idle_sleep_ms: u64,
@@ -278,6 +280,8 @@ impl AppConfig {
             .map(|p| expand_tilde(&p))
             .unwrap_or_else(|| default_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str)));
 
+        let (chrome_bin, chrome_socket_path) = resolve_chrome_env(env);
+
         let elevenlabs_api_key = get("ELEVENLABS_API_KEY");
         let openai_api_key = get("OPENAI_API_KEY");
         let gemini_api_key = get("GEMINI_API_KEY").or_else(|| get("GOOGLE_API_KEY"));
@@ -374,6 +378,8 @@ impl AppConfig {
         Ok(Self {
             db_path,
             socket_path,
+            chrome_bin,
+            chrome_socket_path,
             voice_provider,
             voice_speed,
             voice_idle_sleep_ms,
@@ -413,9 +419,17 @@ impl AppConfig {
     }
 
     pub fn defaults(db_path: PathBuf, socket_path: PathBuf) -> Self {
+        let chrome_socket_path = match socket_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.join("hypersession-chrome.sock")
+            }
+            _ => default_chrome_socket_path(None),
+        };
         Self {
             db_path,
             socket_path,
+            chrome_bin: None,
+            chrome_socket_path,
             voice_provider: VoiceProvider::Elevenlabs,
             voice_speed: DEFAULT_VOICE_SPEED,
             voice_idle_sleep_ms: DEFAULT_VOICE_IDLE_SLEEP_MS,
@@ -705,7 +719,10 @@ impl AppConfig {
         legacy_dotenv_paths: &[PathBuf],
         process_env: &HashMap<String, String>,
     ) -> Result<Self, crate::StoreError> {
-        if let Some(cfg) = store.load_settings(&db_path, &socket_path)? {
+        if let Some(mut cfg) = store.load_settings(&db_path, &socket_path)? {
+            let (chrome_bin, chrome_socket_path) = resolve_chrome_env(process_env);
+            cfg.chrome_bin = chrome_bin;
+            cfg.chrome_socket_path = chrome_socket_path;
             return Ok(cfg);
         }
 
@@ -806,6 +823,32 @@ pub fn default_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {
     }
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/hypersession-{uid}.sock"))
+}
+
+fn resolve_chrome_env(env: &HashMap<String, String>) -> (Option<PathBuf>, PathBuf) {
+    let get = |key: &str| -> Option<String> {
+        env.get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let chrome_bin = get("CHROME_BIN").map(|p| expand_tilde(&p));
+    let chrome_socket_path = get("HYPERSESSION_CHROME_SOCKET")
+        .map(|p| expand_tilde(&p))
+        .unwrap_or_else(|| {
+            default_chrome_socket_path(env.get("XDG_RUNTIME_DIR").map(String::as_str))
+        });
+    (chrome_bin, chrome_socket_path)
+}
+
+/// Resolves the default Chrome bridge Unix socket path:
+/// `$XDG_RUNTIME_DIR/hypersession-chrome.sock`, falling back to
+/// `/tmp/hypersession-chrome-$UID.sock`.
+pub fn default_chrome_socket_path(xdg_runtime_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("hypersession-chrome.sock");
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/hypersession-chrome-{uid}.sock"))
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

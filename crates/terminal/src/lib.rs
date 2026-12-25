@@ -1,5 +1,7 @@
 pub mod adapters;
 pub mod backend;
+pub mod browser;
+pub mod chrome_bridge;
 pub mod compositor;
 pub mod discovery;
 pub mod git;
@@ -30,9 +32,18 @@ pub use backend::{
     AgentBackend, AgentContext, AgentLivenessReport, DEFAULT_RESTORE_PROMPT, KittyAgentBackend,
     RestoreAgentRequest, SpawnAgentRequest, SpawnedAgentHandle, resolve_transcript_path,
 };
+pub use browser::{
+    ChromeBridgeHandle, ChromeBrowserBackend, resolve_chrome_binary, shell_single_quote,
+};
+pub use chrome_bridge::{
+    BridgeAction, BridgeRequest, BridgeResponse, DEFAULT_BRIDGE_REQUEST_TIMEOUT,
+    MAX_NATIVE_MESSAGE_BYTES, read_native_message, run_chrome_host_bridge, write_native_message,
+};
 pub use compositor::{
-    ActiveWindow, ActiveWorkspace, CompositorControl, CompositorError, HyprlandCompositor,
-    check_dispatch_response, parse_active_window_json, parse_active_workspace_json,
+    ActiveWindow, ActiveWorkspace, CompositorClient, CompositorControl, CompositorError,
+    HyprlandCompositor, check_dispatch_response, normalize_special_workspace,
+    parse_active_window_json, parse_active_workspace_json, parse_clients_json,
+    parse_monitors_special_workspace_visible,
 };
 pub use discovery::{DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents};
 pub use git::{
@@ -44,8 +55,9 @@ pub use git::{
 };
 pub use hook::{HookEnv, handle_agy_hook, parse_ask_question_payload};
 pub use installer::{
-    InstallOptions, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE, apply_tui_focus_shortcut,
-    ensure_agy_workspace_trusted, install, install_kitty_config, sync_hyprland_lua_keybind,
+    CHROME_NATIVE_HOST_NAME, InstallOptions, OMP_EXTENSION_FILENAME, OMP_EXTENSION_SOURCE,
+    apply_tui_focus_shortcut, derive_chrome_extension_id, ensure_agy_workspace_trusted, install,
+    install_kitty_config, sync_hyprland_lua_keybind,
 };
 pub use kitty::{
     KittyOmpTransport, discover_kitty_sockets_in, format_send_text_payload, parse_kitty_ls_json,

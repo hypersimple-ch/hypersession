@@ -1048,6 +1048,7 @@ name = "hypersession-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "hypersession-core",
  "hypersession-daemon",
@@ -1129,6 +1130,7 @@ name = "hypersession-terminal"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "hypersession-core",
@@ -1140,6 +1142,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
