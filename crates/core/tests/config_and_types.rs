@@ -419,3 +419,57 @@ fn summarizer_config_pairs_keys_and_endpoints_safely_in_env_and_sqlite() {
     assert_eq!(db_gemini_oa.summarizer_api_url, DEFAULT_SUMMARIZER_API_URL);
     assert_eq!(db_gemini_oa.effective_summarizer_config().1, None);
 }
+
+#[test]
+fn legacy_openai_summarizer_model_only_applies_to_openai_endpoint() {
+    use hypersession_core::config::{
+        DEFAULT_SUMMARIZER_API_URL, DEFAULT_SUMMARIZER_MODEL, OPENAI_FALLBACK_SUMMARIZER_API_URL,
+    };
+
+    // With GEMINI_API_KEY and no explicit SUMMARIZER_API_URL/SUMMARIZER_MODEL,
+    // legacy OPENAI_SUMMARIZER_MODEL must not be paired with Google's Gemini endpoint.
+    let mut gemini_with_legacy = HashMap::new();
+    gemini_with_legacy.insert("GEMINI_API_KEY".into(), "gm-key".into());
+    gemini_with_legacy.insert("OPENAI_SUMMARIZER_MODEL".into(), "gpt-4o-mini".into());
+    let cfg_gemini = AppConfig::from_map(&gemini_with_legacy).unwrap();
+    assert_eq!(cfg_gemini.summarizer_api_url, DEFAULT_SUMMARIZER_API_URL);
+    assert_eq!(cfg_gemini.summarizer_model, DEFAULT_SUMMARIZER_MODEL);
+    assert_eq!(cfg_gemini.summarizer_api_key.as_deref(), Some("gm-key"));
+
+    // With explicit OpenAI endpoint and no SUMMARIZER_MODEL, legacy OPENAI_SUMMARIZER_MODEL applies.
+    let mut explicit_openai = HashMap::new();
+    explicit_openai.insert("GEMINI_API_KEY".into(), "gm-key".into());
+    explicit_openai.insert("OPENAI_API_KEY".into(), "sk-oa".into());
+    explicit_openai.insert(
+        "SUMMARIZER_API_URL".into(),
+        OPENAI_FALLBACK_SUMMARIZER_API_URL.into(),
+    );
+    explicit_openai.insert("OPENAI_SUMMARIZER_MODEL".into(), "gpt-4o-mini".into());
+    let cfg_openai = AppConfig::from_map(&explicit_openai).unwrap();
+    assert_eq!(
+        cfg_openai.summarizer_api_url,
+        OPENAI_FALLBACK_SUMMARIZER_API_URL
+    );
+    assert_eq!(cfg_openai.summarizer_model, "gpt-4o-mini");
+    assert_eq!(cfg_openai.summarizer_api_key.as_deref(), Some("sk-oa"));
+
+    // With only OPENAI_API_KEY (fallback to OpenAI), legacy OPENAI_SUMMARIZER_MODEL applies.
+    let mut fallback_openai = HashMap::new();
+    fallback_openai.insert("OPENAI_API_KEY".into(), "sk-only".into());
+    fallback_openai.insert("OPENAI_SUMMARIZER_MODEL".into(), "gpt-4o-mini".into());
+    let cfg_fallback = AppConfig::from_map(&fallback_openai).unwrap();
+    assert_eq!(
+        cfg_fallback.summarizer_api_url,
+        OPENAI_FALLBACK_SUMMARIZER_API_URL
+    );
+    assert_eq!(cfg_fallback.summarizer_model, "gpt-4o-mini");
+    assert_eq!(cfg_fallback.summarizer_api_key.as_deref(), Some("sk-only"));
+
+    // With no keys and no overrides, default Gemini endpoint must not receive OpenAI model name.
+    let mut no_keys_legacy = HashMap::new();
+    no_keys_legacy.insert("OPENAI_SUMMARIZER_MODEL".into(), "gpt-4o-mini".into());
+    let cfg_no_keys = AppConfig::from_map(&no_keys_legacy).unwrap();
+    assert_eq!(cfg_no_keys.summarizer_api_url, DEFAULT_SUMMARIZER_API_URL);
+    assert_eq!(cfg_no_keys.summarizer_model, DEFAULT_SUMMARIZER_MODEL);
+    assert_eq!(cfg_no_keys.summarizer_api_key, None);
+}

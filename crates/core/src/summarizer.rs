@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::AttentionReason;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
 pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Worker names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
@@ -129,6 +128,29 @@ impl TurnSummarizer {
     /// safe key/endpoint pairing from `AppConfig::effective_summarizer_config`.
     pub fn apply_config(&self, config: &crate::AppConfig) {
         let (api_url, api_key, model) = config.effective_summarizer_config();
+        self.store_runtime_config(api_url, api_key, model);
+    }
+
+    /// Updates the live endpoint URL, API key, and model from persisted SQLite
+    /// `settings` entries. Reads only summarizer and provider API key entries
+    /// so unrelated invalid settings never block live refresh.
+    pub fn apply_settings_entries(&self, entries: &HashMap<String, Option<String>>) {
+        if entries.is_empty() {
+            return;
+        }
+        let opt = |key: &str| entries.get(key).and_then(|v| v.as_deref());
+        let (api_url, api_key, model) = crate::config::resolve_summarizer_config_fields(
+            opt("summarizer_api_url"),
+            opt("summarizer_model"),
+            None,
+            opt("summarizer_api_key"),
+            opt("gemini_api_key"),
+            opt("openai_api_key"),
+        );
+        self.store_runtime_config(api_url, api_key, model);
+    }
+
+    fn store_runtime_config(&self, api_url: String, api_key: Option<String>, model: String) {
         let mut guard = self
             .config
             .write()
@@ -136,19 +158,6 @@ impl TurnSummarizer {
         guard.api_url = api_url;
         guard.api_key = normalize_api_key(api_key);
         guard.model = model;
-    }
-
-    /// Updates the live endpoint URL, API key, and model from persisted SQLite
-    /// `settings` entries. Empty maps and invalid unrelated fields are ignored.
-    pub fn apply_settings_entries(&self, entries: &HashMap<String, Option<String>>) {
-        if entries.is_empty() {
-            return;
-        }
-        if let Ok(cfg) =
-            crate::AppConfig::from_settings_entries(PathBuf::new(), PathBuf::new(), entries)
-        {
-            self.apply_config(&cfg);
-        }
     }
 
     fn snapshot_config(&self) -> SummarizerRuntimeConfig {
@@ -168,25 +177,51 @@ impl TurnSummarizer {
 
     pub async fn summarize(&self, input: &SummaryInput) -> SummaryResult {
         let cfg = self.snapshot_config();
-        let Some(api_key) = cfg.api_key.as_deref() else {
+        if cfg.api_key.is_none() {
             return deterministic_fallback_summary(input);
-        };
+        }
 
-        match self.call_api(&cfg.api_url, api_key, &cfg.model, input).await {
+        match self.call_api(&cfg, input).await {
             Ok(res) => res,
             Err(_) => deterministic_fallback_summary(input),
         }
     }
 
+    async fn post_chat_completion_text(
+        &self,
+        cfg: &SummarizerRuntimeConfig,
+        body: &Value,
+    ) -> Result<String, ()> {
+        let api_key = cfg.api_key.as_deref().ok_or(())?;
+        let resp = self
+            .client
+            .post(&cfg.api_url)
+            .bearer_auth(api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or(())
+    }
+
     async fn call_api(
         &self,
-        api_url: &str,
-        api_key: &str,
-        model: &str,
+        cfg: &SummarizerRuntimeConfig,
         input: &SummaryInput,
     ) -> Result<SummaryResult, ()> {
         let body = json!({
-            "model": model,
+            "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 {
@@ -226,29 +261,8 @@ impl TurnSummarizer {
             }
         });
 
-        let resp = self
-            .client
-            .post(api_url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-
-        if !resp.status().is_success() {
-            return Err(());
-        }
-
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(())?;
-
-        let raw: RawSummaryPayload = serde_json::from_str(content).map_err(|_| ())?;
+        let content = self.post_chat_completion_text(cfg, &body).await?;
+        let raw: RawSummaryPayload = serde_json::from_str(&content).map_err(|_| ())?;
         let status = AttentionReason::parse(&raw.status).unwrap_or(input.reason);
         let summary = compact_text(&raw.summary, MAX_SUMMARY_CHARS);
         if summary.is_empty() {
@@ -280,18 +294,15 @@ impl TurnSummarizer {
         }
 
         let cfg = self.snapshot_config();
-        let Some(api_key) = cfg.api_key.as_deref() else {
+        if cfg.api_key.is_none() {
             return deterministic_compact_history(
                 previous_summary,
                 messages,
                 MAX_COMPACTED_HISTORY_CHARS,
             );
-        };
+        }
 
-        match self
-            .call_compact_api(&cfg.api_url, api_key, &cfg.model, previous_summary, messages)
-            .await
-        {
+        match self.call_compact_api(&cfg, previous_summary, messages).await {
             Ok(summary) if !summary.is_empty() => summary,
             _ => deterministic_compact_history(
                 previous_summary,
@@ -303,9 +314,7 @@ impl TurnSummarizer {
 
     async fn call_compact_api(
         &self,
-        api_url: &str,
-        api_key: &str,
-        model: &str,
+        cfg: &SummarizerRuntimeConfig,
         previous_summary: Option<&str>,
         messages: &[crate::OrchestratorMessage],
     ) -> Result<String, ()> {
@@ -336,7 +345,7 @@ impl TurnSummarizer {
         user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
 
         let body = json!({
-            "model": model,
+            "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": HISTORY_COMPACTION_SYSTEM_PROMPT },
@@ -344,26 +353,8 @@ impl TurnSummarizer {
             ]
         });
 
-        let resp = self
-            .client
-            .post(api_url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-        if !resp.status().is_success() {
-            return Err(());
-        }
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(())?;
-        Ok(compact_text(content, MAX_COMPACTED_HISTORY_CHARS))
+        let content = self.post_chat_completion_text(cfg, &body).await?;
+        Ok(compact_text(&content, MAX_COMPACTED_HISTORY_CHARS))
     }
 
     pub async fn refine_prompt(&self, input: &PromptRefinementInput) -> String {
@@ -373,14 +364,11 @@ impl TurnSummarizer {
         }
 
         let cfg = self.snapshot_config();
-        let Some(api_key) = cfg.api_key.as_deref() else {
+        if cfg.api_key.is_none() {
             return fallback;
-        };
+        }
 
-        match self
-            .call_refine_prompt_api(&cfg.api_url, api_key, &cfg.model, input)
-            .await
-        {
+        match self.call_refine_prompt_api(&cfg, input).await {
             Ok(refined) if !refined.is_empty() => refined,
             _ => fallback,
         }
@@ -388,14 +376,12 @@ impl TurnSummarizer {
 
     async fn call_refine_prompt_api(
         &self,
-        api_url: &str,
-        api_key: &str,
-        model: &str,
+        cfg: &SummarizerRuntimeConfig,
         input: &PromptRefinementInput,
     ) -> Result<String, ()> {
         let user_prompt = build_prompt_refinement_user_prompt(input)?;
         let body = json!({
-            "model": model,
+            "model": cfg.model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": PROMPT_REFINEMENT_SYSTEM_PROMPT },
@@ -403,26 +389,7 @@ impl TurnSummarizer {
             ]
         });
 
-        let resp = self
-            .client
-            .post(api_url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-        if !resp.status().is_success() {
-            return Err(());
-        }
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(())?;
-        Ok(content.to_string())
+        self.post_chat_completion_text(cfg, &body).await
     }
 }
 
