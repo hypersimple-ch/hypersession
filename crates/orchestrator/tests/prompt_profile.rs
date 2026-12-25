@@ -105,6 +105,11 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("explain something in depth or clear up confusion"));
     assert!(instructions.contains("1 to 3 words"));
     assert!(instructions.contains("Reserve fuller spoken replies"));
+    assert!(instructions.contains("reply solely with \"Vas-y.\" or \"OK, let's go.\"."));
+    assert!(instructions.contains("call tools silently with no spoken preamble"));
+    assert!(!instructions.contains("Bien sûr"));
+    assert!(!instructions.contains("D'accord, je vais"));
+    assert!(!instructions.contains("c'est parti"));
     assert!(instructions.contains("Focus-Default Dictation"));
     assert!(instructions.contains("without requiring meta phrasing"));
     assert!(instructions.contains("list_projects"));
