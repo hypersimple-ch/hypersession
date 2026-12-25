@@ -625,33 +625,51 @@ async fn dispatch_to_agent_progresses_multi_question_step_by_step_and_batch() {
     agent.status = AgentStatus::NeedsInput;
     agent.pending_question = Some(make_mq());
     store.upsert_agent(&agent).unwrap();
+    store
+        .upsert_attention(&hypersession_core::AttentionItem {
+            id: "att-mq".into(),
+            agent_id: "agy-mq".into(),
+            agent_name: agent.name.clone(),
+            reason: hypersession_core::AttentionReason::NeedsInput,
+            summary: "DB?".into(),
+            needs_from_user: Some("DB?".into()),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        })
+        .unwrap();
     store.set_focus(Some("agy-mq")).unwrap();
 
-    // 1. Answer Q1 -> stays NeedsInput, advances to Q2.
+    // 1. Answer Q1 -> stays NeedsInput, advances to Q2, KEEPS Attention Queue item with original created_at.
     let r1 = runtime
         .dispatch_to_agent_with_answers(None, Some("Postgres"), DispatchMode::Steer, Some(2), None, None)
         .await
         .unwrap();
     assert_eq!(r1.agent.status, AgentStatus::NeedsInput);
     assert_eq!(r1.answer_delivery.unwrap().remaining_count, 2);
+    let att1 = store.list_attention().unwrap();
+    assert_eq!(att1.len(), 1);
+    assert_eq!(att1[0].agent_id, "agy-mq");
+    assert_eq!(att1[0].reason, hypersession_core::AttentionReason::NeedsInput);
+    assert_eq!(att1[0].created_at, "2026-12-25T00:00:00Z");
     let pq1 = r1.agent.pending_question.unwrap();
     assert_eq!(pq1.current_index, 1);
     assert_eq!(pq1.question, "Features?");
     assert_eq!(pq1.answered, vec!["Postgres"]);
 
-    // 2. Answer Q2 (multi-select) -> stays NeedsInput, advances to Q3.
+    // 2. Answer Q2 (multi-select) -> stays NeedsInput, advances to Q3, still queued.
     let r2 = runtime
         .dispatch_to_agent_with_answers(None, None, DispatchMode::Steer, None, Some(vec![1, 3]), None)
         .await
         .unwrap();
     assert_eq!(r2.agent.status, AgentStatus::NeedsInput);
     assert_eq!(r2.answer_delivery.unwrap().remaining_count, 1);
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     let pq2 = r2.agent.pending_question.unwrap();
     assert_eq!(pq2.current_index, 2);
     assert_eq!(pq2.question, "Ship?");
     assert_eq!(pq2.answered, vec!["Postgres", "Auth, Logs"]);
 
-    // 3. Answer Q3 -> clears pending_question and transitions to Running.
+    // 3. Answer Q3 -> clears pending_question, transitions to Running, and removes Attention Queue item.
     let r3 = runtime
         .dispatch_to_agent_with_answers(None, Some("Yes"), DispatchMode::Steer, Some(1), None, None)
         .await
@@ -659,6 +677,7 @@ async fn dispatch_to_agent_progresses_multi_question_step_by_step_and_batch() {
     assert_eq!(r3.agent.status, AgentStatus::Running);
     assert!(r3.agent.pending_question.is_none());
     assert_eq!(r3.answer_delivery.unwrap().remaining_count, 0);
+    assert!(store.list_attention().unwrap().is_empty());
 
     // 4. Partial batch (2 of 3) leaves Q3 active.
     let mut agent = store.get_agent("agy-mq").unwrap().unwrap();

@@ -113,8 +113,9 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_agents() {
     match &d2 {
         TurnBoundaryDecision::Briefing { items } => {
             assert_eq!(items.len(), 2);
-            assert_eq!(items[0].agent_id, "w1");
-            assert_eq!(items[1].agent_id, "w2");
+            // Urgency ordering: Failed (w2) before Completed (w1).
+            assert_eq!(items[0].agent_id, "w2");
+            assert_eq!(items[1].agent_id, "w1");
         }
         other => panic!("expected Briefing, got {other:?}"),
     }

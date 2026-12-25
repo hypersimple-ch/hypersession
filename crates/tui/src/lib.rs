@@ -1094,6 +1094,7 @@ fn render_attention_pane(frame: &mut Frame<'_>, area: Rect, snapshot: &FrontendS
                 AttentionReason::NeedsInput => Color::Yellow,
                 AttentionReason::Failed => Color::Red,
                 AttentionReason::Completed => Color::Green,
+                AttentionReason::Idle => Color::DarkGray,
             };
             out.push(Line::from(vec![
                 Span::styled(

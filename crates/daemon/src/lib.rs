@@ -537,6 +537,7 @@ impl DaemonRuntime {
                 if dirty {
                     next.updated_at = now.clone();
                     self.store.upsert_agent(&next)?;
+                    events::sync_attention_for_agent_status(&self.store, &next)?;
                     report.updated.push(next.id);
                 }
             } else if matches_archived_agent(&archived_agents, item) {
@@ -573,6 +574,7 @@ impl DaemonRuntime {
                     updated_at: now.clone(),
                 };
                 self.store.upsert_agent(&agent)?;
+                events::sync_attention_for_agent_status(&self.store, &agent)?;
                 report.adopted.push(id);
             }
         }
@@ -602,8 +604,9 @@ impl DaemonRuntime {
     }
 
     /// Logical Focus shift:
-    /// updates Focus in SQLite, acknowledges the Agent from the Attention Queue,
-    /// notifies subscribers, and delegates optional visual presentation to the backend.
+    /// updates Focus in SQLite, keeps the Agent in the Attention Queue until it
+    /// transitions to `Running` or `Archived`, notifies subscribers, and delegates
+    /// optional visual presentation to the backend.
     pub async fn switch_focus(&self, agent_id: &str) -> Result<Agent, DaemonError> {
         let agent = self
             .store
@@ -611,7 +614,6 @@ impl DaemonRuntime {
             .ok_or_else(|| DaemonError::AgentNotFound(agent_id.to_string()))?;
 
         self.store.set_focus(Some(&agent.id))?;
-        let _ = self.store.remove_attention_for_agent(&agent.id)?;
         self.notify_changed();
 
         self.backend.present_agent(&agent).await?;

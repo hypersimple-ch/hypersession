@@ -180,7 +180,8 @@ async fn controller_executes_ctl_focus_and_acknowledge_commands() {
         controller.snapshot().status.focused_agent_id.as_deref(),
         Some("w1")
     );
-    assert!(controller.snapshot().attention.is_empty());
+    // State-derived Attention Queue retains the Agent after SwitchFocus.
+    assert_eq!(controller.snapshot().attention.len(), 1);
 
     store
         .upsert_attention(&AttentionItem {

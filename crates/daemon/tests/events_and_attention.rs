@@ -46,7 +46,12 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .await
         .unwrap();
 
-    // 1. Keyboard normal completion in focused Kitty window -> SilentContextSync, NO Attention Queue
+    // Newly registered Idle Agent is immediately present in the Attention Queue.
+    let after_reg = store.list_attention().unwrap();
+    assert_eq!(after_reg.len(), 1);
+    assert_eq!(after_reg[0].reason, AttentionReason::Idle);
+
+    // 1. Keyboard normal completion in focused Kitty window -> SilentContextSync AND still queued (Completed)
     runtime
         .process_agent_event(AgentEvent::TurnStarted {
             cli: AgentCli::Omp,
@@ -55,6 +60,8 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         })
         .await
         .unwrap();
+    // Transitioning to Running via TurnStarted clears the Attention Queue item.
+    assert!(store.list_attention().unwrap().is_empty());
 
     let ev1 = runtime
         .process_agent_event(AgentEvent::TurnCompleted {
@@ -70,7 +77,9 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
 
     assert!(matches!(ev1, Some(RuntimeEvent::SilentContextSync { .. })));
     assert!(matches!(rx.try_recv(), Ok(RuntimeEvent::SilentContextSync { .. })));
-    assert!(store.list_attention().unwrap().is_empty());
+    let after_focused_kb = store.list_attention().unwrap();
+    assert_eq!(after_focused_kb.len(), 1);
+    assert_eq!(after_focused_kb[0].reason, AttentionReason::Completed);
 
     // 2. Keyboard completion in UNFOCUSED window -> enqueue Attention Queue
     runtime
@@ -224,6 +233,25 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     let w1_id = agents.iter().find(|w| w.pid == 2001).unwrap().id.clone();
     let w2_id = agents.iter().find(|w| w.pid == 2002).unwrap().id.clone();
     store.set_focus(Some(&w2_id)).unwrap();
+
+    // Newly registered Idle Agents are both queued until they transition to Running.
+    assert_eq!(store.list_attention().unwrap().len(), 2);
+    runtime
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Agy,
+            pid: 2001,
+            source: Some(TurnSource::Voice),
+        })
+        .await
+        .unwrap();
+    runtime
+        .process_agent_event(AgentEvent::TurnStarted {
+            cli: AgentCli::Omp,
+            pid: 2002,
+            source: Some(TurnSource::Voice),
+        })
+        .await
+        .unwrap();
 
     // 0 waiting -> None
     let (d0, p0) = runtime.drain_attention_queue().await.unwrap();
@@ -416,7 +444,9 @@ async fn omp_turn_completed_with_unknown_focus_queries_kitty_windows() {
         matches!(ev_focused, Some(RuntimeEvent::SilentContextSync { .. })),
         "expected SilentContextSync for focused omp window, got {ev_focused:?}"
     );
-    assert!(store.list_attention().unwrap().is_empty());
+    let att_after_focused = store.list_attention().unwrap();
+    assert_eq!(att_after_focused.len(), 1);
+    assert_eq!(att_after_focused[0].reason, AttentionReason::Completed);
 
     // Unfocused window with kitty_focused: None -> AttentionEnqueued
     backend.set_agent_focused(&agent_id, false);
