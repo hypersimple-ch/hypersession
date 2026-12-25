@@ -32,11 +32,12 @@ pub use store::{
     ArchiveOutcome, LiveHandle, ResolveMode, RestoreHandle, Store, StoreError, StoreSnapshot,
 };
 pub use summarizer::{
-    HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
-    PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole, PromptDialogueTurn,
-    PromptRefinementInput, PromptRefinementMode, SUMMARIZER_SYSTEM_PROMPT, SummaryInput,
-    SummaryResult, TranscriptExcerpt, TurnSummarizer, build_user_prompt, compact_text,
-    deterministic_compact_history, deterministic_fallback_refined_prompt,
-    deterministic_fallback_summary,
+    DEFAULT_MAX_CLARIFICATION_ROUNDS, HISTORY_COMPACTION_SYSTEM_PROMPT,
+    MAX_COMPACTED_HISTORY_CHARS, PROMPT_GATE_SYSTEM_PROMPT, PROMPT_REFINEMENT_SYSTEM_PROMPT,
+    PromptAgentContext, PromptDialogueRole, PromptDialogueTurn, PromptGateInput,
+    PromptGateOutcome, PromptRefinementInput, PromptRefinementMode, SUMMARIZER_SYSTEM_PROMPT,
+    SummaryInput, SummaryResult, TranscriptExcerpt, TurnSummarizer, build_user_prompt,
+    compact_text, deterministic_compact_history, deterministic_fallback_gate_prompt,
+    deterministic_fallback_refined_prompt, deterministic_fallback_summary,
 };
 pub use types::*;
