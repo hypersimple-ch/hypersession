@@ -715,14 +715,22 @@ impl OrchestratorHarness {
             self.last_focused_agent_id.as_deref(),
             current_focus.as_deref(),
         ) {
-            debug!(
-                previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
-                next_focus = current_focus.as_deref().unwrap_or(""),
-                "clearing spoken transcript buffer on active Agent Focus switch"
-            );
-            self.transcript_buffer.clear();
-            self.tool_runner.clear_last_dispatch();
-            self.tool_runner.clear_clarification_rounds();
+            if self.tool_runner.has_pending_inline_create_clarification() {
+                debug!(
+                    previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
+                    next_focus = current_focus.as_deref().unwrap_or(""),
+                    "preserving spoken transcript buffer across inline create_agent clarification spawn"
+                );
+            } else {
+                debug!(
+                    previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
+                    next_focus = current_focus.as_deref().unwrap_or(""),
+                    "clearing spoken transcript buffer on active Agent Focus switch"
+                );
+                self.transcript_buffer.clear();
+                self.tool_runner.clear_last_dispatch();
+                self.tool_runner.clear_clarification_rounds();
+            }
         }
         self.last_focused_agent_id = current_focus;
     }
