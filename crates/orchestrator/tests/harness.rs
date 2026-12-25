@@ -2595,3 +2595,673 @@ async fn harness_dispatch_watermark_preserves_mid_turn_followup_and_failed_dispa
 
     handle.shutdown().await;
 }
+
+fn init_temp_project_repo(projects_root: &std::path::Path, name: &str) {
+    let repo = projects_root.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), format!("# {name}\n")).unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn harness_create_worker_refines_inline_prompt_and_preserves_buffer_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects_root = dir.path().join("projects");
+    init_temp_project_repo(&projects_root, "alpha");
+
+    let refined = "Add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+    ])
+    .await;
+
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROJECT_ROOTS".into(),
+        projects_root.to_string_lossy().into_owned(),
+    );
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-create".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default().with_kitty_spawn());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Spawn a worker on alpha with codex branch feat/jitter named Spike and add a bounded jitter regression test to reconnect.rs without changing DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+
+    // 1. Idle create_worker without prompt must NOT call refiner or clear buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle-1".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha" }),
+    });
+    wait_for("c-idle-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-idle-1")
+    })
+    .await;
+    assert_eq!(backend.spawned.lock().unwrap()[0].prompt, None);
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 2. Idle create_worker with whitespace prompt must NOT call refiner or clear buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-idle-2".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "prompt": "   \n\t " }),
+    });
+    wait_for("c-idle-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-idle-2")
+    })
+    .await;
+    assert_eq!(backend.spawned.lock().unwrap()[1].prompt, None);
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. Inline create_worker on unknown project refines via InlineWorkerCreate, fails, and preserves buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-inline-fail".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "nonexistent", "prompt": "add jitter test" }),
+    });
+    wait_for("c-inline-fail done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-inline-fail")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-inline-fail")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+
+    // 4. Inline create_worker on valid project still sees preserved buffer, refines via InlineWorkerCreate,
+    // delivers refined prompt to backend, and clears buffer on ok == true.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-inline-ok".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "prompt": "short paraphrase" }),
+    });
+    wait_for("c-inline-ok done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-inline-ok")
+    })
+    .await;
+    assert_eq!(
+        backend.spawned.lock().unwrap()[2].prompt.as_deref(),
+        Some(refined)
+    );
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        let lower = user_prompt.to_ascii_lowercase();
+        assert!(lower.contains("inline worker creation"), "{user_prompt}");
+        assert!(lower.contains("project"), "{user_prompt}");
+        assert!(lower.contains("model"), "{user_prompt}");
+        assert!(lower.contains("provider"), "{user_prompt}");
+        assert!(lower.contains("branch"), "{user_prompt}");
+        assert!(lower.contains("worker naming"), "{user_prompt}");
+        assert!(user_prompt.contains("DEFAULT_IDLE_SLEEP_MS"), "{user_prompt}");
+    }
+
+    // 5. Subsequent dispatch sees empty buffer and bypasses refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-create".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "verbatim follow up" }),
+    });
+    wait_for("c-after-create done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-create")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "verbatim follow up");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_call_skill_refines_prompted_and_clears_bare_without_refiner() {
+    use hypersession_terminal::{SkillEntry, SkillKind, SkillSource};
+
+    let refined = "Stress test the reconnect backoff bounds and preserve DEFAULT_IDLE_SLEEP_MS.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+        ("200 OK", refiner_ok_body(refined), Duration::ZERO),
+    ])
+    .await;
+
+    let (_runtime, _store, backend, model, state, handle) =
+        setup_dispatch_harness(url, Some("sk-skill"));
+    backend.skills.lock().unwrap().push(SkillEntry {
+        name: "grill-me".into(),
+        slash_command: "/grill-me".into(),
+        kind: SkillKind::Skill,
+        source: SkillSource::Global,
+        path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+    });
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Run grill-me to stress test the reconnect backoff bounds and keep DEFAULT_IDLE_SLEEP_MS.".into(),
+    });
+
+    // 1. Prompted call_skill on missing skill refines via Skill mode, fails (ok=false), and preserves buffer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-miss".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "nonexistent", "prompt": "stress test" }),
+    });
+    wait_for("c-skill-miss done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-miss")
+    })
+    .await;
+    {
+        let out = state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .find(|(id, _, _)| id == "c-skill-miss")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(out["ok"], false);
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    // 2. Prompted call_skill on grill-me refines via Skill { skill_name: "grill-me" },
+    // delivers refined prompt, and clears buffer on ok == true.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-prompted".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "backoff bounds" }),
+    });
+    wait_for("c-skill-prompted done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-prompted")
+    })
+    .await;
+    {
+        let slashes = backend.slash_dispatches.lock().unwrap();
+        assert_eq!(slashes.len(), 1);
+        assert_eq!(slashes[0].worker_id, "w-nav");
+        assert_eq!(slashes[0].message, format!("/grill-me {refined}"));
+    }
+    {
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let (_, body) = reqs[1].split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        let user_prompt = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(user_prompt.contains("Skill prompt for 'grill-me'"), "{user_prompt}");
+    }
+
+    // 3. Buffer was cleared by prompted call_skill: next dispatch bypasses refiner.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after prompted skill" }),
+    });
+    wait_for("c-after-skill-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-1")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "after prompted skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    // 4. Bare call_skill (omitted prompt) with buffered user speech does NOT call refiner,
+    // omits prompt, and clears buffer on ok == true.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Run grill-me now.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-bare".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me" }),
+    });
+    wait_for("c-skill-bare done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-bare")
+    })
+    .await;
+    assert_eq!(backend.slash_dispatches.lock().unwrap()[1].message, "/grill-me");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-2".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after bare skill" }),
+    });
+    wait_for("c-after-skill-2 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-2")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, "after bare skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    // 5. Bare call_skill with whitespace-only prompt also bypasses refiner, omits prompt, and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u3".into()),
+        transcript: "Launch grill-me again.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skill-ws".into(),
+        name: "call_skill".into(),
+        arguments: json!({ "skill": "grill-me", "prompt": "   " }),
+    });
+    wait_for("c-skill-ws done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skill-ws")
+    })
+    .await;
+    assert_eq!(backend.slash_dispatches.lock().unwrap()[2].message, "/grill-me");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-skill-3".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after ws skill" }),
+    });
+    wait_for("c-after-skill-3 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-skill-3")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[2].message, "after ws skill");
+    assert_eq!(captured.lock().await.len(), 2);
+
+    handle.shutdown().await;
+}
+
+fn sample_pending_question(id: &str) -> hypersession_core::PendingQuestion {
+    use hypersession_core::{PendingQuestion, QuestionOption};
+    PendingQuestion {
+        request_id: id.into(),
+        question: "Which database?".into(),
+        options: vec![
+            QuestionOption {
+                id: "opt-1".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "opt-2".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    }
+}
+
+#[tokio::test]
+async fn harness_dispatch_pending_question_and_answer_worker_question_bypass_refiner_and_clear_buffer() {
+    let refined_interrupt = "Stop and run full regression suite.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined_interrupt),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-ans".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    nav.pid = 1001;
+    nav.session_id = Some("s-nav".into());
+    nav.pending_question = Some(sample_pending_question("q-nav-1"));
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let mut auth = sample_worker("w-auth", "Auth", WorkerStatus::NeedsInput);
+    auth.pid = 1002;
+    auth.session_id = Some("s-auth".into());
+    auth.pending_question = Some(sample_pending_question("q-auth-1"));
+    store.upsert_worker(&auth).unwrap();
+
+    let mut db = sample_worker("w-db", "Db", WorkerStatus::NeedsInput);
+    db.pid = 1003;
+    db.session_id = Some("s-db".into());
+    db.pending_question = Some(sample_pending_question("q-db-1"));
+    store.upsert_worker(&db).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let recorded_legacy_args = Arc::new(Mutex::new(None::<Value>));
+    struct CaptureAnswerTool {
+        captured: Arc<Mutex<Option<Value>>>,
+    }
+    #[async_trait]
+    impl Tool for CaptureAnswerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "answer_worker_question".into(),
+                group: "workers.control".into(),
+                description: "Legacy test stub".into(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+        async fn execute(&self, args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            *self.captured.lock().unwrap() = Some(args);
+            Ok(json!({ "ok": true }))
+        }
+    }
+    registry.register(Arc::new(CaptureAnswerTool {
+        captured: recorded_legacy_args.clone(),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. Focused NeedsInput Worker with option: 1 bypasses Summarizer and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u1".into()),
+        transcript: "Pick option 1 SQLite for Nav.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-opt-1".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "SQLite", "option": 1 }),
+    });
+    wait_for("c-opt-1 done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-opt-1")
+    })
+    .await;
+    {
+        let answers = backend.answers.lock().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].worker_id, "w-nav");
+        assert_eq!(answers[0].answer, "1");
+    }
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // Confirm buffer was cleared: next dispatch on now-Running Nav bypasses Summarizer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-opt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after option reply" }),
+    });
+    wait_for("c-after-opt done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-opt")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[0].message, "after option reply");
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 2. Non-focused NeedsInput Worker (matched by name) with omitted option (free-text reply)
+    // bypasses Summarizer, delivers exact verbatim message, and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u2".into()),
+        transcript: "Tell Auth to use SQLite with WAL mode enabled.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-free-text".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Auth", "message": "SQLite with WAL mode enabled, no Postgres" }),
+    });
+    wait_for("c-free-text done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-free-text")
+    })
+    .await;
+    {
+        let answers = backend.answers.lock().unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1].worker_id, "w-auth");
+        assert_eq!(answers[1].answer, "SQLite with WAL mode enabled, no Postgres");
+    }
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // Confirm buffer was cleared after free-text answer.
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-free".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Auth", "message": "after free text" }),
+    });
+    wait_for("c-after-free done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-free")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[1].message, "after free text");
+    assert_eq!(captured.lock().await.len(), 0);
+
+    // 3. mode: "interrupt" on a NeedsInput Worker with pending_question (and no option)
+    // still refines via Summarizer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u3".into()),
+        transcript: "Actually interrupt Db and run the full regression suite.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-interrupt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Db", "message": "interrupt", "mode": "interrupt" }),
+    });
+    wait_for("c-interrupt done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-interrupt")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(backend.dispatches.lock().unwrap()[2].message, refined_interrupt);
+
+    // 4. Defensive legacy tool name "answer_worker_question" bypasses Summarizer and clears buffer.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u4".into()),
+        transcript: "Answer with exact label Option B only.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-legacy-ans".into(),
+        name: "answer_worker_question".into(),
+        arguments: json!({ "worker": "Nav", "answer": "Option B", "message": "Option B exact" }),
+    });
+    wait_for("c-legacy-ans done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-legacy-ans")
+    })
+    .await;
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(
+        recorded_legacy_args.lock().unwrap().as_ref().unwrap()["message"],
+        "Option B exact"
+    );
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-after-legacy".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "message": "after legacy answer" }),
+    });
+    wait_for("c-after-legacy done", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-after-legacy")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap()[3].message, "after legacy answer");
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}

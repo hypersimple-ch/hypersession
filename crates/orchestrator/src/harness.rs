@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use hypersession_core::{
     ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole, PromptDialogueTurn,
-    PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, VoiceProvider,
-    VoiceState,
+    PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, TurnSummarizer,
+    VoiceProvider, VoiceState, Worker, WorkerStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
@@ -115,6 +115,136 @@ struct ToolCompletion {
     output: Value,
     cancelled: bool,
     transcript_watermark: Option<TranscriptWatermark>,
+}
+
+enum ToolTranscriptPlan {
+    None,
+    ClearOnly {
+        watermark: TranscriptWatermark,
+    },
+    Refine {
+        mode: PromptRefinementMode,
+        target_field: &'static str,
+        summarizer: TurnSummarizer,
+        dialogue: Vec<PromptDialogueTurn>,
+        watermark: TranscriptWatermark,
+    },
+}
+
+fn has_non_empty_str_arg(args: &Value, key: &str) -> bool {
+    args.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_worker_for_transcript(
+    runtime: &DaemonRuntime,
+    worker_arg: Option<&str>,
+) -> Option<Worker> {
+    let store = runtime.store();
+    let trimmed = worker_arg.map(str::trim).filter(|s| !s.is_empty());
+    let Some(query) = trimmed else {
+        let focus_id = store.get_focus().ok().flatten()?;
+        return store.get_worker(&focus_id).ok().flatten();
+    };
+    if let Ok(Some(exact)) = store.get_worker(query) {
+        return Some(exact);
+    }
+    let lower = query.to_lowercase();
+    let workers = store.list_workers(false).ok()?;
+    if let Some(w) = workers.iter().find(|w| w.name.to_lowercase() == lower) {
+        return Some(w.clone());
+    }
+    let mut matches = workers.into_iter().filter(|w| {
+        w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) -> bool {
+    if arguments.get("option").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    if arguments
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("interrupt")
+    {
+        return false;
+    }
+    let worker_arg = arguments.get("worker").and_then(Value::as_str);
+    resolve_worker_for_transcript(runtime, worker_arg)
+        .is_some_and(|w| w.status == WorkerStatus::NeedsInput && w.pending_question.is_some())
+}
+
+fn plan_tool_transcript(
+    name: &str,
+    arguments: &Value,
+    runtime: &DaemonRuntime,
+    transcript_buffer: &TranscriptBuffer,
+) -> ToolTranscriptPlan {
+    if !transcript_buffer.has_user_speech() {
+        return ToolTranscriptPlan::None;
+    }
+    match name {
+        "dispatch_to_worker" => {
+            if is_dispatch_answering_question(arguments, runtime) {
+                let (_, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::ClearOnly { watermark }
+            } else {
+                let (dialogue, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::Refine {
+                    mode: PromptRefinementMode::Dispatch,
+                    target_field: "message",
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue,
+                    watermark,
+                }
+            }
+        }
+        "create_worker" if has_non_empty_str_arg(arguments, "prompt") => {
+            let (dialogue, watermark) = transcript_buffer.snapshot();
+            ToolTranscriptPlan::Refine {
+                mode: PromptRefinementMode::InlineWorkerCreate,
+                target_field: "prompt",
+                summarizer: runtime.summarizer().clone(),
+                dialogue,
+                watermark,
+            }
+        }
+        "call_skill" => {
+            if has_non_empty_str_arg(arguments, "prompt") {
+                let skill_name = arguments
+                    .get("skill")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let (dialogue, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::Refine {
+                    mode: PromptRefinementMode::Skill { skill_name },
+                    target_field: "prompt",
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue,
+                    watermark,
+                }
+            } else {
+                let (_, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::ClearOnly { watermark }
+            }
+        }
+        "answer_worker_question" => {
+            let (_, watermark) = transcript_buffer.snapshot();
+            ToolTranscriptPlan::ClearOnly { watermark }
+        }
+        _ => ToolTranscriptPlan::None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1087,14 +1217,14 @@ impl OrchestratorHarness {
                 self.mark_active();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
-                let refinement = if name == "dispatch_to_worker"
-                    && self.transcript_buffer.has_user_speech()
+                if name == "call_skill"
+                    && !has_non_empty_str_arg(&arguments, "prompt")
+                    && let Some(obj) = arguments.as_object_mut()
                 {
-                    let (turns, watermark) = self.transcript_buffer.snapshot();
-                    Some((self.runtime.summarizer().clone(), turns, watermark))
-                } else {
-                    None
-                };
+                    obj.remove("prompt");
+                }
+                let transcript_plan =
+                    plan_tool_transcript(&name, &arguments, &self.runtime, &self.transcript_buffer);
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let ctx =
                     ToolContext::new(name.clone(), Some(cancel_rx), Some(progress_tx.clone()));
@@ -1105,31 +1235,37 @@ impl OrchestratorHarness {
                 let cancel_rx_check = cancel_tx.subscribe();
                 let task = tokio::spawn(async move {
                     let args_for_log = arguments.clone();
-                    let mut transcript_watermark = None;
-                    if let Some((summarizer, turns, watermark)) = refinement {
-                        let input = PromptRefinementInput {
-                            mode: PromptRefinementMode::Dispatch,
-                            dialogue: turns,
-                        };
-                        let refined = summarizer.refine_prompt(&input).await;
-                        if *cancel_rx_check.borrow() {
-                            let _ = tx.send(ToolCompletion {
-                                call_id: call_id_task,
-                                name: name_task,
-                                arguments: args_for_log,
-                                output: Value::Null,
-                                cancelled: true,
-                                transcript_watermark: None,
-                            });
-                            return;
+                    let transcript_watermark = match transcript_plan {
+                        ToolTranscriptPlan::None => None,
+                        ToolTranscriptPlan::ClearOnly { watermark } => Some(watermark),
+                        ToolTranscriptPlan::Refine {
+                            mode,
+                            target_field,
+                            summarizer,
+                            dialogue,
+                            watermark,
+                        } => {
+                            let input = PromptRefinementInput { mode, dialogue };
+                            let refined = summarizer.refine_prompt(&input).await;
+                            if *cancel_rx_check.borrow() {
+                                let _ = tx.send(ToolCompletion {
+                                    call_id: call_id_task,
+                                    name: name_task,
+                                    arguments: args_for_log,
+                                    output: Value::Null,
+                                    cancelled: true,
+                                    transcript_watermark: None,
+                                });
+                                return;
+                            }
+                            if !refined.trim().is_empty()
+                                && let Some(obj) = arguments.as_object_mut()
+                            {
+                                obj.insert(target_field.to_string(), Value::String(refined));
+                            }
+                            Some(watermark)
                         }
-                        if !refined.trim().is_empty()
-                            && let Some(obj) = arguments.as_object_mut()
-                        {
-                            obj.insert("message".to_string(), Value::String(refined));
-                        }
-                        transcript_watermark = Some(watermark);
-                    }
+                    };
                     let output = registry.execute(&name_task, arguments, ctx).await;
                     let cancelled = *cancel_rx_check.borrow();
                     let _ = tx.send(ToolCompletion {
