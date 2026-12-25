@@ -46,6 +46,9 @@ fn spawn_fake_ctl_server(socket_path: &Path) -> (Arc<Mutex<Vec<AgentEvent>>>, st
                 let ack = serde_json::to_string(&CtlResponse::Ok {
                     message: Some("ok".into()),
                     status: None,
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
                 })
                 .unwrap();
                 let _ = writeln!(stream, "{ack}");

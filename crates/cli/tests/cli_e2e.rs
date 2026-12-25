@@ -160,3 +160,90 @@ fn headless_daemon_ctl_roundtrip_duplicate_rejection_stale_recovery_and_clean_si
     kill_and_wait(child2, "-INT");
     assert!(!sock.exists(), "socket should be removed on SIGINT");
 }
+
+#[test]
+fn ctl_list_stopped_and_restore_flags_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hs.sock");
+    let db = dir.path().join("hs.db");
+
+    // Seed an Interrupted Agent with a missing worktree in the isolated SQLite DB.
+    let store = hypersession_core::Store::open(&db).unwrap();
+    let now = "2026-12-25T10:00:00Z".to_string();
+    store
+        .upsert_agent(&hypersession_core::Agent {
+            id: "omp-stopped".into(),
+            cli: hypersession_core::AgentCli::Omp,
+            name: "Milou".into(),
+            adopted: false,
+            pid: 0,
+            proc_start_time: None,
+            kitty_socket: None,
+            kitty_window_id: None,
+            session_id: Some("sess-1".into()),
+            session_name: None,
+            transcript_path: None,
+            repo_path: dir.path().join("repo"),
+            worktree_path: Some(dir.path().join("missing-wt")),
+            branch_name: Some("agent/milou".into()),
+            model: None,
+            status: hypersession_core::AgentStatus::Interrupted,
+            previous_status: Some(hypersession_core::AgentStatus::Running),
+            last_summary: None,
+            needs_from_user: None,
+            pending_question: None,
+            last_turn_source: None,
+            last_cursor: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    drop(store);
+
+    let child = isolated_command(&bin_path())
+        .current_dir(dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .arg("--headless")
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--db")
+        .arg(&db)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn hypersession --headless");
+    wait_for_socket(&sock, Duration::from_secs(5));
+
+    let stopped = run_ctl(&sock, &["list-stopped"]);
+    assert_eq!(stopped["kind"], "ok");
+    assert_eq!(stopped["stopped_agents"].as_array().unwrap().len(), 1);
+    assert_eq!(stopped["stopped_agents"][0]["id"], "omp-stopped");
+
+    let batch = run_ctl(
+        &sock,
+        &["restore", "--all", "--no-continue-turn", "--prompt", "hi", "--no-focus"],
+    );
+    assert_eq!(batch["kind"], "ok");
+    assert_eq!(batch["restored_agents"].as_array().unwrap().len(), 0);
+    assert_eq!(batch["failed_restores"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["failed_restores"][0]["agent_id"], "omp-stopped");
+
+    let single = isolated_command(&bin_path())
+        .arg("--socket")
+        .arg(&sock)
+        .args(["ctl", "restore", "omp-stopped", "--no-focus"])
+        .output()
+        .expect("failed to invoke ctl restore");
+    assert!(!single.status.success());
+    let single_json: serde_json::Value =
+        serde_json::from_slice(&single.stdout).expect("restore stdout should be valid JSON");
+    assert_eq!(single_json["kind"], "err");
+    assert!(
+        single_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not exist")
+    );
+
+    kill_and_wait(child, "-TERM");
+}

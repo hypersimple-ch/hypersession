@@ -94,6 +94,9 @@ impl RuntimeFrontend for FakeFrontend {
                     response: CtlResponse::Ok {
                         message: None,
                         status: Some(status),
+                        stopped_agents: None,
+                        restored_agents: None,
+                        failed_restores: None,
                     },
                 })
             }

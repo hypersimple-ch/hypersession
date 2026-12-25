@@ -660,6 +660,13 @@ pub struct DaemonStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreFailureInfo {
+    pub agent_id: String,
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CtlRequest {
     Mute,
@@ -675,6 +682,19 @@ pub enum CtlRequest {
     },
     FocusTui,
     Status,
+    ListStopped,
+    Restore {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_turn: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<bool>,
+    },
     AgentEvent {
         event: AgentEvent,
     },
@@ -696,6 +716,12 @@ pub enum CtlResponse {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<DaemonStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped_agents: Option<Vec<Agent>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_agents: Option<Vec<Agent>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_restores: Option<Vec<RestoreFailureInfo>>,
     },
     Err {
         error: String,

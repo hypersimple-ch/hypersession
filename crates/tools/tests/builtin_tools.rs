@@ -9,8 +9,8 @@ use hypersession_core::{
 };
 use hypersession_daemon::DaemonRuntime;
 use hypersession_terminal::{
-    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, SkillEntry, SkillKind,
-    SkillSource, SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend,
+    AnswerDeliveryMethod, AnswerQuestionResult, CliControlAction, RestoreAgentRequest, SkillEntry,
+    SkillKind, SkillSource, SpawnAgentRequest, SpawnedAgentHandle, TransportError, AgentBackend,
     AgentContext, AgentLivenessReport,
 };
 use hypersession_tools::{
@@ -74,6 +74,23 @@ impl AgentBackend for FakeAgentBackend {
             kitty_socket: Some("unix:/tmp/fake-kitty".into()),
             kitty_window_id: Some((pid - 5000) as u64),
             session_id: None,
+            transcript_path: None,
+        })
+    }
+
+    async fn restore_agent(
+        &self,
+        request: &RestoreAgentRequest,
+    ) -> Result<SpawnedAgentHandle, TransportError> {
+        let mut next = self.next_spawn_pid.lock().unwrap();
+        let pid = *next;
+        *next += 1;
+        Ok(SpawnedAgentHandle {
+            pid,
+            proc_start_time: Some(200),
+            kitty_socket: Some("unix:/tmp/fake-kitty".into()),
+            kitty_window_id: Some((pid - 5000) as u64),
+            session_id: request.session_id.clone(),
             transcript_path: None,
         })
     }

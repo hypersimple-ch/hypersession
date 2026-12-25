@@ -1,6 +1,8 @@
 pub mod lifecycle;
 
-pub use lifecycle::{CreateAgentParams, CreatedAgent, DEFAULT_AGENT_NAMES};
+pub use lifecycle::{
+    BatchRestoreResult, CreateAgentParams, CreatedAgent, DEFAULT_AGENT_NAMES, RestoreAgentParams,
+};
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -524,6 +526,18 @@ impl DaemonRuntime {
                             .to_string(),
                     };
                 }
+                CtlRequest::ListStopped => {
+                    return CtlResponse::Err {
+                        error: "list_stopped must be dispatched via the control server"
+                            .to_string(),
+                    };
+                }
+                CtlRequest::Restore { .. } => {
+                    return CtlResponse::Err {
+                        error: "restore must be dispatched asynchronously via restore_agent"
+                            .to_string(),
+                    };
+                }
                 CtlRequest::AgentEvent { .. } => {
                     return CtlResponse::Err {
                         error: "agent_event must be dispatched asynchronously via process_agent_event"
@@ -540,6 +554,9 @@ impl DaemonRuntime {
         CtlResponse::Ok {
             message,
             status: Some(self.status()),
+            stopped_agents: None,
+            restored_agents: None,
+            failed_restores: None,
         }
     }
 
@@ -1051,16 +1068,96 @@ async fn handle_connection(
                 Ok(()) => CtlResponse::Ok {
                     message: Some("tui_focused".to_string()),
                     status: Some(runtime.status()),
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
                 },
                 Err(err) => CtlResponse::Err {
                     error: format!("focus_tui error: {err}"),
                 },
             },
+            Ok(CtlRequest::ListStopped) => match runtime.list_stopped_agents() {
+                Ok(stopped) => CtlResponse::Ok {
+                    message: Some(format!("{} stopped agent(s)", stopped.len())),
+                    status: Some(runtime.status()),
+                    stopped_agents: Some(stopped),
+                    restored_agents: None,
+                    failed_restores: None,
+                },
+                Err(err) => CtlResponse::Err {
+                    error: format!("list_stopped error: {err}"),
+                },
+            },
+            Ok(CtlRequest::Restore {
+                agent,
+                all,
+                resume_turn,
+                prompt,
+                focus,
+            }) => {
+                if all {
+                    match runtime
+                        .restore_all_interrupted(resume_turn, prompt.as_deref())
+                        .await
+                    {
+                        Ok(batch) => {
+                            let message = if batch.failed.is_empty() {
+                                format!("restored {} agent(s)", batch.restored.len())
+                            } else {
+                                format!(
+                                    "restored {} agent(s), {} failed",
+                                    batch.restored.len(),
+                                    batch.failed.len()
+                                )
+                            };
+                            let failed = if batch.failed.is_empty() {
+                                None
+                            } else {
+                                Some(batch.failed)
+                            };
+                            CtlResponse::Ok {
+                                message: Some(message),
+                                status: Some(runtime.status()),
+                                stopped_agents: None,
+                                restored_agents: Some(batch.restored),
+                                failed_restores: failed,
+                            }
+                        }
+                        Err(err) => CtlResponse::Err {
+                            error: format!("restore error: {err}"),
+                        },
+                    }
+                } else {
+                    match runtime
+                        .restore_agent(RestoreAgentParams {
+                            agent,
+                            resume_turn,
+                            prompt,
+                            focus: focus.unwrap_or(true),
+                        })
+                        .await
+                    {
+                        Ok(restored) => CtlResponse::Ok {
+                            message: Some(format!("restored '{}'", restored.name)),
+                            status: Some(runtime.status()),
+                            stopped_agents: None,
+                            restored_agents: Some(vec![restored]),
+                            failed_restores: None,
+                        },
+                        Err(err) => CtlResponse::Err {
+                            error: format!("restore error: {err}"),
+                        },
+                    }
+                }
+            }
             Ok(CtlRequest::AgentEvent { event }) => match runtime.process_agent_event(event).await
             {
                 Ok(_) => CtlResponse::Ok {
                     message: Some("agent_event_processed".to_string()),
                     status: Some(runtime.status()),
+                    stopped_agents: None,
+                    restored_agents: None,
+                    failed_restores: None,
                 },
                 Err(err) => CtlResponse::Err {
                     error: format!("agent_event error: {err}"),

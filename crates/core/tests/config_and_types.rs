@@ -72,6 +72,9 @@ fn ctl_request_and_response_round_trip_as_snake_case_json() {
             attention_count: 1,
             context_usage: None,
         }),
+        stopped_agents: None,
+        restored_agents: None,
+        failed_restores: None,
     };
     let resp_json = serde_json::to_string(&resp).unwrap();
     assert_eq!(

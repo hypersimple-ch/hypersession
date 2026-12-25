@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption, Agent, AgentCli, AgentStatus};
 use hypersession_terminal::{
-    AnswerDeliveryMethod, CliControlAction, DiscoveryPaths, KittyForegroundProcess,
-    KittyWindowInfo, KittyAgentBackend, OmpIpcRequest, OmpIpcResponse, SpawnAgentRequest,
-    TerminalTransport, TransportError, AgentBackend, AgentContext,
+    AnswerDeliveryMethod, CliControlAction, DEFAULT_RESTORE_PROMPT, DiscoveryPaths,
+    KittyForegroundProcess, KittyWindowInfo, KittyAgentBackend, OmpIpcRequest, OmpIpcResponse,
+    RestoreAgentRequest, SpawnAgentRequest, TerminalTransport, TransportError, AgentBackend,
+    AgentContext,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -804,4 +805,232 @@ async fn focus_tui_uses_direct_target_or_discovers_by_pid_and_errors_when_missin
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::SocketUnavailable(_)));
+}
+
+#[tokio::test]
+async fn restore_agent_builds_exact_cli_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(RecordingTransport::default());
+    *transport.sockets.lock().unwrap() = vec!["unix:/tmp/kitty-1".to_string()];
+
+    let backend = KittyAgentBackend::new(
+        transport.clone(),
+        DiscoveryPaths {
+            hypersession_agents_dir: tmp.path().join("agents"),
+            session_bridge_dir: tmp.path().join("bridge"),
+            proc_root: tmp.path().join("proc"),
+            agy_summaries_db_path: None,
+        },
+    )
+    .with_hypersession_bin("/fake/hypersession")
+    .with_agy_settings_path(None);
+
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // 1. omp + session_id + resume_turn=true -> omp --restore <id> (no --model)
+    let h = backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Omp,
+            cwd: cwd.clone(),
+            name: Some("Milou".into()),
+            model: Some("anthropic/claude-sonnet-5-5".into()),
+            session_id: Some("omp-sess-1".into()),
+            resume_turn: true,
+            prompt: Some("ignored".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.session_id.as_deref(), Some("omp-sess-1"));
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Milou".into()),
+            cmd: vec!["omp".into(), "--restore".into(), "omp-sess-1".into()],
+        }]
+    );
+
+    // 2. omp + session_id + resume_turn=false -> omp --resume <id> (no --model)
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Omp,
+            cwd: cwd.clone(),
+            name: Some("Milou".into()),
+            model: Some("anthropic/claude-sonnet-5-5".into()),
+            session_id: Some("omp-sess-2".into()),
+            resume_turn: false,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Milou".into()),
+            cmd: vec!["omp".into(), "--resume".into(), "omp-sess-2".into()],
+        }]
+    );
+
+    // 3. agy + session_id + resume_turn=true (default prompt)
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Agy,
+            cwd: cwd.clone(),
+            name: Some("Paf".into()),
+            model: Some("gemini-4-neon-high".into()),
+            session_id: Some("conv-1".into()),
+            resume_turn: true,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Paf".into()),
+            cmd: vec![
+                "/fake/hypersession".into(),
+                "run-agent".into(),
+                "--cli".into(),
+                "agy".into(),
+                "--".into(),
+                "agy".into(),
+                "--conversation".into(),
+                "conv-1".into(),
+                "--prompt-interactive".into(),
+                DEFAULT_RESTORE_PROMPT.into(),
+            ],
+        }]
+    );
+
+    // 4. agy + session_id + resume_turn=true (explicit prompt)
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Agy,
+            cwd: cwd.clone(),
+            name: Some("Paf".into()),
+            model: Some("gemini-4-neon-high".into()),
+            session_id: Some("conv-1".into()),
+            resume_turn: true,
+            prompt: Some("Finish the migration.".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Paf".into()),
+            cmd: vec![
+                "/fake/hypersession".into(),
+                "run-agent".into(),
+                "--cli".into(),
+                "agy".into(),
+                "--".into(),
+                "agy".into(),
+                "--conversation".into(),
+                "conv-1".into(),
+                "--prompt-interactive".into(),
+                "Finish the migration.".into(),
+            ],
+        }]
+    );
+
+    // 5. agy + session_id + resume_turn=false
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Agy,
+            cwd: cwd.clone(),
+            name: Some("Paf".into()),
+            model: Some("gemini-4-neon-high".into()),
+            session_id: Some("conv-2".into()),
+            resume_turn: false,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Paf".into()),
+            cmd: vec![
+                "/fake/hypersession".into(),
+                "run-agent".into(),
+                "--cli".into(),
+                "agy".into(),
+                "--".into(),
+                "agy".into(),
+                "--conversation".into(),
+                "conv-2".into(),
+            ],
+        }]
+    );
+
+    // 6. omp without session_id -> fresh launch with --model
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Omp,
+            cwd: cwd.clone(),
+            name: Some("Jack".into()),
+            model: Some("anthropic/claude-sonnet-5-5".into()),
+            session_id: None,
+            resume_turn: false,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd: cwd.clone(),
+            title: Some("Jack".into()),
+            cmd: vec![
+                "omp".into(),
+                "--model".into(),
+                "anthropic/claude-sonnet-5-5".into(),
+            ],
+        }]
+    );
+
+    // 7. agy without session_id -> run-agent wrapped fresh launch with --model
+    backend
+        .restore_agent(&RestoreAgentRequest {
+            cli: AgentCli::Agy,
+            cwd: cwd.clone(),
+            name: Some("Groot".into()),
+            model: Some("gemini-4-neon-high".into()),
+            session_id: None,
+            resume_turn: false,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.take_calls(),
+        vec![Call::LaunchTab {
+            socket: "unix:/tmp/kitty-1".into(),
+            cwd,
+            title: Some("Groot".into()),
+            cmd: vec![
+                "/fake/hypersession".into(),
+                "run-agent".into(),
+                "--cli".into(),
+                "agy".into(),
+                "--".into(),
+                "agy".into(),
+                "--model".into(),
+                "gemini-4-neon-high".into(),
+            ],
+        }]
+    );
 }

@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use hypersession_core::{AppConfig, Store, AgentCli, AgentStatus};
-use hypersession_daemon::{CreateAgentParams, DaemonRuntime};
+use hypersession_core::{
+    AppConfig, AttentionItem, AttentionReason, PendingQuestion, QuestionOption, Store, AgentCli,
+    AgentStatus,
+};
+use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use support::FakeAgentBackend;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -904,4 +907,252 @@ async fn create_agent_can_spawn_directly_on_main_with_pool_and_without_worktree(
         git(&canonical_main, &["branch", "--show-current"]).trim(),
         "main"
     );
+}
+
+fn interrupted_agent(
+    id: &str,
+    name: &str,
+    cli: AgentCli,
+    repo_path: PathBuf,
+    worktree_path: Option<PathBuf>,
+    previous_status: Option<AgentStatus>,
+    session_id: Option<&str>,
+) -> hypersession_core::Agent {
+    let now = "2026-12-25T10:00:00Z".to_string();
+    hypersession_core::Agent {
+        id: id.into(),
+        cli,
+        name: name.into(),
+        adopted: false,
+        pid: 0,
+        proc_start_time: None,
+        kitty_socket: None,
+        kitty_window_id: None,
+        session_id: session_id.map(str::to_string),
+        session_name: None,
+        transcript_path: None,
+        repo_path,
+        worktree_path,
+        branch_name: Some(format!("agent/{}", name.to_lowercase())),
+        model: Some("anthropic/claude-sonnet-5-5".into()),
+        status: AgentStatus::Interrupted,
+        previous_status,
+        last_summary: Some("was working on auth".into()),
+        needs_from_user: Some("Pick an option".into()),
+        pending_question: Some(PendingQuestion {
+            request_id: "q-1".into(),
+            question: "Which DB?".into(),
+            options: vec![QuestionOption {
+                id: "1".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            }],
+            multi_select: false,
+            questions: Vec::new(),
+            current_index: 0,
+            answered: Vec::new(),
+            raw_html: None,
+            created_at: now.clone(),
+        }),
+        last_turn_source: None,
+        last_cursor: None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn restore_agent_updates_in_place_syncs_attention_and_handles_focus_and_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("alpha");
+    init_real_repo(&repo);
+    let wt_running = tmp.path().join("alpha-running");
+    let wt_needs = tmp.path().join("alpha-needs");
+    let wt_missing = tmp.path().join("alpha-missing");
+    std::fs::create_dir_all(&wt_running).unwrap();
+    std::fs::create_dir_all(&wt_needs).unwrap();
+
+    let backend = Arc::new(FakeAgentBackend::default().with_kitty_spawn());
+    let (runtime, store) = make_runtime(tmp.path(), vec![tmp.path().to_path_buf()], backend.clone());
+
+    let a_running = interrupted_agent(
+        "omp-run",
+        "Milou",
+        AgentCli::Omp,
+        repo.clone(),
+        Some(wt_running.clone()),
+        Some(AgentStatus::Running),
+        Some("sess-run"),
+    );
+    let a_needs = interrupted_agent(
+        "agy-needs",
+        "Paf",
+        AgentCli::Agy,
+        repo.clone(),
+        Some(wt_needs.clone()),
+        Some(AgentStatus::NeedsInput),
+        Some("conv-needs"),
+    );
+    let a_missing = interrupted_agent(
+        "omp-miss",
+        "Ghost",
+        AgentCli::Omp,
+        repo.clone(),
+        Some(wt_missing.clone()),
+        Some(AgentStatus::Running),
+        Some("sess-miss"),
+    );
+    let a_live = hypersession_core::Agent {
+        id: "omp-live".into(),
+        status: AgentStatus::Idle,
+        previous_status: None,
+        pending_question: None,
+        needs_from_user: None,
+        ..a_running.clone()
+    };
+
+    for a in [&a_running, &a_needs, &a_missing, &a_live] {
+        store.upsert_agent(a).unwrap();
+    }
+    for (id, name) in [
+        ("omp-run", "Milou"),
+        ("agy-needs", "Paf"),
+        ("omp-miss", "Ghost"),
+    ] {
+        store
+            .upsert_attention(&AttentionItem {
+                id: format!("att-{id}"),
+                agent_id: id.into(),
+                agent_name: name.into(),
+                reason: AttentionReason::Interrupted,
+                summary: "stopped".into(),
+                needs_from_user: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            })
+            .unwrap();
+    }
+    store.set_focus(Some("omp-live")).unwrap();
+
+    // 1. list_stopped_agents returns only Interrupted agents.
+    let stopped = runtime.list_stopped_agents().unwrap();
+    assert_eq!(stopped.len(), 3);
+
+    // 2. Reject restoring a non-Interrupted agent.
+    let err = runtime
+        .restore_agent(RestoreAgentParams {
+            agent: Some("omp-live".into()),
+            focus: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("interrupted"));
+
+    // 3. Reject restoring when working dir is missing without recreating or mutating DB.
+    let err = runtime
+        .restore_agent(RestoreAgentParams {
+            agent: Some("omp-miss".into()),
+            focus: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("missing")
+            || err.to_string().to_lowercase().contains("exist")
+    );
+    assert!(!wt_missing.exists());
+    assert_eq!(
+        store.get_agent("omp-miss").unwrap().unwrap().status,
+        AgentStatus::Interrupted
+    );
+
+    // 4. Single restore of previously Running agent: defaults resume_turn=true, shifts focus, removes attention.
+    let restored_run = runtime
+        .restore_agent(RestoreAgentParams {
+            agent: Some("omp-run".into()),
+            resume_turn: None,
+            prompt: None,
+            focus: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored_run.id, "omp-run");
+    assert_eq!(restored_run.name, "Milou");
+    assert_eq!(restored_run.worktree_path, Some(wt_running));
+    assert_eq!(restored_run.branch_name.as_deref(), Some("agent/milou"));
+    assert_eq!(restored_run.status, AgentStatus::Running);
+    assert_eq!(restored_run.previous_status, None);
+    assert_eq!(restored_run.pending_question, None);
+    assert_eq!(restored_run.needs_from_user, None);
+    assert!(restored_run.pid > 0);
+    assert!(restored_run.kitty_window_id.is_some());
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("omp-run"));
+    assert!(
+        backend
+            .presented_agent_ids
+            .lock()
+            .unwrap()
+            .contains(&"omp-run".to_string())
+    );
+    assert!(
+        store
+            .list_attention()
+            .unwrap()
+            .iter()
+            .all(|i| i.agent_id != "omp-run")
+    );
+    let reqs = backend.restored.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].resume_turn);
+    drop(reqs);
+
+    // 5. Single restore of previously NeedsInput agent with focus=false: defaults resume_turn=false, Idle, clears question, syncs Idle attention.
+    let restored_needs = runtime
+        .restore_agent(RestoreAgentParams {
+            agent: Some("agy-needs".into()),
+            resume_turn: None,
+            prompt: None,
+            focus: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored_needs.status, AgentStatus::Idle);
+    assert_eq!(restored_needs.previous_status, None);
+    assert_eq!(restored_needs.pending_question, None);
+    assert_eq!(restored_needs.needs_from_user, None);
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("omp-run"));
+    let needs_att: Vec<_> = store
+        .list_attention()
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.agent_id == "agy-needs")
+        .collect();
+    assert_eq!(needs_att.len(), 1);
+    assert_eq!(needs_att[0].reason, AttentionReason::Idle);
+    let reqs = backend.restored.lock().unwrap();
+    assert!(!reqs[1].resume_turn);
+    drop(reqs);
+
+    // 6. Batch restore preserves Focus and reports partial failure for missing worktree.
+    let wt_batch_ok = tmp.path().join("alpha-batch-ok");
+    std::fs::create_dir_all(&wt_batch_ok).unwrap();
+    let a_batch_ok = interrupted_agent(
+        "omp-batch-ok",
+        "Gizmo",
+        AgentCli::Omp,
+        repo,
+        Some(wt_batch_ok),
+        Some(AgentStatus::Running),
+        Some("sess-batch"),
+    );
+    store.upsert_agent(&a_batch_ok).unwrap();
+    let batch = runtime.restore_all_interrupted(None, None).await.unwrap();
+    assert_eq!(batch.restored.len(), 1);
+    assert_eq!(batch.restored[0].id, "omp-batch-ok");
+    assert_eq!(batch.failed.len(), 1);
+    assert_eq!(batch.failed[0].agent_id, "omp-miss");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("omp-run"));
 }

@@ -57,9 +57,28 @@ enum Commands {
         #[arg(value_enum)]
         action: CtlAction,
 
+        /// Optional Agent ID or name for `restore`.
+        agent: Option<String>,
+
         /// Optional provider override for `switch-provider`.
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
+
+        /// Restore all Interrupted Agents (for `restore`).
+        #[arg(long)]
+        all: bool,
+
+        /// Reopen in Idle without continuing the interrupted turn (for `restore`).
+        #[arg(long)]
+        no_continue_turn: bool,
+
+        /// Optional explicit prompt when restoring a turn (for `restore`).
+        #[arg(long)]
+        prompt: Option<String>,
+
+        /// Do not shift logical or visual Focus to the restored Agent (for `restore`).
+        #[arg(long)]
+        no_focus: bool,
     },
     /// Receive CLI hook events synchronously without heavy runtime initialization.
     Hook {
@@ -107,6 +126,8 @@ enum CtlAction {
     ToggleVoice,
     SwitchProvider,
     FocusTui,
+    ListStopped,
+    Restore,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -192,7 +213,15 @@ async fn async_main(cli: Cli) -> Result<()> {
     });
 
     match cli.command {
-        Some(Commands::Ctl { action, provider }) => {
+        Some(Commands::Ctl {
+            action,
+            agent,
+            provider,
+            all,
+            no_continue_turn,
+            prompt,
+            no_focus,
+        }) => {
             let req = match action {
                 CtlAction::Status => CtlRequest::Status,
                 CtlAction::Mute => CtlRequest::Mute,
@@ -206,6 +235,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     provider: provider.map(Into::into),
                 },
                 CtlAction::FocusTui => CtlRequest::FocusTui,
+                CtlAction::ListStopped => CtlRequest::ListStopped,
+                CtlAction::Restore => CtlRequest::Restore {
+                    agent,
+                    all,
+                    resume_turn: no_continue_turn.then_some(false),
+                    prompt,
+                    focus: no_focus.then_some(false),
+                },
             };
             let resp = send_ctl_request(&socket_path, &req)
                 .await
