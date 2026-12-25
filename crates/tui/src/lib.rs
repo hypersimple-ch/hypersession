@@ -8,15 +8,18 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    DisableFocusChange, EnableFocusChange, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
 use hypersession_core::{
-    AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendOutcome, FrontendSnapshot,
-    OrchestratorRole, RuntimeFrontend, SummarizerState, VoiceState, AgentCli, AgentStatus,
+    AttentionReason, ContextUsage, CtlRequest, FrontendCommand, FrontendError, FrontendOutcome,
+    FrontendSnapshot, OrchestratorRole, RuntimeFrontend, SummarizerState, VoiceState, AgentCli,
+    AgentStatus,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -253,10 +256,21 @@ pub fn handle_key_event(key: KeyEvent) -> KeyAction {
     }
 }
 
+/// Dispatches terminal lifecycle events (such as `Event::FocusLost`) through the frontend seam.
+pub async fn handle_terminal_event(
+    event: &Event,
+    frontend: &dyn RuntimeFrontend,
+) -> Result<(), FrontendError> {
+    if matches!(event, Event::FocusLost) {
+        let _ = frontend.execute(FrontendCommand::TuiFocusLost).await?;
+    }
+    Ok(())
+}
+
 pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableFocusChange)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -566,7 +580,11 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                 KeyAction::None => {}
                             }
                         }
-                        Some(Ok(_)) => {}
+                        Some(Ok(ev)) => {
+                            if let Err(err) = handle_terminal_event(&ev, frontend.as_ref()).await {
+                                error!(%err, "failed to handle terminal event");
+                            }
+                        }
                         Some(Err(err)) => return Err(err),
                         None => break,
                     }
@@ -578,7 +596,11 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
     .await;
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableFocusChange,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
     res
 }

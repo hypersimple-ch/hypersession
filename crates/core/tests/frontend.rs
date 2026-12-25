@@ -202,6 +202,7 @@ fn frontend_types_roundtrip_json() {
             agent_id: "w-1".into(),
             force: true,
         },
+        FrontendCommand::TuiFocusLost,
     ];
     for cmd in commands {
         let s = serde_json::to_string(&cmd).unwrap();
