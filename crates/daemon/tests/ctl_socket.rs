@@ -357,5 +357,28 @@ async fn ctl_list_stopped_and_restore_roundtrip() {
     .unwrap();
     assert!(matches!(resp, CtlResponse::Err { .. }));
 
+    // restore with both all=true and a non-empty agent returns Err
+    let resp = send_ctl_request(
+        &sock,
+        &CtlRequest::Restore {
+            agent: Some("agy-2".into()),
+            all: true,
+            resume_turn: None,
+            prompt: None,
+            focus: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    match resp {
+        CtlResponse::Err { error } => {
+            assert!(
+                error.contains("all") && error.contains("agent"),
+                "unexpected error: {error}"
+            );
+        }
+        other => panic!("expected Err when both all and agent are set, got {other:?}"),
+    }
+
     server.shutdown().await;
 }
