@@ -7,7 +7,7 @@ use chrono::Utc;
 use hypersession_core::{
     ContextUsage, OrchestratorMessage, OrchestratorRole, PromptDialogueRole, PromptDialogueTurn,
     PromptRefinementInput, PromptRefinementMode, ToolSpec, TurnBoundaryDecision, TurnSummarizer,
-    VoiceProvider, VoiceState, Worker, WorkerStatus,
+    VoiceProvider, VoiceState, WorkerStatus,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
@@ -172,45 +172,53 @@ async fn wait_for_focus_tools(
     !*cancel_rx.borrow()
 }
 
+fn send_cancelled_completion(
+    done_tx: &watch::Sender<bool>,
+    tx: &mpsc::UnboundedSender<ToolCompletion>,
+    call_id: String,
+    name: String,
+    arguments: Value,
+) {
+    let _ = done_tx.send(true);
+    let _ = tx.send(ToolCompletion {
+        call_id,
+        name,
+        arguments,
+        output: Value::Null,
+        cancelled: true,
+        transcript_watermark: None,
+        clear_transcript_on_error: false,
+    });
+}
+
+async fn refine_and_apply_prompt(
+    summarizer: &TurnSummarizer,
+    mode: PromptRefinementMode,
+    dialogue: Vec<PromptDialogueTurn>,
+    target_field: &str,
+    arguments: &mut Value,
+    cancel_rx: &watch::Receiver<bool>,
+) -> bool {
+    let input = PromptRefinementInput { mode, dialogue };
+    let refined = summarizer.refine_prompt(&input).await;
+    if *cancel_rx.borrow() {
+        return false;
+    }
+    if !refined.trim().is_empty()
+        && let Some(obj) = arguments.as_object_mut()
+    {
+        obj.insert(target_field.to_string(), Value::String(refined));
+    }
+    true
+}
+
 fn has_non_empty_str_arg(args: &Value, key: &str) -> bool {
     args.get(key)
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty())
 }
 
-fn resolve_worker_for_transcript(
-    runtime: &DaemonRuntime,
-    worker_arg: Option<&str>,
-) -> Option<Worker> {
-    let store = runtime.store();
-    let trimmed = worker_arg.map(str::trim).filter(|s| !s.is_empty());
-    let Some(query) = trimmed else {
-        let focus_id = store.get_focus().ok().flatten()?;
-        return store.get_worker(&focus_id).ok().flatten();
-    };
-    if let Ok(Some(exact)) = store.get_worker(query) {
-        return Some(exact);
-    }
-    let lower = query.to_lowercase();
-    let workers = store.list_workers(false).ok()?;
-    if let Some(w) = workers.iter().find(|w| w.name.to_lowercase() == lower) {
-        return Some(w.clone());
-    }
-    let mut matches = workers.into_iter().filter(|w| {
-        w.id.to_lowercase().contains(&lower) || w.name.to_lowercase().contains(&lower)
-    });
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
-}
-
 fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) -> bool {
-    if arguments.get("option").is_some_and(|v| !v.is_null()) {
-        return true;
-    }
     if arguments
         .get("mode")
         .and_then(Value::as_str)
@@ -219,8 +227,12 @@ fn is_dispatch_answering_question(arguments: &Value, runtime: &DaemonRuntime) ->
     {
         return false;
     }
+    if arguments.get("option").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
     let worker_arg = arguments.get("worker").and_then(Value::as_str);
-    resolve_worker_for_transcript(runtime, worker_arg)
+    runtime
+        .find_target_worker(worker_arg)
         .is_some_and(|w| w.status == WorkerStatus::NeedsInput && w.pending_question.is_some())
 }
 
@@ -1320,7 +1332,14 @@ impl OrchestratorHarness {
                     } else {
                         Vec::new()
                     };
-                let changes_focus = matches!(name.as_str(), "switch_focus" | "create_worker");
+                let changes_focus = match name.as_str() {
+                    "switch_focus" => true,
+                    "create_worker" => arguments
+                        .get("focus")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    _ => false,
+                };
                 let transcript_plan = plan_tool_transcript(
                     &name,
                     &arguments,
@@ -1342,16 +1361,13 @@ impl OrchestratorHarness {
                     if !pending_focus_waits.is_empty()
                         && !wait_for_focus_tools(pending_focus_waits, &mut cancel_rx_check).await
                     {
-                        let _ = done_tx.send(true);
-                        let _ = tx.send(ToolCompletion {
-                            call_id: call_id_task,
-                            name: name_task,
-                            arguments: args_for_log,
-                            output: Value::Null,
-                            cancelled: true,
-                            transcript_watermark: None,
-                            clear_transcript_on_error: false,
-                        });
+                        send_cancelled_completion(
+                            &done_tx,
+                            &tx,
+                            call_id_task,
+                            name_task,
+                            args_for_log,
+                        );
                         return;
                     }
                     let (transcript_watermark, clear_transcript_on_error) = match transcript_plan {
@@ -1367,25 +1383,24 @@ impl OrchestratorHarness {
                             dialogue,
                             watermark,
                         } => {
-                            let input = PromptRefinementInput { mode, dialogue };
-                            let refined = summarizer.refine_prompt(&input).await;
-                            if *cancel_rx_check.borrow() {
-                                let _ = done_tx.send(true);
-                                let _ = tx.send(ToolCompletion {
-                                    call_id: call_id_task,
-                                    name: name_task,
-                                    arguments: args_for_log,
-                                    output: Value::Null,
-                                    cancelled: true,
-                                    transcript_watermark: None,
-                                    clear_transcript_on_error: false,
-                                });
-                                return;
-                            }
-                            if !refined.trim().is_empty()
-                                && let Some(obj) = arguments.as_object_mut()
+                            if !refine_and_apply_prompt(
+                                &summarizer,
+                                mode,
+                                dialogue,
+                                target_field,
+                                &mut arguments,
+                                &cancel_rx_check,
+                            )
+                            .await
                             {
-                                obj.insert(target_field.to_string(), Value::String(refined));
+                                send_cancelled_completion(
+                                    &done_tx,
+                                    &tx,
+                                    call_id_task,
+                                    name_task,
+                                    args_for_log,
+                                );
+                                return;
                             }
                             (Some(watermark), false)
                         }
@@ -1395,30 +1410,25 @@ impl OrchestratorHarness {
                             dialogue,
                             watermark,
                         } => {
-                            if !is_dispatch_answering_question(&arguments, &runtime) {
-                                let input = PromptRefinementInput {
-                                    mode: PromptRefinementMode::Dispatch,
+                            if !is_dispatch_answering_question(&arguments, &runtime)
+                                && !refine_and_apply_prompt(
+                                    &summarizer,
+                                    PromptRefinementMode::Dispatch,
                                     dialogue,
-                                };
-                                let refined = summarizer.refine_prompt(&input).await;
-                                if *cancel_rx_check.borrow() {
-                                    let _ = done_tx.send(true);
-                                    let _ = tx.send(ToolCompletion {
-                                        call_id: call_id_task,
-                                        name: name_task,
-                                        arguments: args_for_log,
-                                        output: Value::Null,
-                                        cancelled: true,
-                                        transcript_watermark: None,
-                                        clear_transcript_on_error: false,
-                                    });
-                                    return;
-                                }
-                                if !refined.trim().is_empty()
-                                    && let Some(obj) = arguments.as_object_mut()
-                                {
-                                    obj.insert("message".to_string(), Value::String(refined));
-                                }
+                                    "message",
+                                    &mut arguments,
+                                    &cancel_rx_check,
+                                )
+                                .await
+                            {
+                                send_cancelled_completion(
+                                    &done_tx,
+                                    &tx,
+                                    call_id_task,
+                                    name_task,
+                                    args_for_log,
+                                );
+                                return;
                             }
                             (Some(watermark), false)
                         }

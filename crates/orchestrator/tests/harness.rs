@@ -4313,3 +4313,235 @@ async fn harness_sleep_disconnect_eof_and_provider_switch_clear_transcript_buffe
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
+    use hypersession_core::{DispatchMode, PendingQuestion, QuestionOption};
+
+    let refined = "Interrupt the worker and switch the auth middleware to RS256.";
+    let (url, captured, _server) = spawn_refiner_mock(vec![(
+        "200 OK",
+        refiner_ok_body(refined),
+        Duration::ZERO,
+    )])
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("SUMMARIZER_API_URL".into(), url);
+    env.insert("SUMMARIZER_API_KEY".into(), "sk-interrupt-opt".into());
+    env.insert("SUMMARIZER_MODEL".into(), "gemini-3.5-flash-lite".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut nav = sample_worker("w-nav", "Nav", WorkerStatus::NeedsInput);
+    nav.pending_question = Some(PendingQuestion {
+        request_id: "q-1".into(),
+        question: "Which algorithm?".into(),
+        options: vec![
+            QuestionOption {
+                id: "1".into(),
+                label: "HS256".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "2".into(),
+                label: "RS256".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        raw_html: None,
+        created_at: "2026-12-25T00:00:00Z".into(),
+    });
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-int-opt".into()),
+        transcript: "Actually stop it and tell it to switch the auth middleware to RS256.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-int-opt".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({
+            "message": "switch to RS256",
+            "mode": "interrupt",
+            "option": 1
+        }),
+    });
+
+    wait_for("interrupt+option dispatch completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-int-opt")
+    })
+    .await;
+
+    assert_eq!(backend.answers.lock().unwrap().len(), 0);
+    {
+        let dispatches = backend.dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].mode, DispatchMode::Interrupt);
+        assert_eq!(dispatches[0].message, refined);
+    }
+    assert_eq!(captured.lock().await.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_create_worker_focus_false_does_not_serialize_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hs.db");
+    let sock = dir.path().join("hs.sock");
+    let mut env = HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    let store = Arc::new(Store::open(&db).unwrap());
+    let nav = sample_worker("w-nav", "Nav", WorkerStatus::Idle);
+    store.upsert_worker(&nav).unwrap();
+    store.set_focus(Some("w-nav")).unwrap();
+
+    let backend = Arc::new(fake_backend::FakeWorkerBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+
+    let release_create = Arc::new(tokio::sync::Notify::new());
+    struct GatedCreateWorkerTool {
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl Tool for GatedCreateWorkerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "create_worker".into(),
+                group: "workers.lifecycle".into(),
+                description: "Gated test stub for create_worker".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "focus": { "type": "boolean" }
+                    }
+                }),
+            }
+        }
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> Result<Value, String> {
+            self.release.notified().await;
+            Ok(json!({ "worker": { "id": "w-bg", "name": "Bg", "status": "idle" } }))
+        }
+    }
+    registry.register(Arc::new(GatedCreateWorkerTool {
+        release: release_create.clone(),
+    }));
+
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+    let harness = OrchestratorHarness::new(
+        runtime,
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-create-bg".into(),
+        name: "create_worker".into(),
+        arguments: json!({ "project": "alpha", "focus": false }),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-dispatch-nav".into(),
+        name: "dispatch_to_worker".into(),
+        arguments: json!({ "worker": "Nav", "message": "run checks" }),
+    });
+
+    let dispatch_done = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == "c-dispatch-nav")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    release_create.notify_waiters();
+    assert!(
+        dispatch_done.is_ok(),
+        "dispatch_to_worker must not wait for create_worker with focus: false"
+    );
+
+    wait_for("background create_worker completed", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-create-bg")
+    })
+    .await;
+
+    handle.shutdown().await;
+}

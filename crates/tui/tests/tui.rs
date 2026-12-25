@@ -1222,7 +1222,7 @@ fn settings_save_notice_reports_summarizer_changes_apply_immediately() {
         "voice-only notice should not claim summarizer requires reconnect: {voice_notice}"
     );
 
-    let mut both = SettingsState::new(base);
+    let mut both = SettingsState::new(base.clone());
     both.config.summarizer_api_url = "https://api.openai.com/v1/chat/completions".into();
     both.config.openai_realtime_voice = "alloy".into();
     let both_notice = both.save_notice();
@@ -1231,5 +1231,29 @@ fn settings_save_notice_reports_summarizer_changes_apply_immediately() {
             && both_notice.contains("immediately")
             && both_notice.contains("reconnect"),
         "unexpected combined notice: {both_notice}"
+    );
+
+    let mut gemini_key_only = SettingsState::new(base.clone());
+    gemini_key_only.config.gemini_api_key = Some("gm-new".into());
+    let gemini_notice = gemini_key_only.save_notice();
+    let gemini_lower = gemini_notice.to_ascii_lowercase();
+    assert!(
+        gemini_lower.contains("summarizer")
+            && gemini_lower.contains("immediately")
+            && gemini_lower.contains("realtime voice")
+            && gemini_lower.contains("reconnect"),
+        "unexpected gemini_api_key notice: {gemini_notice}"
+    );
+
+    let mut openai_key_only = SettingsState::new(base);
+    openai_key_only.config.openai_api_key = Some("oa-new".into());
+    let openai_notice = openai_key_only.save_notice();
+    let openai_lower = openai_notice.to_ascii_lowercase();
+    assert!(
+        openai_lower.contains("summarizer")
+            && openai_lower.contains("immediately")
+            && openai_lower.contains("realtime voice")
+            && openai_lower.contains("reconnect"),
+        "unexpected openai_api_key notice: {openai_notice}"
     );
 }

@@ -569,6 +569,9 @@ impl SettingsState {
     }
 
     pub fn save_notice(&self) -> String {
+        let shared_key_changed = self.config.gemini_api_key != self.original.gemini_api_key
+            || self.config.openai_api_key != self.original.openai_api_key;
+
         let immediate_changed = self.config.default_worker_cli != self.original.default_worker_cli
             || self.config.default_worker_model != self.original.default_worker_model
             || self.config.project_roots != self.original.project_roots
@@ -584,10 +587,8 @@ impl SettingsState {
             || self.config.elevenlabs_realtime_voice != self.original.elevenlabs_realtime_voice
             || self.config.elevenlabs_language != self.original.elevenlabs_language
             || self.config.elevenlabs_api_base_url != self.original.elevenlabs_api_base_url
-            || self.config.openai_api_key != self.original.openai_api_key
             || self.config.openai_realtime_model != self.original.openai_realtime_model
             || self.config.openai_realtime_voice != self.original.openai_realtime_voice
-            || self.config.gemini_api_key != self.original.gemini_api_key
             || self.config.gemini_live_model != self.original.gemini_live_model
             || self.config.gemini_live_voice != self.original.gemini_live_voice
             || self.config.gemini_language != self.original.gemini_language
@@ -595,17 +596,20 @@ impl SettingsState {
             || self.config.gemini_custom_vocabulary != self.original.gemini_custom_vocabulary
             || self.config.gemini_api_base_url != self.original.gemini_api_base_url;
 
-        match (immediate_changed, reconnect_changed) {
-            (true, true) => {
+        match (immediate_changed, reconnect_changed, shared_key_changed) {
+            (false, false, true) => {
+                "Settings saved. Summarizer key changes apply immediately; Realtime voice uses the new key on next reconnect.".to_string()
+            }
+            (true, true, _) | (true, false, true) | (false, true, true) => {
                 "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately; voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
-            (true, false) => {
+            (true, false, false) => {
                 "Settings saved. Worker defaults, project roots, and summarizer settings apply immediately.".to_string()
             }
-            (false, true) => {
+            (false, true, false) => {
                 "Settings saved. Voice settings and voice API key changes apply on next voice reconnect.".to_string()
             }
-            (false, false) => "Settings saved.".to_string(),
+            (false, false, false) => "Settings saved.".to_string(),
         }
     }
 }

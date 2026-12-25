@@ -515,6 +515,62 @@ async fn summarizer_applies_config_and_settings_entries_live_across_clones() {
 }
 
 #[tokio::test]
+async fn summarizer_apply_settings_entries_ignores_invalid_unrelated_fields() {
+    use std::collections::HashMap;
+
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "status": "completed",
+                    "summary": "Refreshed despite invalid voice_speed.",
+                    "needs_from_user": null
+                }).to_string()
+            }
+        }]
+    })
+    .to_string();
+    let (url, cap, handle) = spawn_http_server("200 OK", body).await;
+
+    let summarizer = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "old-model".into(),
+    );
+    let mut entries: HashMap<String, Option<String>> = HashMap::new();
+    entries.insert("voice_speed".into(), Some("oops".into()));
+    entries.insert("voice_provider".into(), Some("invalid-provider".into()));
+    entries.insert("summarizer_api_url".into(), Some(url));
+    entries.insert("summarizer_api_key".into(), Some("key-fresh".into()));
+    entries.insert("summarizer_model".into(), Some("model-fresh".into()));
+    summarizer.apply_settings_entries(&entries);
+
+    let input = SummaryInput {
+        worker_name: "Nav".into(),
+        reason: AttentionReason::Completed,
+        pending_question_text: None,
+        error_message: None,
+        transcript: vec![TranscriptExcerpt {
+            role: "assistant".into(),
+            text: "Done.".into(),
+        }],
+    };
+    let res = summarizer.summarize(&input).await;
+    assert!(
+        !res.used_fallback,
+        "summarizer must refresh even when unrelated settings are invalid"
+    );
+    handle.await.unwrap();
+    assert_eq!(res.summary, "Refreshed despite invalid voice_speed.");
+    let req = cap.lock().await.clone().expect("request captured");
+    assert!(
+        req.to_ascii_lowercase()
+            .contains("authorization: bearer key-fresh")
+    );
+    assert!(req.contains("\"model\":\"model-fresh\""));
+}
+
+#[tokio::test]
 async fn refine_prompt_sends_system_prompt_modes_dialogue_and_preserves_long_output() {
     let sys_lower = PROMPT_REFINEMENT_SYSTEM_PROMPT.to_ascii_lowercase();
     for needle in [
