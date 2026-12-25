@@ -47,6 +47,20 @@ fn install_is_idempotent_non_destructive_and_preserves_existing_hooks_and_extens
 
     // Dedicated hypersession key added with expected events
     let hs = &parsed["hypersession"];
+    assert_eq!(hs["SessionStart"][0]["type"], "command");
+    assert_eq!(
+        hs["SessionStart"][0]["command"],
+        "/usr/local/bin/hypersession hook agy"
+    );
+    assert_eq!(hs["SessionStart"][0]["timeout"], 3);
+    assert!(hs["SessionStart"][0].get("hooks").is_none());
+    assert_eq!(hs["PreInvocation"][0]["type"], "command");
+    assert_eq!(
+        hs["PreInvocation"][0]["command"],
+        "/usr/local/bin/hypersession hook agy"
+    );
+    assert_eq!(hs["PreInvocation"][0]["timeout"], 3);
+    assert!(hs["PreInvocation"][0].get("hooks").is_none());
     assert_eq!(hs["PreToolUse"][0]["matcher"], "ask_question");
     assert_eq!(
         hs["PreToolUse"][0]["hooks"][0]["command"],

@@ -102,6 +102,8 @@ pub fn build_hypersession_hooks_group(hypersession_bin: &str) -> Value {
     let command = format!("{} hook agy", quote_command_if_needed(hypersession_bin));
     let hook_entry = json!([{ "type": "command", "command": command, "timeout": 3 }]);
     json!({
+        "SessionStart": hook_entry.clone(),
+        "PreInvocation": hook_entry.clone(),
         "PreToolUse": [
             {
                 "matcher": "ask_question",
