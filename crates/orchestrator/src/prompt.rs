@@ -1,11 +1,15 @@
 use hypersession_core::{
-    AttentionItem, OrchestratorMessage, OrchestratorRole, Store, ToolSpec, Worker, WorkerStatus,
+    AttentionItem, OrchestratorMessage, OrchestratorRole, Store, StoreError, ToolSpec,
+    TurnSummarizer, Worker, WorkerStatus,
 };
 use hypersession_voice::SessionConfig;
 
 pub const MAX_HISTORY_ENTRIES: usize = 40;
 pub const MAX_HISTORY_ENTRY_CHARS: usize = 600;
 pub const DEFAULT_HISTORY_CHAR_BUDGET: usize = 4_000;
+pub const COMPACT_MIN_UNCOMPACTED_ENTRIES: usize = 12;
+pub const COMPACT_KEEP_RECENT_ENTRIES: usize = 6;
+pub const COMPACT_MIN_UNCOMPACTED_CHARS: usize = 2_000;
 
 /// Snapshot of dynamic runtime state fed into a `PromptProfile`.
 #[derive(Debug, Clone, Default)]
@@ -13,6 +17,7 @@ pub struct PromptContext {
     pub workers: Vec<Worker>,
     pub focused_worker_id: Option<String>,
     pub attention_queue: Vec<AttentionItem>,
+    pub history_summary: Option<String>,
     pub history_text: Option<String>,
     pub resumed_from_sleep: bool,
 }
@@ -163,15 +168,24 @@ Match the user's spoken language (French or English)."
         parts.push(lines.join("\n"));
     }
 
+    let history_summary = context
+        .history_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let history_text = context
         .history_text
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if context.resumed_from_sleep || history_text.is_some() {
+    if context.resumed_from_sleep || history_summary.is_some() || history_text.is_some() {
         let mut resume_block = String::from(
             "Session resumed from idle standby: continue the ongoing conversation seamlessly without greeting again or re-introducing yourself. Respond directly to what the user is saying now using the recent context and current Worker state.",
         );
+        if let Some(summary) = history_summary {
+            resume_block.push_str("\nEarlier conversation summary:\n");
+            resume_block.push_str(summary);
+        }
         if let Some(history) = history_text {
             resume_block.push_str("\nRecent conversation context (oldest to newest):\n");
             resume_block.push_str(history);
@@ -279,8 +293,43 @@ fn sanitize_history_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Compacts older uncompacted SQLite `orchestrator_messages` into a rolling summary
+/// stored in `state`, leaving the newest `COMPACT_KEEP_RECENT_ENTRIES` messages verbatim.
+pub async fn compact_orchestrator_history(
+    store: &Store,
+    summarizer: &TurnSummarizer,
+) -> Result<bool, StoreError> {
+    let existing = store.get_orchestrator_history_summary()?;
+    let (prev_summary, cursor) = match &existing {
+        Some((s, c)) => (Some(s.as_str()), Some(c.as_str())),
+        None => (None, None),
+    };
+    let uncompacted = store.list_orchestrator_messages_since(cursor, 200)?;
+    if uncompacted.len() <= COMPACT_KEEP_RECENT_ENTRIES {
+        return Ok(false);
+    }
+    let total_chars: usize = uncompacted.iter().map(|m| m.text.chars().count()).sum();
+    if uncompacted.len() < COMPACT_MIN_UNCOMPACTED_ENTRIES
+        && total_chars < COMPACT_MIN_UNCOMPACTED_CHARS
+    {
+        return Ok(false);
+    }
+    let split_idx = uncompacted.len() - COMPACT_KEEP_RECENT_ENTRIES;
+    let to_compact = &uncompacted[..split_idx];
+    let last_id = to_compact[to_compact.len() - 1].id.clone();
+    let summary = summarizer
+        .compact_conversation_history(prev_summary, to_compact)
+        .await;
+    if summary.trim().is_empty() {
+        return Ok(false);
+    }
+    store.set_orchestrator_history_summary(&summary, &last_id)?;
+    Ok(true)
+}
+
 /// Builds a provider-neutral `SessionConfig` by reading live Workers, Focus,
-/// Attention Queue, and recent conversation history from `store`.
+/// Attention Queue, rolling history summary, and post-cursor recent conversation history
+/// from `store`.
 pub fn build_session_config(
     profile: &dyn PromptProfile,
     store: &Store,
@@ -290,8 +339,12 @@ pub fn build_session_config(
     let workers = store.list_workers(false).unwrap_or_default();
     let focused_worker_id = store.get_focus().unwrap_or(None);
     let attention_queue = store.list_attention().unwrap_or_default();
+    let (history_summary, cursor) = match store.get_orchestrator_history_summary().unwrap_or(None) {
+        Some((summary, cursor)) => (Some(summary), Some(cursor)),
+        None => (None, None),
+    };
     let messages = store
-        .list_orchestrator_messages(MAX_HISTORY_ENTRIES)
+        .list_orchestrator_messages_since(cursor.as_deref(), MAX_HISTORY_ENTRIES)
         .unwrap_or_default();
     let history_text =
         format_conversation_history_with_workers(&messages, DEFAULT_HISTORY_CHAR_BUDGET, &workers);
@@ -300,6 +353,7 @@ pub fn build_session_config(
         workers,
         focused_worker_id,
         attention_queue,
+        history_summary,
         history_text,
         resumed_from_sleep,
     };

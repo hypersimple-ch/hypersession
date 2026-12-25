@@ -24,7 +24,8 @@ pub use projects::{
 };
 pub use store::{Store, StoreError};
 pub use summarizer::{
-    SUMMARIZER_SYSTEM_PROMPT, SummaryInput, SummaryResult, TranscriptExcerpt, TurnSummarizer,
-    build_user_prompt, compact_text, deterministic_fallback_summary,
+    HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS, SUMMARIZER_SYSTEM_PROMPT,
+    SummaryInput, SummaryResult, TranscriptExcerpt, TurnSummarizer, build_user_prompt,
+    compact_text, deterministic_compact_history, deterministic_fallback_summary,
 };
 pub use types::*;

@@ -405,3 +405,88 @@ fn load_default_worker_settings_parses_case_insensitive_cli() {
     assert_eq!(cli, Some(WorkerCli::Omp));
     assert_eq!(model, None);
 }
+
+#[test]
+fn store_persists_orchestrator_history_summary_cursor_and_messages_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("summary.db")).unwrap();
+
+    assert_eq!(store.get_orchestrator_history_summary().unwrap(), None);
+
+    for i in 1..=5 {
+        store
+            .append_orchestrator_message(&OrchestratorMessage {
+                id: format!("m{i}"),
+                role: if i % 2 == 1 {
+                    OrchestratorRole::User
+                } else {
+                    OrchestratorRole::Assistant
+                },
+                text: format!("msg {i}"),
+                tool_name: None,
+                tool_ok: None,
+                provider: Some(VoiceProvider::Gemini),
+                created_at: format!("2026-12-24T00:00:0{i}Z"),
+                updated_at: format!("2026-12-24T00:00:0{i}Z"),
+            })
+            .unwrap();
+    }
+
+    // None cursor falls back to full tail up to limit.
+    let all = store.list_orchestrator_messages_since(None, 10).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0].id, "m1");
+    assert_eq!(all[4].id, "m5");
+
+    // Missing cursor falls back to list_orchestrator_messages(limit).
+    let missing = store
+        .list_orchestrator_messages_since(Some("nonexistent"), 2)
+        .unwrap();
+    assert_eq!(
+        missing.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m4", "m5"]
+    );
+
+    // Persist summary + cursor atomically.
+    store
+        .set_orchestrator_history_summary("Discussed auth and billing.", "m2")
+        .unwrap();
+    let (summary, cursor) = store
+        .get_orchestrator_history_summary()
+        .unwrap()
+        .expect("summary and cursor present");
+    assert_eq!(summary, "Discussed auth and billing.");
+    assert_eq!(cursor, "m2");
+
+    let since = store
+        .list_orchestrator_messages_since(Some(&cursor), 10)
+        .unwrap();
+    assert_eq!(
+        since.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m3", "m4", "m5"]
+    );
+
+    // Limit returns the newest `limit` messages strictly after cursor, oldest to newest.
+    let limited = store
+        .list_orchestrator_messages_since(Some(&cursor), 2)
+        .unwrap();
+    assert_eq!(
+        limited.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m4", "m5"]
+    );
+
+    // Update summary and advance cursor.
+    store
+        .set_orchestrator_history_summary("Updated rolling summary.", "m4")
+        .unwrap();
+    let (summary2, cursor2) = store.get_orchestrator_history_summary().unwrap().unwrap();
+    assert_eq!(summary2, "Updated rolling summary.");
+    assert_eq!(cursor2, "m4");
+    let since2 = store
+        .list_orchestrator_messages_since(Some(&cursor2), 10)
+        .unwrap();
+    assert_eq!(
+        since2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m5"]
+    );
+}

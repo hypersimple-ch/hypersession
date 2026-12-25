@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use hypersession_core::{
-    AppConfig, AttentionReason, Store, SummaryInput, TranscriptExcerpt, TurnSummarizer,
+    AppConfig, AttentionReason, HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
+    OrchestratorMessage, OrchestratorRole, Store, SummaryInput, TranscriptExcerpt, TurnSummarizer,
+    VoiceProvider, deterministic_compact_history,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -207,4 +209,158 @@ async fn summarizer_falls_back_deterministically_on_missing_key_http_error_bad_j
 
     // Silence unused imports warning check
     let _ = (AppConfig::from_map, Store::open_in_memory);
+}
+
+fn sample_msg(
+    id: &str,
+    role: OrchestratorRole,
+    text: &str,
+    tool_name: Option<&str>,
+    tool_ok: Option<bool>,
+) -> OrchestratorMessage {
+    OrchestratorMessage {
+        id: id.into(),
+        role,
+        text: text.into(),
+        tool_name: tool_name.map(str::to_string),
+        tool_ok,
+        provider: Some(VoiceProvider::Gemini),
+        created_at: "2026-12-25T00:00:00Z".into(),
+        updated_at: "2026-12-25T00:00:00Z".into(),
+    }
+}
+
+#[tokio::test]
+async fn summarizer_compacts_conversation_history_via_http_endpoint() {
+    let long_response = format!(
+        "Decision: keep JWT middleware. Nav updated. {}",
+        "detail ".repeat(150)
+    );
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": long_response
+            }
+        }]
+    })
+    .to_string();
+
+    let (url, captured, handle) = spawn_http_server("200 OK", body).await;
+    let summarizer = TurnSummarizer::new(url, Some("sk-compact".into()), "gpt-4.1-mini".into());
+    let messages = vec![
+        sample_msg("m1", OrchestratorRole::User, "How is Nav?", None, None),
+        sample_msg(
+            "m2",
+            OrchestratorRole::Tool,
+            "list_workers ok",
+            Some("list_workers"),
+            Some(true),
+        ),
+        sample_msg(
+            "m3",
+            OrchestratorRole::Assistant,
+            "Nav is done; Auth needs JWT decision.",
+            None,
+            None,
+        ),
+    ];
+
+    let result = summarizer
+        .compact_conversation_history(Some("Earlier: kicked off Auth."), &messages)
+        .await;
+    handle.await.unwrap();
+
+    assert!(result.starts_with("Decision: keep JWT middleware. Nav updated."));
+    assert!(result.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
+    assert!(result.ends_with('…'));
+
+    let raw_req = captured.lock().await.clone().expect("request captured");
+    assert!(
+        raw_req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-compact")
+    );
+    let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(req_body).unwrap();
+    assert_eq!(payload["model"], "gpt-4.1-mini");
+    assert_eq!(
+        payload["messages"][0]["content"],
+        HISTORY_COMPACTION_SYSTEM_PROMPT
+    );
+    let user_content = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(user_content.contains("Previous summary:\nEarlier: kicked off Auth."));
+    assert!(user_content.contains("[User] How is Nav?"));
+    assert!(user_content.contains("[Tool] list_workers ok"));
+    assert!(user_content.contains("[Orchestrator] Nav is done; Auth needs JWT decision."));
+}
+
+#[tokio::test]
+async fn summarizer_compact_history_falls_back_deterministically_and_deprioritizes_tool_ok() {
+    let messages = vec![
+        sample_msg("m1", OrchestratorRole::User, "Check Auth", None, None),
+        sample_msg(
+            "m2",
+            OrchestratorRole::Tool,
+            "list_workers ok",
+            Some("list_workers"),
+            Some(true),
+        ),
+        sample_msg(
+            "m3",
+            OrchestratorRole::Assistant,
+            "Auth waiting on OAuth URL.",
+            None,
+            None,
+        ),
+    ];
+
+    // Missing API key falls back deterministically and omits bare "<tool> ok".
+    let unconfigured = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gpt-4.1-mini".into(),
+    );
+    let fb = unconfigured
+        .compact_conversation_history(Some("Init"), &messages)
+        .await;
+    assert!(fb.contains("Init"));
+    assert!(fb.contains("U: Check Auth"));
+    assert!(fb.contains("O: Auth waiting on OAuth URL."));
+    assert!(!fb.contains("list_workers ok"));
+    assert!(fb.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
+
+    // HTTP 500 error also falls back deterministically.
+    let (err_url, _, handle) = spawn_http_server("500 Internal Server Error", "{}".into()).await;
+    let http_err = TurnSummarizer::new(err_url, Some("sk-test".into()), "gpt-4.1-mini".into());
+    let fb_err = http_err
+        .compact_conversation_history(Some("Init"), &messages)
+        .await;
+    handle.await.unwrap();
+    assert_eq!(fb_err, fb);
+
+    // When no conversational turns exist, bare tool lines are retained.
+    let tool_only = vec![sample_msg(
+        "t1",
+        OrchestratorRole::Tool,
+        "list_workers ok",
+        Some("list_workers"),
+        Some(true),
+    )];
+    let compact_tool = deterministic_compact_history(None, &tool_only, MAX_COMPACTED_HISTORY_CHARS);
+    assert!(compact_tool.contains("T: list_workers ok"));
+
+    // Respects max_chars bound even with very long inputs.
+    let huge = vec![
+        sample_msg("h1", OrchestratorRole::User, &"x".repeat(500), None, None),
+        sample_msg(
+            "h2",
+            OrchestratorRole::Assistant,
+            &"y".repeat(500),
+            None,
+            None,
+        ),
+    ];
+    let bounded =
+        deterministic_compact_history(Some(&"p".repeat(600)), &huge, MAX_COMPACTED_HISTORY_CHARS);
+    assert!(bounded.chars().count() <= MAX_COMPACTED_HISTORY_CHARS);
 }
