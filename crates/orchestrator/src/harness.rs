@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -141,6 +141,7 @@ pub struct OrchestratorHarness {
     last_synced_tools: Vec<ToolSpec>,
     compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
+    announced_attention_ids: HashSet<String>,
 }
 
 impl OrchestratorHarness {
@@ -182,6 +183,7 @@ impl OrchestratorHarness {
             last_synced_tools: Vec::new(),
             compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
+            announced_attention_ids: HashSet::new(),
         }
     }
 
@@ -593,8 +595,28 @@ impl OrchestratorHarness {
             return;
         }
         match self.runtime.drain_attention_queue().await {
-            Ok((TurnBoundaryDecision::None, _)) => {}
-            Ok((_decision, Some(prompt))) => {
+            Ok((TurnBoundaryDecision::None, _)) => {
+                self.announced_attention_ids.clear();
+            }
+            Ok((decision, Some(prompt))) => {
+                let items: &[hypersession_core::AttentionItem] = match decision {
+                    TurnBoundaryDecision::None => &[],
+                    TurnBoundaryDecision::ConfirmNext { ref item } => std::slice::from_ref(item),
+                    TurnBoundaryDecision::Briefing { ref items } => items.as_slice(),
+                };
+                let current_ids: HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
+                let has_unannounced = items
+                    .iter()
+                    .any(|it| !self.announced_attention_ids.contains(&it.id));
+                self.announced_attention_ids
+                    .retain(|id| current_ids.contains(id.as_str()));
+                if !has_unannounced {
+                    return;
+                }
+                for it in items {
+                    self.announced_attention_ids.insert(it.id.clone());
+                }
+
                 if let Some(session) = self.session.as_mut() {
                     if let Err(err) = session.send_user_text_and_respond(&prompt).await {
                         warn!(%err, "failed to send Turn Boundary prompt to session");

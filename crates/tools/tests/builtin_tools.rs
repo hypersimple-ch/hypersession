@@ -493,12 +493,12 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
         .execute("drain_attention_queue", json!({}), ToolContext::default())
         .await;
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["decision"]["kind"], "auto_focus");
+    assert_eq!(r["decision"]["kind"], "confirm_next");
     assert!(
         r["prompt"]
             .as_str()
             .unwrap()
-            .contains("[TURN_BOUNDARY:AUTO_FOCUS]")
+            .contains("[TURN_BOUNDARY:CONFIRM_NEXT]")
     );
 
     // 12. cancel_worker

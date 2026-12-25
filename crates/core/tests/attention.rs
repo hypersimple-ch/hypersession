@@ -60,7 +60,7 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
     assert_eq!(format_turn_boundary_prompt(&d0), None);
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("w2"));
 
-    // 1 waiting -> AutoFocus, sets focus, removes from queue
+    // 1 waiting -> ConfirmNext, keeps focus unchanged, keeps item queued
     store
         .upsert_attention(&attention_item(
             "a1",
@@ -74,14 +74,15 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
         .unwrap();
     let d1 = evaluate_turn_boundary(&store).unwrap();
     match &d1 {
-        TurnBoundaryDecision::AutoFocus { item } => assert_eq!(item.worker_id, "w1"),
-        other => panic!("expected AutoFocus, got {other:?}"),
+        TurnBoundaryDecision::ConfirmNext { item } => assert_eq!(item.worker_id, "w1"),
+        other => panic!("expected ConfirmNext, got {other:?}"),
     }
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
-    assert!(store.list_attention().unwrap().is_empty());
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w2"));
+    assert_eq!(store.list_attention().unwrap().len(), 1);
     let prompt1 = format_turn_boundary_prompt(&d1).unwrap();
-    assert!(prompt1.starts_with("[TURN_BOUNDARY:AUTO_FOCUS]"));
+    assert!(prompt1.starts_with("[TURN_BOUNDARY:CONFIRM_NEXT]"));
     assert!(prompt1.contains("Auth"));
+    assert!(prompt1.contains("needs_input"));
     assert!(prompt1.contains("Pick PKCE or implicit"));
 
     // >1 waiting -> Briefing, keeps focus unchanged, preserves queue
@@ -116,7 +117,7 @@ fn evaluate_turn_boundary_handles_zero_one_and_many_waiting_workers() {
         }
         other => panic!("expected Briefing, got {other:?}"),
     }
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w2"));
     assert_eq!(store.list_attention().unwrap().len(), 2);
     let prompt2 = format_turn_boundary_prompt(&d2).unwrap();
     assert!(prompt2.starts_with("[TURN_BOUNDARY:BRIEFING]"));

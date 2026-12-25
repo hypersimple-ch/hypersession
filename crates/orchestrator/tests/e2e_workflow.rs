@@ -7,7 +7,7 @@
 //! - `DaemonRuntime` + `WorkerBackend` seam
 //! - `OrchestratorHarness` + `RealtimeModel` adapters + `UltraBriefBilingualProfile`
 //! - `AudioIo` seam (10ms AEC3 + resampler loop)
-//! - Turn Boundary auto-drain (1 waiting -> AUTO_FOCUS + present_worker; >1 -> BRIEFING)
+//! - Turn Boundary auto-drain (1 waiting -> CONFIRM_NEXT without Focus shift; >1 -> BRIEFING)
 //! - Focused keyboard-initiated completion -> silent context injection (NO response.create)
 //! - Hands-free speech wake from standby without PTT
 //! - Live streaming user and assistant transcript deltas
@@ -664,7 +664,8 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         "expected summarizer HTTP server to be called"
     );
 
-    // Turn Boundary auto-drain with 1 waiting Worker -> [TURN_BOUNDARY:AUTO_FOCUS] + present_worker.
+    // Turn Boundary auto-drain with 1 waiting Worker -> [TURN_BOUNDARY:CONFIRM_NEXT] keeping Focus unchanged.
+    worker_backend.presented_worker_ids.lock().unwrap().clear();
     let mut w1_ref = store.get_worker(&w1_id).unwrap().unwrap();
     w1_ref.last_turn_source = Some(TurnSource::Voice);
     store.upsert_worker(&w1_ref).unwrap();
@@ -679,24 +680,23 @@ async fn e2e_multi_worker_voice_tools_turn_boundary_silent_sync_and_ctl() {
         })
         .await
         .unwrap();
-    let msgs = wait_for_ws_predicate(&backend.capture, "AUTO_FOCUS turn boundary", |msgs| {
+    let msgs = wait_for_ws_predicate(&backend.capture, "CONFIRM_NEXT turn boundary", |msgs| {
         msgs.iter().any(|m| {
             m["type"] == "conversation.item.create"
                 && m["item"]["content"][0]["text"]
                     .as_str()
-                    .is_some_and(|t| t.contains("[TURN_BOUNDARY:AUTO_FOCUS]"))
+                    .is_some_and(|t| t.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"))
         })
     })
     .await;
     assert!(msgs.iter().any(|m| m["type"] == "response.create"));
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w-two"));
     assert!(
         worker_backend
             .presented_worker_ids
             .lock()
             .unwrap()
-            .iter()
-            .any(|id| id == &w1_id)
+            .is_empty()
     );
 
     // Multiple waiting Workers on response.done Turn Boundary -> [TURN_BOUNDARY:BRIEFING] keeping focus unchanged.

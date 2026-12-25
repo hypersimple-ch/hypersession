@@ -2,17 +2,15 @@ use crate::{AttentionItem, Store, StoreError, TurnBoundaryDecision};
 
 /// Evaluates the SQLite Attention Queue at a Turn Boundary:
 /// - 0 waiting -> `TurnBoundaryDecision::None`
-/// - 1 waiting -> sets Focus to that Worker, removes it from the queue, returns `AutoFocus`
-/// - >1 waiting -> keeps Focus unchanged, returns `Briefing`
+/// - 1 waiting -> keeps Focus unchanged, keeps item queued, returns `ConfirmNext`
+/// - >1 waiting -> keeps Focus unchanged, keeps queue intact, returns `Briefing`
 pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, StoreError> {
     let items = store.list_attention()?;
     match items.len() {
         0 => Ok(TurnBoundaryDecision::None),
         1 => {
             let item = items.into_iter().next().expect("len == 1");
-            store.set_focus(Some(&item.worker_id))?;
-            let _ = store.remove_attention_for_worker(&item.worker_id)?;
-            Ok(TurnBoundaryDecision::AutoFocus { item })
+            Ok(TurnBoundaryDecision::ConfirmNext { item })
         }
         _ => Ok(TurnBoundaryDecision::Briefing { items }),
     }
@@ -23,16 +21,16 @@ pub fn evaluate_turn_boundary(store: &Store) -> Result<TurnBoundaryDecision, Sto
 pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<String> {
     match decision {
         TurnBoundaryDecision::None => None,
-        TurnBoundaryDecision::AutoFocus { item } => {
+        TurnBoundaryDecision::ConfirmNext { item } => {
             let needs = item
                 .needs_from_user
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| format!(" Besoin pour avancer : {s}."))
+                .map(|s| format!(" Besoin : {s}."))
                 .unwrap_or_default();
             Some(format!(
-                "[TURN_BOUNDARY:AUTO_FOCUS] Focus basculé sur \"{}\" ({}). Résumé : {}.{} Annonce-le en 1 phrase très courte (max 15 mots), sans préambule.",
+                "[TURN_BOUNDARY:CONFIRM_NEXT] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre, signale brièvement que le Worker \"{}\" est maintenant \"{}\" ({}),{} puis demande confirmation avant de passer à la suite. Une fois confirmé, appelle `switch_focus` et redonne le contexte (nom du Worker et état actuel) avant d'aborder le point.",
                 item.worker_name,
                 item.reason.as_str(),
                 item.summary,
@@ -42,7 +40,7 @@ pub fn format_turn_boundary_prompt(decision: &TurnBoundaryDecision) -> Option<St
         TurnBoundaryDecision::Briefing { items } => {
             let mut lines = Vec::with_capacity(items.len() + 1);
             lines.push(
-                "[TURN_BOUNDARY:BRIEFING] Plusieurs Workers attendent (Focus inchangé). Briefing ultra-court : 1 bribe par Worker (nom + besoin), puis demande en 3-5 mots sur lequel passer :"
+                "[TURN_BOUNDARY:BRIEFING] Focus inchangé (aucune bascule ni enchaînement automatique). Attends la fin de l'échange en cours sans interrompre. Résume brièvement chaque Worker en attente (nom + état actuel + besoin), puis demande confirmation pour passer à la suite et lequel traiter. Avant d'aborder le point choisi, appelle `switch_focus` et redonne le contexte (nom du Worker et état actuel) :"
                     .to_string(),
             );
             for item in items {
@@ -85,7 +83,7 @@ pub fn format_silent_context_sync(
 pub fn preview_turn_boundary(items: &[AttentionItem]) -> TurnBoundaryDecision {
     match items.len() {
         0 => TurnBoundaryDecision::None,
-        1 => TurnBoundaryDecision::AutoFocus {
+        1 => TurnBoundaryDecision::ConfirmNext {
             item: items[0].clone(),
         },
         _ => TurnBoundaryDecision::Briefing {

@@ -378,19 +378,13 @@ impl DaemonRuntime {
 
     /// Evaluates the Attention Queue at a Turn Boundary:
     /// - 0 waiting -> `TurnBoundaryDecision::None`
-    /// - 1 waiting -> auto-Focus (SQLite + Kitty `focus_window`) and dequeue
+    /// - 1 waiting -> `ConfirmNext` while keeping Focus unchanged and the item queued
     /// - >1 waiting -> `Briefing` of every waiting Worker while keeping Focus unchanged
     pub async fn drain_attention_queue(
         &self,
     ) -> Result<(TurnBoundaryDecision, Option<String>), DaemonError> {
         let decision = evaluate_turn_boundary(&self.store)?;
         let prompt = format_turn_boundary_prompt(&decision);
-
-        if let TurnBoundaryDecision::AutoFocus { ref item } = decision
-            && let Some(worker) = self.store.get_worker(&item.worker_id)?
-        {
-            let _ = self.backend.present_worker(&worker).await;
-        }
 
         if !matches!(decision, TurnBoundaryDecision::None) {
             self.emit_runtime_event(RuntimeEvent::TurnBoundary {

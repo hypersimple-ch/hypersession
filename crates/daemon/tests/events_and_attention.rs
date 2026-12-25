@@ -228,7 +228,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
     assert!(p0.is_none());
     assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
 
-    // 1 waiting -> AutoFocus (DB + Kitty focus_window + dequeue)
+    // 1 waiting -> ConfirmNext (Focus unchanged, queue retained, no Kitty focus_window)
     runtime
         .process_worker_event(WorkerEvent::NeedsInput {
             cli: WorkerCli::Agy,
@@ -245,14 +245,11 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
     let (d1, p1) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(d1, TurnBoundaryDecision::AutoFocus { ref item } if item.worker_id == w1_id));
-    assert!(p1.unwrap().starts_with("[TURN_BOUNDARY:AUTO_FOCUS]"));
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
-    assert!(store.list_attention().unwrap().is_empty());
-    assert_eq!(
-        *transport.presented_worker_ids.lock().unwrap(),
-        vec![w1_id.clone()]
-    );
+    assert!(matches!(d1, TurnBoundaryDecision::ConfirmNext { ref item } if item.worker_id == w1_id));
+    assert!(p1.unwrap().starts_with("[TURN_BOUNDARY:CONFIRM_NEXT]"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
+    assert_eq!(store.list_attention().unwrap().len(), 1);
+    assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
 
     // >1 waiting -> Briefing (Focus unchanged, queue retained, no Kitty focus_window)
     transport.presented_worker_ids.lock().unwrap().clear();
@@ -284,7 +281,7 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         other => panic!("expected Briefing, got {other:?}"),
     }
     assert!(p2.unwrap().starts_with("[TURN_BOUNDARY:BRIEFING]"));
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 2);
     assert!(transport.presented_worker_ids.lock().unwrap().is_empty());
 }

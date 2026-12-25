@@ -161,7 +161,8 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
     rev_rx.changed().await.unwrap();
     assert!(*rev_rx.borrow() > rev_before);
 
-    // Clear Focus, re-enqueue attention, and verify Turn Boundary AutoFocus works cleanly too.
+    // Clear Focus, re-enqueue attention, and verify Turn Boundary ConfirmNext keeps Focus unchanged
+    // until switch_focus is explicitly called after confirmation.
     store.set_focus(None).unwrap();
     backend.presented_worker_ids.lock().unwrap().clear();
     store
@@ -178,8 +179,14 @@ async fn logical_focus_works_for_non_kitty_worker_with_noop_present_worker() {
         .unwrap();
 
     let (decision, prompt) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(decision, TurnBoundaryDecision::AutoFocus { .. }));
+    assert!(matches!(decision, TurnBoundaryDecision::ConfirmNext { .. }));
     assert!(prompt.is_some());
+    assert!(store.get_focus().unwrap().is_none());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
+    assert!(backend.presented_worker_ids.lock().unwrap().is_empty());
+
+    // After confirmation, switch_focus shifts Focus, clears the queue, and presents the worker.
+    runtime.switch_focus(&worker.id).await.unwrap();
     assert_eq!(store.get_focus().unwrap().as_deref(), Some("headless-1"));
     assert!(store.list_attention().unwrap().is_empty());
     assert_eq!(

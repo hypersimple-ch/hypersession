@@ -23,7 +23,7 @@ impl Tool for DrainAttentionQueueTool {
         ToolSpec {
             name: "drain_attention_queue".to_string(),
             group: GROUP_ATTENTION.to_string(),
-            description: "Evaluate the Attention Queue at a Turn Boundary (0 -> none, 1 -> auto-Focus, >1 -> Briefing).".to_string(),
+            description: "Evaluate the Attention Queue at a Turn Boundary (0 -> none, 1 -> confirm_next without shifting Focus, >1 -> briefing without shifting Focus).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {},

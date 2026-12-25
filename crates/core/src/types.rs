@@ -243,7 +243,7 @@ pub struct AttentionItem {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnBoundaryDecision {
     None,
-    AutoFocus { item: AttentionItem },
+    ConfirmNext { item: AttentionItem },
     Briefing { items: Vec<AttentionItem> },
 }
 

@@ -110,8 +110,10 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
     assert!(instructions.contains("NEVER compress"));
     assert!(instructions.contains("do NOT wait until the Worker finishes"));
     assert!(instructions.contains("agy` ingests dispatched messages mid-turn"));
-    assert!(instructions.contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
+    assert!(instructions.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
     assert!(instructions.contains("[TURN_BOUNDARY:BRIEFING]"));
+    assert!(instructions.contains("Never auto-chain"));
+    assert!(instructions.contains("restate the context"));
     assert!(instructions.contains("Current Focus: Auth (w1)"));
     assert!(instructions.contains("Auth [FOCUS]"));
     assert!(instructions.contains("Billing (id=w2"));

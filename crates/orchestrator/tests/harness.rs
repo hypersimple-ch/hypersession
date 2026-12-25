@@ -703,7 +703,7 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(state.lock().unwrap().sent_user_text.is_empty());
 
-    // 1 waiting -> AutoFocus + prompt.
+    // 1 waiting -> ConfirmNext + prompt, Focus unchanged, queue retained.
     let w1 = sample_worker("w1", "Auth", WorkerStatus::NeedsInput);
     store.upsert_worker(&w1).unwrap();
     store
@@ -714,12 +714,21 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
         provider: VoiceProvider::Openai,
         response_id: Some("r1".to_string()),
     });
-    wait_for("auto-focus prompt sent", || {
+    wait_for("confirm-next prompt sent", || {
         state.lock().unwrap().sent_user_text.len() == 1
     })
     .await;
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
-    assert!(state.lock().unwrap().sent_user_text[0].contains("[TURN_BOUNDARY:AUTO_FOCUS]"));
+    assert!(store.get_focus().unwrap().is_none());
+    assert_eq!(store.list_attention().unwrap().len(), 1);
+    assert!(state.lock().unwrap().sent_user_text[0].contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
+
+    // Repeating TurnBoundary with the same unconfirmed item must NOT re-announce it.
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r1b".to_string()),
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lock().unwrap().sent_user_text.len(), 1);
 
     // >1 waiting -> Briefing, Focus unchanged.
     let mut w2 = sample_worker("w2", "Billing", WorkerStatus::NeedsInput);
@@ -743,14 +752,98 @@ async fn harness_drains_turn_boundary_for_zero_one_and_many_waiting_workers() {
         state.lock().unwrap().sent_user_text.len() == 2
     })
     .await;
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some("w1"));
+    assert!(store.get_focus().unwrap().is_none());
     assert!(state.lock().unwrap().sent_user_text[1].contains("[TURN_BOUNDARY:BRIEFING]"));
 
     // Sanity check direct drain returns None once queue cleared.
+    store.remove_attention_for_worker("w1").unwrap();
     store.remove_attention_for_worker("w2").unwrap();
     store.remove_attention_for_worker("w3").unwrap();
     let (decision, _) = runtime.drain_attention_queue().await.unwrap();
     assert_eq!(decision, TurnBoundaryDecision::None);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_waits_for_turn_boundary_before_announcing_worker_state_change() {
+    let (runtime, store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Openai, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Openai,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("connect", || {
+        !state.lock().unwrap().connect_calls.is_empty()
+    })
+    .await;
+
+    // Register a worker and start an active voice exchange.
+    runtime
+        .process_worker_event(WorkerEvent::Registered {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            proc_start_time: Some(77),
+            cwd: PathBuf::from("/tmp/repo-wait"),
+            kitty_socket: None,
+            kitty_window_id: None,
+            session_id: Some("sess-wait".into()),
+            title: Some("Alpha".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+
+    model.emit(ModelEvent::SpeechStarted);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Worker completes while user is speaking -> must NOT interrupt immediately.
+    runtime
+        .process_worker_event(WorkerEvent::TurnCompleted {
+            cli: WorkerCli::Omp,
+            pid: 3001,
+            kitty_focused: Some(false),
+            error: None,
+            canceled: false,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        state.lock().unwrap().sent_user_text.is_empty(),
+        "must not interrupt active exchange before TurnBoundary"
+    );
+    assert_eq!(store.list_attention().unwrap().len(), 1);
+
+    // Once TurnBoundary fires, announce the state change naming the worker without shifting Focus.
+    model.emit(ModelEvent::SpeechStopped);
+    model.emit(ModelEvent::TurnBoundary {
+        provider: VoiceProvider::Openai,
+        response_id: Some("r-after".to_string()),
+    });
+    wait_for("deferred confirm-next prompt sent", || {
+        state.lock().unwrap().sent_user_text.len() == 1
+    })
+    .await;
+    let prompt = state.lock().unwrap().sent_user_text[0].clone();
+    assert!(prompt.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"));
+    assert!(prompt.contains("Alpha"));
+    assert!(store.get_focus().unwrap().is_none());
 
     handle.shutdown().await;
 }
