@@ -51,7 +51,8 @@ impl Tool for CreateAgentTool {
                     "useWorktree": { "type": "boolean", "description": "Use the reusable git worktree pool (default true)." },
                     "branchName": { "type": "string", "description": "Optional branch name to check out (defaults to a new agent/<name> branch). Pass an existing branch like 'main' to work directly on that branch." },
                     "baseBranch": { "type": "string", "description": "Optional local base branch or ref to branch from when creating a new branch (defaults to local main, master, then HEAD)." },
-                    "focus": { "type": "boolean", "description": "Switch Focus to the new Agent (default true)." }
+                    "focus": { "type": "boolean", "description": "Switch Focus to the new Agent (default true)." },
+                    "skip_clarification": { "type": "boolean", "description": "Set true only when the user explicitly asks to send directly or skip clarification questions." }
                 },
                 "required": ["project"]
             }),

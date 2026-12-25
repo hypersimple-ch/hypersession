@@ -2120,7 +2120,7 @@ async fn harness_idle_create_agent_without_prompt_launches_idle_and_shifts_focus
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
 
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -2853,7 +2853,7 @@ async fn harness_create_agent_refines_inline_prompt_and_preserves_buffer_when_id
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
 
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -3299,7 +3299,7 @@ async fn harness_dispatch_pending_question_and_answer_agent_question_bypass_refi
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -3537,7 +3537,7 @@ async fn harness_no_focus_dictation_survives_idle_create_agent_and_refines_subse
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
 
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -3750,7 +3750,7 @@ async fn harness_same_turn_switch_focus_and_dispatch_sequences_focus_and_clears_
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -3959,7 +3959,7 @@ async fn harness_same_turn_idle_create_agent_and_dispatch_sequences_focus() {
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -4129,7 +4129,7 @@ async fn harness_coordination_inspection_and_cancel_tools_clear_transcript_buffe
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -4617,7 +4617,7 @@ async fn harness_dispatch_interrupt_with_option_still_refines_prompt() {
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -4730,7 +4730,7 @@ async fn harness_create_agent_focus_false_does_not_serialize_dispatch() {
     let (model, state) =
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -5848,7 +5848,7 @@ async fn harness_active_focus_switches_isolate_transcript_buffer_and_same_focus_
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
 
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -6105,7 +6105,7 @@ async fn harness_supervisor_dispatch_gate_needs_clarification_holds_dispatch_and
         FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
 
     let harness = OrchestratorHarness::new(
-        runtime,
+        runtime.clone(),
         registry,
         make_models(model.clone()),
         Arc::new(UltraBriefBilingualProfile),
@@ -6198,7 +6198,17 @@ async fn harness_supervisor_dispatch_gate_needs_clarification_holds_dispatch_and
         "Refactor retry logic in reconnect.rs using exponential backoff capped at 250ms."
     );
 
-    gate_server.await.unwrap();
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        let reqs = captured.lock().await;
+        panic!(
+            "timed out waiting for gate server; got {} requests: {:?}",
+            reqs.len(),
+            reqs.iter().map(|r| gate_user_prompt_from_req(r)).collect::<Vec<_>>()
+        );
+    }
     let reqs = captured.lock().await;
     assert_eq!(reqs.len(), 2);
 
@@ -6225,6 +6235,576 @@ async fn harness_supervisor_dispatch_gate_needs_clarification_holds_dispatch_and
         req2_user.contains("Exponential backoff capped at 250ms."),
         "second user answer must be included on second gate call: {req2_user}"
     );
+
+    handle.shutdown().await;
+}
+
+fn gate_user_prompt_from_req(raw_req: &str) -> String {
+    let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
+    let json: Value = serde_json::from_str(body).unwrap();
+    json["messages"][1]["content"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn harness_supervisor_bypasses_clarification_for_skip_interrupt_short_steer_and_pending_question()
+{
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    let mut run = sample_agent("w-run", "Run", AgentStatus::Running);
+    run.pid = 1002;
+    let mut needs = sample_agent("w-needs", "Needs", AgentStatus::NeedsInput);
+    needs.pid = 1003;
+    needs.pending_question = Some(sample_pending_question("q-1"));
+    store.upsert_agent(&auth).unwrap();
+    store.upsert_agent(&run).unwrap();
+    store.upsert_agent(&needs).unwrap();
+    store.set_focus(Some("w-auth")).unwrap();
+
+    // Gate always tries to ask a clarification question; every bypass must coerce to allow_clarification: false and dispatch.
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            gate_needs_clarification_body("Should I do A or B?", Some("A")),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            gate_needs_clarification_body("Should I do A or B?", Some("A")),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            gate_needs_clarification_body("Should I do A or B?", Some("A")),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    cfg.prompt_clarification_mode = hypersession_core::PromptClarificationMode::Supervisor;
+    cfg.summarizer_api_url = gate_url;
+    cfg.summarizer_api_key = Some("sk-gate".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connection", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. skip_clarification: true on Idle agent dispatches with allow_clarification: false.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-1".into()),
+        transcript: "Refactor auth middleware and send directly.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-skip".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({
+            "message": "Refactor auth middleware",
+            "skip_clarification": true
+        }),
+    });
+    wait_for("c-skip output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-skip")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 1);
+
+    // 2. mode: "interrupt" dispatches with allow_clarification: false.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-2".into()),
+        transcript: "Stop everything and revert auth.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-int".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({
+            "message": "Stop everything and revert auth",
+            "mode": "interrupt"
+        }),
+    });
+    wait_for("c-int output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-int")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 2);
+
+    // 3. Short mid-turn steer follow-up targeting a Running agent dispatches with allow_clarification: false.
+    runtime.switch_focus("w-run").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-3".into()),
+        transcript: "Also use snake_case for the new field.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-steer".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({
+            "message": "Also use snake_case for the new field",
+            "mode": "steer"
+        }),
+    });
+    wait_for("c-steer output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-steer")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 3);
+
+    // 4. NeedsInput pending_question free-text reply bypasses the Gate completely (no 4th HTTP request).
+    runtime.switch_focus("w-needs").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-4".into()),
+        transcript: "Use Postgres with a 5 minute timeout.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-ans".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({
+            "message": "Use Postgres with a 5 minute timeout."
+        }),
+    });
+    wait_for("c-ans output", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-ans")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 3);
+    assert_eq!(backend.answers.lock().unwrap().len(), 1);
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        let reqs = captured.lock().await;
+        panic!(
+            "timed out waiting for gate server; got {} requests: {:?}",
+            reqs.len(),
+            reqs.iter().map(|r| gate_user_prompt_from_req(r)).collect::<Vec<_>>()
+        );
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 3, "pending_question reply must bypass Gate HTTP");
+    for (idx, req) in reqs.iter().enumerate() {
+        let user_prompt = gate_user_prompt_from_req(req);
+        assert!(
+            user_prompt.contains("allow_clarification: false"),
+            "gate request {idx} must set allow_clarification: false: {user_prompt}"
+        );
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_caps_clarification_at_two_rounds_and_forces_dispatch() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    store.upsert_agent(&auth).unwrap();
+    store.set_focus(Some("w-auth")).unwrap();
+
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(vec![
+        (
+            "200 OK",
+            gate_needs_clarification_body("Round 1 question?", Some("Default 1")),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            gate_needs_clarification_body("Round 2 question?", Some("Default 2")),
+            Duration::ZERO,
+        ),
+        // Third call receives allow_clarification: false; even if LLM tries needs_clarification it must dispatch.
+        (
+            "200 OK",
+            gate_needs_clarification_body("Should never be asked!", Some("Nope")),
+            Duration::ZERO,
+        ),
+        // After successful dispatch, round resets back to 0 so a fresh task can clarify again.
+        (
+            "200 OK",
+            gate_needs_clarification_body("Fresh task question?", Some("Fresh default")),
+            Duration::ZERO,
+        ),
+    ])
+    .await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    cfg.prompt_clarification_mode = hypersession_core::PromptClarificationMode::Supervisor;
+    cfg.summarizer_api_url = gate_url;
+    cfg.summarizer_api_key = Some("sk-gate".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connection", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Round 0 -> needs_clarification (round 1).
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-1".into()),
+        transcript: "Build caching layer.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-r1".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Build caching layer" }),
+    });
+    wait_for("c-r1", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-r1")
+    })
+    .await;
+    assert!(backend.dispatches.lock().unwrap().is_empty());
+
+    // Round 1 -> needs_clarification (round 2).
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-2".into()),
+        transcript: "Use LRU.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-r2".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Build caching layer with LRU" }),
+    });
+    wait_for("c-r2", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-r2")
+    })
+    .await;
+    assert!(backend.dispatches.lock().unwrap().is_empty());
+
+    // Round 2 -> capped! allow_clarification MUST be false and dispatch MUST happen immediately.
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-3".into()),
+        transcript: "Max 512 entries.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-r3".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Build LRU caching layer with max 512 entries" }),
+    });
+    wait_for("c-r3", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-r3")
+    })
+    .await;
+    assert_eq!(backend.dispatches.lock().unwrap().len(), 1);
+
+    // Round reset after successful dispatch: once agent is Idle again, a fresh task starts at round 0 / 2 with allow_clarification: true.
+    store.upsert_agent(&auth).unwrap();
+    model.emit(ModelEvent::UserTranscriptCompleted {
+        item_id: Some("u-4".into()),
+        transcript: "Now redo metrics.".into(),
+    });
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-r4".into(),
+        name: "dispatch_to_agent".into(),
+        arguments: json!({ "message": "Redo metrics" }),
+    });
+    wait_for("c-r4", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-r4")
+    })
+    .await;
+    let r4_out = state
+        .lock()
+        .unwrap()
+        .sent_tool_outputs
+        .iter()
+        .find(|(id, _, _)| id == "c-r4")
+        .map(|(_, _, out)| out.clone())
+        .unwrap();
+    assert_eq!(r4_out["status"], "needs_clarification");
+    assert_eq!(r4_out["round"], 1);
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        let reqs = captured.lock().await;
+        panic!(
+            "timed out waiting for gate server; got {} requests: {:?}",
+            reqs.len(),
+            reqs.iter().map(|r| gate_user_prompt_from_req(r)).collect::<Vec<_>>()
+        );
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 4);
+    let p1 = gate_user_prompt_from_req(&reqs[0]);
+    let p2 = gate_user_prompt_from_req(&reqs[1]);
+    let p3 = gate_user_prompt_from_req(&reqs[2]);
+    let p4 = gate_user_prompt_from_req(&reqs[3]);
+    assert!(p1.contains("allow_clarification: true") && p1.contains("clarification_round: 0 / 2"));
+    assert!(p2.contains("allow_clarification: true") && p2.contains("clarification_round: 1 / 2"));
+    assert!(
+        p3.contains("allow_clarification: false") && p3.contains("clarification_round: 2 / 2"),
+        "third round must cap and force allow_clarification: false: {p3}"
+    );
+    assert!(
+        p4.contains("allow_clarification: true") && p4.contains("clarification_round: 0 / 2"),
+        "successful dispatch must reset clarification round to 0: {p4}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_supervisor_resets_clarification_rounds_on_focus_switch_cancel_sleep_disconnect_and_coordination_tools()
+{
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let auth = sample_agent("w-auth", "Auth", AgentStatus::Idle);
+    let mut nav = sample_agent("w-nav", "Nav", AgentStatus::Idle);
+    nav.pid = 1002;
+    store.upsert_agent(&auth).unwrap();
+    store.upsert_agent(&nav).unwrap();
+    store.set_focus(Some("w-auth")).unwrap();
+
+    // Expect 5 reset cycles: each starts at 0 / 2 after the previous reset.
+    let mut responses = Vec::new();
+    for i in 0..5 {
+        responses.push((
+            "200 OK",
+            gate_needs_clarification_body(&format!("Q{i}?"), Some("Default")),
+            Duration::ZERO,
+        ));
+    }
+    let (gate_url, captured, gate_server) = spawn_refiner_mock(responses).await;
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    cfg.prompt_clarification_mode = hypersession_core::PromptClarificationMode::Supervisor;
+    cfg.summarizer_api_url = gate_url;
+    cfg.summarizer_api_key = Some("sk-gate".into());
+    cfg.summarizer_model = "gemini-3.5-flash-lite".into();
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(
+        &cfg,
+        store.clone(),
+        backend.clone(),
+    ));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Gemini, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Gemini,
+            idle_sleep_ms: 60_000,
+            idle_check_interval: Duration::from_millis(50),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let handle = harness.spawn_with_audio(None, false);
+    wait_for("initial connection", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    async fn trigger_round_one(
+        model: &FakeRealtimeModel,
+        state: &Arc<Mutex<FakeModelState>>,
+        call_id: &str,
+        item_id: &str,
+        text: &str,
+    ) {
+        model.emit(ModelEvent::UserTranscriptCompleted {
+            item_id: Some(item_id.into()),
+            transcript: text.into(),
+        });
+        model.emit(ModelEvent::ToolCallRequested {
+            call_id: call_id.into(),
+            name: "dispatch_to_agent".into(),
+            arguments: json!({ "message": text }),
+        });
+        wait_for(call_id, || {
+            state
+                .lock()
+                .unwrap()
+                .sent_tool_outputs
+                .iter()
+                .any(|(id, _, _)| id == call_id)
+        })
+        .await;
+    }
+
+    // 1. Trigger round 1, then active Focus switch w-auth -> w-nav -> w-auth resets round.
+    trigger_round_one(&model, &state, "c-1", "u-1", "Task one").await;
+    runtime.switch_focus("w-nav").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    runtime.switch_focus("w-auth").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Trigger round 1, then cancel_agent resets round.
+    trigger_round_one(&model, &state, "c-2", "u-2", "Task two").await;
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-cancel".into(),
+        name: "cancel_agent".into(),
+        arguments: json!({ "agent": "w-auth" }),
+    });
+    wait_for("c-cancel", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-cancel")
+    })
+    .await;
+
+    // 3. Trigger round 1, then unrelated coordination tool (list_agents) resets round.
+    trigger_round_one(&model, &state, "c-3", "u-3", "Task three").await;
+    model.emit(ModelEvent::ToolCallRequested {
+        call_id: "c-list".into(),
+        name: "list_agents".into(),
+        arguments: json!({}),
+    });
+    wait_for("c-list", || {
+        state
+            .lock()
+            .unwrap()
+            .sent_tool_outputs
+            .iter()
+            .any(|(id, _, _)| id == "c-list")
+    })
+    .await;
+
+    // 4. Trigger round 1, then disconnect and reconnect resets round.
+    trigger_round_one(&model, &state, "c-4", "u-4", "Task four").await;
+    model.emit(ModelEvent::Disconnected {
+        provider: VoiceProvider::Gemini,
+        reason: "network drop".into(),
+    });
+    wait_for("voice disconnected", || {
+        runtime.status().voice_state == VoiceState::Standby
+            || runtime.status().voice_state == VoiceState::Off
+    })
+    .await;
+    let _ = runtime.execute_ctl(CtlRequest::PttDown).await;
+    wait_for("reconnected after disconnect", || {
+        state.lock().unwrap().connect_calls.len() == 2
+    })
+    .await;
+    let _ = runtime.execute_ctl(CtlRequest::PttUp).await;
+
+    // 5. Trigger round 1, then standby sleep (via voice toggle off/on) resets round.
+    trigger_round_one(&model, &state, "c-5", "u-5", "Task five").await;
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
+    wait_for("slept on voice off", || {
+        state.lock().unwrap().close_count >= 1
+    })
+    .await;
+    let _ = runtime.execute_ctl(CtlRequest::TogglePause).await;
+    wait_for("reconnected after sleep", || {
+        state.lock().unwrap().connect_calls.len() == 3
+    })
+    .await;
+
+    if tokio::time::timeout(Duration::from_secs(2), gate_server)
+        .await
+        .is_err()
+    {
+        let reqs = captured.lock().await;
+        panic!(
+            "timed out waiting for gate server; got {} requests: {:?}",
+            reqs.len(),
+            reqs.iter().map(|r| gate_user_prompt_from_req(r)).collect::<Vec<_>>()
+        );
+    }
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 5);
+    for (idx, req) in reqs.iter().enumerate() {
+        let prompt = gate_user_prompt_from_req(req);
+        assert!(
+            prompt.contains("clarification_round: 0 / 2"),
+            "request {idx} must start at clarification_round: 0 / 2 after reset: {prompt}"
+        );
+    }
 
     handle.shutdown().await;
 }

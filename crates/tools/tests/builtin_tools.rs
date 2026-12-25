@@ -1937,6 +1937,28 @@ fn builtin_tool_policies_match_contract() {
     assert!(registry.deduplicates_dispatch("dispatch_to_agent"));
     assert!(!registry.deduplicates_dispatch("call_skill"));
 
+    // Optional skip_clarification boolean exposed on dispatch_to_agent, call_skill, create_agent.
+    let specs: std::collections::HashMap<_, _> = registry
+        .active_specs()
+        .into_iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    for tool_name in ["dispatch_to_agent", "call_skill", "create_agent"] {
+        let spec = &specs[tool_name];
+        assert_eq!(
+            spec.parameters["properties"]["skip_clarification"]["type"],
+            "boolean",
+            "{tool_name} must expose optional skip_clarification: boolean"
+        );
+        let required = spec.parameters["required"]
+            .as_array()
+            .expect("required must be an array");
+        assert!(
+            !required.iter().any(|v| v == "skip_clarification"),
+            "{tool_name}.skip_clarification must be optional"
+        );
+    }
+
     // Argument normalization: call_skill removes empty or whitespace-only prompt.
     let mut skill_args = json!({ "skill": "code-review", "prompt": "   " });
     registry.normalize_args("call_skill", &mut skill_args);
