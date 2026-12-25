@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod backend;
+pub mod compositor;
 pub mod discovery;
 pub mod git;
 pub mod hook;
@@ -22,6 +23,10 @@ pub use backend::{
     DEFAULT_RESTORE_PROMPT, FocusTuiOutcome, KittyAgentBackend, RestoreAgentRequest,
     SpawnAgentRequest, SpawnedAgentHandle, TuiWindowTarget, AgentBackend, AgentContext,
     AgentLivenessReport, resolve_transcript_path,
+};
+pub use compositor::{
+    ActiveWindow, ActiveWorkspace, CompositorControl, CompositorError, DEFAULT_HYPRCTL_TIMEOUT,
+    HyprlandCompositor, parse_active_window_json, parse_active_workspace_json,
 };
 pub use discovery::{
     DescriptorSource, DiscoveredAgent, DiscoveryPaths, discover_agents,

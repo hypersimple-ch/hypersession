@@ -10,6 +10,7 @@ use crate::adapters::{
     AgyDispatchConfig, AgentTarget, CliControlAction, cancel_agy, cancel_omp, control_agy,
     control_omp, dispatch_agy_slash_command_with_config, dispatch_agy_with_config, dispatch_omp,
 };
+use crate::compositor::{CompositorControl, HyprlandCompositor};
 use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
@@ -103,9 +104,18 @@ impl FocusTuiOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviousFocusTarget {
-    socket: String,
-    window_id: u64,
+enum PreviousFocusTarget {
+    KittyWindow {
+        socket: String,
+        window_id: u64,
+    },
+    HyprlandWindow {
+        address: String,
+        kitty_target: Option<(String, u64)>,
+    },
+    HyprlandWorkspace {
+        workspace_id: i64,
+    },
 }
 
 /// Target metadata identifying the Kitty window hosting the Hypersession TUI.
@@ -438,6 +448,7 @@ pub struct KittyAgentBackend {
     skill_paths: SkillSearchPaths,
     question_settle_delay: Duration,
     raise_hyprland_window: bool,
+    compositor: Arc<dyn CompositorControl>,
     previous_focus_target: std::sync::Mutex<Option<PreviousFocusTarget>>,
 }
 
@@ -453,6 +464,7 @@ impl KittyAgentBackend {
             skill_paths: SkillSearchPaths::default_paths(),
             question_settle_delay: DEFAULT_QUESTION_SETTLE_DELAY,
             raise_hyprland_window: true,
+            compositor: Arc::new(HyprlandCompositor::new()),
             previous_focus_target: std::sync::Mutex::new(None),
         }
     }
@@ -469,11 +481,50 @@ impl KittyAgentBackend {
         self
     }
 
-    /// Controls whether `focus_tui` also runs `hyprctl dispatch focuswindow pid:<kitty_pid>`
-    /// when `HYPRLAND_INSTANCE_SIGNATURE` is set. Disable in unit tests.
+    /// Controls whether `focus_tui` uses the compositor seam (Hyprland by default) when active.
+    /// Disable in unit tests that want Kitty-only behavior.
     pub fn with_hyprland_raise(mut self, enabled: bool) -> Self {
         self.raise_hyprland_window = enabled;
         self
+    }
+
+    /// Injects a custom compositor control adapter (e.g., a fake in tests).
+    pub fn with_compositor(mut self, compositor: Arc<dyn CompositorControl>) -> Self {
+        self.compositor = compositor;
+        self
+    }
+
+    async fn find_focused_kitty_window_for_pid(
+        &self,
+        pid: u32,
+        tui_socket: &str,
+        tui_window_id: u64,
+    ) -> Option<(String, u64)> {
+        let sockets = self.transport.discover_sockets().await.ok()?;
+        for sock in sockets {
+            if parse_kitty_pid_from_socket(&sock) != Some(pid) {
+                continue;
+            }
+            let Ok(windows) = self.transport.list_windows(&sock).await else {
+                continue;
+            };
+            if let Some(win) = windows
+                .iter()
+                .find(|w| {
+                    w.tab_focused
+                        && w.window_focused
+                        && !(w.socket == tui_socket && w.window_id == tui_window_id)
+                })
+                .or_else(|| {
+                    windows
+                        .iter()
+                        .find(|w| w.is_focused && !(w.socket == tui_socket && w.window_id == tui_window_id))
+                })
+            {
+                return Some((win.socket.clone(), win.window_id));
+            }
+        }
+        None
     }
 
     /// Overrides the settle delay between question keypresses and screen verification.
@@ -926,10 +977,30 @@ impl AgentBackend for KittyAgentBackend {
             }
         };
 
-        let tui_is_focused = cached_windows
+        let kitty_pid = target
+            .kitty_pid
+            .or_else(|| parse_kitty_pid_from_socket(&socket));
+        let use_compositor = self.raise_hyprland_window && self.compositor.is_active();
+        let active_window = if use_compositor {
+            self.compositor.active_window().await.ok().flatten()
+        } else {
+            None
+        };
+
+        let kitty_tui_is_focused = cached_windows
             .as_ref()
             .and_then(|wins| wins.iter().find(|w| w.window_id == window_id))
             .is_some_and(|w| w.is_focused);
+
+        let tui_is_focused = if use_compositor {
+            let os_window_focused = match (&active_window, kitty_pid) {
+                (Some(win), Some(kpid)) => win.pid == kpid,
+                _ => false,
+            };
+            kitty_tui_is_focused && os_window_focused
+        } else {
+            kitty_tui_is_focused
+        };
 
         if tui_is_focused {
             let prev = self
@@ -940,43 +1011,91 @@ impl AgentBackend for KittyAgentBackend {
             let Some(prev) = prev else {
                 return Ok(FocusTuiOutcome::TuiAlreadyFocused);
             };
-            return match self
-                .transport
-                .focus_window(&prev.socket, prev.window_id)
-                .await
-            {
-                Ok(()) => Ok(FocusTuiOutcome::PreviousWindowFocused),
-                Err(_) => Ok(FocusTuiOutcome::TuiAlreadyFocused),
+            return match prev {
+                PreviousFocusTarget::KittyWindow { socket, window_id } => {
+                    match self.transport.focus_window(&socket, window_id).await {
+                        Ok(()) => Ok(FocusTuiOutcome::PreviousWindowFocused),
+                        Err(_) => Ok(FocusTuiOutcome::TuiAlreadyFocused),
+                    }
+                }
+                PreviousFocusTarget::HyprlandWindow {
+                    address,
+                    kitty_target,
+                } => {
+                    if !use_compositor {
+                        return if let Some((ksock, kwid)) = kitty_target {
+                            match self.transport.focus_window(&ksock, kwid).await {
+                                Ok(()) => Ok(FocusTuiOutcome::PreviousWindowFocused),
+                                Err(_) => Ok(FocusTuiOutcome::TuiAlreadyFocused),
+                            }
+                        } else {
+                            Ok(FocusTuiOutcome::TuiAlreadyFocused)
+                        };
+                    }
+                    if self.compositor.focus_window_by_address(&address).await.is_err() {
+                        return Ok(FocusTuiOutcome::TuiAlreadyFocused);
+                    }
+                    if let Some((ksock, kwid)) = kitty_target {
+                        let _ = self.transport.focus_window(&ksock, kwid).await;
+                    }
+                    Ok(FocusTuiOutcome::PreviousWindowFocused)
+                }
+                PreviousFocusTarget::HyprlandWorkspace { workspace_id } => {
+                    if !use_compositor {
+                        return Ok(FocusTuiOutcome::TuiAlreadyFocused);
+                    }
+                    match self.compositor.switch_workspace(workspace_id).await {
+                        Ok(()) => Ok(FocusTuiOutcome::PreviousWindowFocused),
+                        Err(_) => Ok(FocusTuiOutcome::TuiAlreadyFocused),
+                    }
+                }
             };
         }
 
-        let previous = cached_windows.as_ref().and_then(|wins| {
-            wins.iter()
-                .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
-                .map(|w| PreviousFocusTarget {
-                    socket: w.socket.clone(),
-                    window_id: w.window_id,
-                })
-        });
+        let previous = if use_compositor {
+            match active_window {
+                Some(win) if kitty_pid == Some(win.pid) => cached_windows.as_ref().and_then(|wins| {
+                    wins.iter()
+                        .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
+                        .map(|w| PreviousFocusTarget::KittyWindow {
+                            socket: w.socket.clone(),
+                            window_id: w.window_id,
+                        })
+                }),
+                Some(win) => {
+                    let kitty_target = self
+                        .find_focused_kitty_window_for_pid(win.pid, &socket, window_id)
+                        .await;
+                    Some(PreviousFocusTarget::HyprlandWindow {
+                        address: win.address,
+                        kitty_target,
+                    })
+                }
+                None => self
+                    .compositor
+                    .active_workspace()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|ws| PreviousFocusTarget::HyprlandWorkspace {
+                        workspace_id: ws.id,
+                    }),
+            }
+        } else {
+            cached_windows.as_ref().and_then(|wins| {
+                wins.iter()
+                    .find(|w| w.is_focused && !(w.socket == socket && w.window_id == window_id))
+                    .map(|w| PreviousFocusTarget::KittyWindow {
+                        socket: w.socket.clone(),
+                        window_id: w.window_id,
+                    })
+            })
+        };
 
         self.transport.focus_window(&socket, window_id).await?;
 
-        let kitty_pid = target
-            .kitty_pid
-            .or_else(|| parse_kitty_pid_from_socket(&socket));
-        if self.raise_hyprland_window
-            && let Some(kpid) = kitty_pid
-            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
-                .is_some_and(|v| !v.is_empty())
-        {
-            let mut cmd = tokio::process::Command::new("hyprctl");
-            cmd.args(["dispatch", "focuswindow", &format!("pid:{kpid}")])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if let Ok(mut child) = cmd.spawn() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            }
+        if use_compositor && let Some(kpid) = kitty_pid {
+            let _ = self.compositor.focus_window_by_pid(kpid).await;
         }
 
         *self
