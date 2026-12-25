@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-pub const DEFAULT_IDLE_SLEEP_MS: u64 = 30_000;
+pub const DEFAULT_IDLE_SLEEP_MS: u64 = 15_000;
 pub const SILENCE_TAIL_FRAMES: usize = 16;
 pub const PRE_ROLL_FRAMES: usize = 12;
 pub const WAKE_AUDIO_MAX_FRAMES: usize = 200;
@@ -40,6 +40,11 @@ impl LocalSpeechDetector {
         self.noise_floor
     }
 
+    pub fn current_threshold(&self) -> f32 {
+        self.min_rms_threshold
+            .max(self.noise_floor * self.noise_floor_multiplier)
+    }
+
     pub fn reset(&mut self) {
         self.consecutive_speech_frames = 0;
     }
@@ -54,9 +59,7 @@ impl LocalSpeechDetector {
             return false;
         }
 
-        let threshold = self
-            .min_rms_threshold
-            .max(self.noise_floor * self.noise_floor_multiplier);
+        let threshold = self.current_threshold();
 
         if rms >= threshold {
             self.consecutive_speech_frames += 1;

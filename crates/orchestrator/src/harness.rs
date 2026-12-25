@@ -715,7 +715,7 @@ impl OrchestratorHarness {
         let rms = compute_rms(&samples);
 
         if self.session.is_some() {
-            if rms >= self.speech_detector.min_rms_threshold {
+            if rms >= self.speech_detector.current_threshold() {
                 self.mark_active();
             }
             if let Some(session) = self.session.as_mut()
