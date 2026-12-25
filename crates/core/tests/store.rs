@@ -1189,3 +1189,379 @@ fn reattach_interrupted_agent_only_updates_interrupted_rows() {
     assert_eq!(still_archived.last_summary, archived.last_summary);
     assert_eq!(still_archived.updated_at, "2026-12-25T10:07:00Z");
 }
+
+#[test]
+fn ledger_migrates_generation_and_discards_stale_summary_by_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gen_migration.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                session_name TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                previous_status TEXT,
+                attention_since TEXT,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO agents (
+                id, cli, name, adopted, pid, repo_path, status, last_summary, created_at, updated_at
+            ) VALUES (
+                'mig-1', 'agy', 'Migrated', 0, 1001, '/tmp/repo', 'idle', 'Initial',
+                '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z'
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Open twice to verify idempotent migration defaults generation to 0.
+    let store = Store::open(&db_path).unwrap();
+    drop(store);
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(store.agent_generation("mig-1").unwrap(), Some(0));
+
+    // Turn completed bumps generation to 1.
+    let (gen1, src1) = store
+        .record_turn_completed("mig-1", AgentStatus::Completed, Some("sess-1"), "2026-12-25T00:01:00Z")
+        .unwrap()
+        .expect("turn completed should succeed");
+    assert_eq!(gen1, 1);
+    assert_eq!(src1, TurnSource::Keyboard);
+
+    // A newer turn starts before the async summary returns -> bumps generation to 2.
+    let gen2 = store
+        .record_turn_started("mig-1", Some(TurnSource::Voice), "2026-12-25T00:02:00Z")
+        .unwrap()
+        .expect("turn started should succeed");
+    assert_eq!(gen2, 2);
+
+    // Stale summary from gen1 is rejected atomically.
+    let stale = store
+        .apply_agent_summary(
+            "mig-1",
+            gen1,
+            Some(AgentStatus::Completed),
+            "Stale summary",
+            None,
+            "2026-12-25T00:02:01Z",
+        )
+        .unwrap();
+    assert!(stale.is_none());
+    let still_running = store.get_agent("mig-1").unwrap().unwrap();
+    assert_eq!(still_running.status, AgentStatus::Running);
+    assert_eq!(still_running.last_summary.as_deref(), Some("Initial"));
+
+    // Matching generation applies cleanly when status is eligible.
+    let q = PendingQuestion {
+        request_id: "q1".into(),
+        question: "Proceed?".into(),
+        options: vec![QuestionOption {
+            id: "y".into(),
+            label: "Yes".into(),
+            description: None,
+            selected: false,
+        }],
+        multi_select: false,
+        questions: Vec::new(),
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T00:03:00Z".into(),
+    };
+    let gen3 = store
+        .record_needs_input("mig-1", &q, "2026-12-25T00:03:00Z")
+        .unwrap()
+        .expect("needs input should succeed");
+    assert_eq!(gen3, 3);
+    let applied = store
+        .apply_agent_summary(
+            "mig-1",
+            gen3,
+            None,
+            "Waiting for confirmation",
+            Some("Say yes"),
+            "2026-12-25T00:03:05Z",
+        )
+        .unwrap()
+        .expect("matching generation summary should apply");
+    assert_eq!(applied.status, AgentStatus::NeedsInput);
+    assert_eq!(applied.last_summary.as_deref(), Some("Waiting for confirmation"));
+    assert_eq!(applied.needs_from_user.as_deref(), Some("Say yes"));
+}
+
+#[test]
+fn ledger_archives_with_siblings_and_guards_handle_matches_against_races() {
+    use hypersession_core::LiveHandle;
+
+    let store = Store::open_in_memory().unwrap();
+
+    let mut primary = sample_agent("p1", AgentCli::Agy, 3001, Some(100));
+    primary.kitty_socket = Some("unix:/tmp/k".into());
+    primary.kitty_window_id = Some(42);
+    primary.status = AgentStatus::Running;
+
+    let mut sibling = sample_agent("s1", AgentCli::Agy, 3002, Some(200));
+    sibling.kitty_socket = Some("unix:/tmp/k".into());
+    sibling.kitty_window_id = Some(42);
+    sibling.status = AgentStatus::Idle;
+
+    let mut unrelated = sample_agent("u1", AgentCli::Agy, 3003, Some(300));
+    unrelated.kitty_socket = Some("unix:/tmp/k".into());
+    unrelated.kitty_window_id = Some(99);
+    unrelated.status = AgentStatus::Running;
+
+    store.upsert_agent(&primary).unwrap();
+    store.upsert_agent(&sibling).unwrap();
+    store.upsert_agent(&unrelated).unwrap();
+    store.set_focus(Some("s1")).unwrap();
+
+    let stale_primary_handle = LiveHandle::from_agent(&primary);
+    let outcome = store
+        .archive_agent_with_siblings("p1", "2026-12-25T11:00:00Z")
+        .unwrap()
+        .expect("archive should succeed");
+    assert!(!outcome.already_archived);
+    assert_eq!(outcome.agent.status, AgentStatus::Archived);
+    assert_eq!(outcome.archived_sibling_ids, vec!["s1".to_string()]);
+    assert_eq!(
+        store.get_agent("s1").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+    assert_eq!(
+        store.get_agent("u1").unwrap().unwrap().status,
+        AgentStatus::Running
+    );
+    // Focus pointed to the archived sibling, so it must be cleared atomically.
+    assert_eq!(store.get_focus().unwrap(), None);
+
+    // Repeating archive returns already_archived = true.
+    let repeat = store
+        .archive_agent_with_siblings("p1", "2026-12-25T11:00:05Z")
+        .unwrap()
+        .unwrap();
+    assert!(repeat.already_archived);
+
+    // Stale reconcile dead verdict after archive must be ignored.
+    assert!(
+        !store
+            .mark_interrupted_if_handle_matches("p1", &stale_primary_handle, "2026-12-25T11:01:00Z")
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_agent("p1").unwrap().unwrap().status,
+        AgentStatus::Archived
+    );
+
+    // Handle mismatch on live agent skips both archive and interrupt.
+    let wrong_handle = LiveHandle {
+        pid: 3003,
+        proc_start_time: Some(999),
+        kitty_window_id: Some(99),
+    };
+    assert!(
+        !store
+            .archive_agent_if_handle_matches("u1", &wrong_handle, "2026-12-25T11:02:00Z")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_interrupted_if_handle_matches("u1", &wrong_handle, "2026-12-25T11:02:00Z")
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_agent("u1").unwrap().unwrap().status,
+        AgentStatus::Running
+    );
+}
+
+#[test]
+fn ledger_preserves_turn_source_across_pid_promotion_and_restores_interrupted() {
+    use hypersession_core::{LiveHandle, RestoreHandle};
+
+    let store = Store::open_in_memory().unwrap();
+    let mut agent = sample_agent("promo-1", AgentCli::Agy, 4001, Some(10));
+    agent.status = AgentStatus::Running;
+    agent.last_turn_source = None;
+    store.upsert_agent(&agent).unwrap();
+
+    assert!(
+        store
+            .record_turn_source_for_process(AgentCli::Agy, 4001, TurnSource::Voice, "2026-12-25T12:00:00Z")
+            .unwrap()
+    );
+
+    // Promote PID via transition_live_agent without touching last_turn_source.
+    let mut promoted = store.get_agent("promo-1").unwrap().unwrap();
+    promoted.pid = 4099;
+    promoted.proc_start_time = Some(99);
+    promoted.updated_at = "2026-12-25T12:01:00Z".into();
+    assert!(store.transition_live_agent(&promoted).unwrap());
+
+    // TurnCompleted sees the persisted Voice source with no in-memory PID rekeying.
+    let (_gen, source) = store
+        .record_turn_completed("promo-1", AgentStatus::Completed, None, "2026-12-25T12:02:00Z")
+        .unwrap()
+        .expect("turn completed should succeed");
+    assert_eq!(source, TurnSource::Voice);
+
+    // Mark interrupted conditionally on matching live handle.
+    let live_now = store.get_agent("promo-1").unwrap().unwrap();
+    let handle = LiveHandle::from_agent(&live_now);
+    assert!(
+        store
+            .mark_interrupted_if_handle_matches("promo-1", &handle, "2026-12-25T12:03:00Z")
+            .unwrap()
+    );
+    let interrupted = store.get_agent("promo-1").unwrap().unwrap();
+    assert_eq!(interrupted.status, AgentStatus::Interrupted);
+    assert_eq!(interrupted.previous_status, Some(AgentStatus::Completed));
+    assert_eq!(interrupted.kitty_socket, None);
+    assert_eq!(interrupted.kitty_window_id, None);
+    assert_eq!(interrupted.proc_start_time, None);
+
+    // Restore interrupted agent atomically with a new handle.
+    let restore_handle = RestoreHandle {
+        pid: 4200,
+        proc_start_time: Some(500),
+        kitty_socket: Some("unix:/tmp/k2".into()),
+        kitty_window_id: Some(77),
+        session_id: Some("sess-restored".into()),
+        transcript_path: Some(PathBuf::from("/tmp/restored.jsonl")),
+    };
+    let restored = store
+        .restore_interrupted_agent("promo-1", &restore_handle, AgentStatus::Idle, "2026-12-25T12:04:00Z")
+        .unwrap()
+        .expect("restore should succeed");
+    assert_eq!(restored.status, AgentStatus::Idle);
+    assert_eq!(restored.previous_status, None);
+    assert_eq!(restored.pid, 4200);
+    assert_eq!(restored.proc_start_time, Some(500));
+    assert_eq!(restored.kitty_window_id, Some(77));
+    assert_eq!(restored.session_id.as_deref(), Some("sess-restored"));
+
+    // Second restore on now-live row must return None.
+    assert!(
+        store
+            .restore_interrupted_agent("promo-1", &restore_handle, AgentStatus::Running, "2026-12-25T12:05:00Z")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn resolve_agent_enforces_unified_precedence_and_error_modes() {
+    use hypersession_core::ResolveMode;
+
+    let store = Store::open_in_memory().unwrap();
+
+    let mut live_a = sample_agent("id-alpha", AgentCli::Agy, 5001, Some(1));
+    live_a.name = "Alpha".into();
+    live_a.status = AgentStatus::Running;
+
+    let mut live_b = sample_agent("id-alpine", AgentCli::Agy, 5002, Some(2));
+    live_b.name = "Alpine".into();
+    live_b.status = AgentStatus::Idle;
+
+    let mut interrupted = sample_agent("id-old-alpha", AgentCli::Agy, 5003, Some(3));
+    interrupted.name = "Alpha".into();
+    interrupted.status = AgentStatus::Interrupted;
+
+    let mut archived = sample_agent("id-arch", AgentCli::Agy, 5004, Some(4));
+    archived.name = "Ghost".into();
+    archived.status = AgentStatus::Archived;
+
+    store.upsert_agent(&live_a).unwrap();
+    store.upsert_agent(&live_b).unwrap();
+    store.upsert_agent(&interrupted).unwrap();
+    store.upsert_agent(&archived).unwrap();
+
+    // None resolves focus.
+    assert!(matches!(
+        store.resolve_agent(None, ResolveMode::Default),
+        Err(StoreError::AgentNotFound(label)) if label == "<focused>"
+    ));
+    store.set_focus(Some("id-alpine")).unwrap();
+    assert_eq!(
+        store.resolve_agent(None, ResolveMode::Default).unwrap().id,
+        "id-alpine"
+    );
+
+    // Blank explicit query fails with EmptyAgentIdentifier.
+    assert!(matches!(
+        store.resolve_agent(Some("   "), ResolveMode::Default),
+        Err(StoreError::EmptyAgentIdentifier)
+    ));
+
+    // Exact ID always wins.
+    assert_eq!(
+        store
+            .resolve_agent(Some("id-arch"), ResolveMode::LiveOnly)
+            .unwrap()
+            .id,
+        "id-arch"
+    );
+
+    // Exact live name match wins in Default, Interrupted exact name wins in PreferInterrupted.
+    assert_eq!(
+        store
+            .resolve_agent(Some("alpha"), ResolveMode::Default)
+            .unwrap()
+            .id,
+        "id-alpha"
+    );
+    assert_eq!(
+        store
+            .resolve_agent(Some("alpha"), ResolveMode::PreferInterrupted)
+            .unwrap()
+            .id,
+        "id-old-alpha"
+    );
+
+    // Unique substring works; ambiguous substring returns AmbiguousAgent.
+    assert_eq!(
+        store
+            .resolve_agent(Some("pin"), ResolveMode::Default)
+            .unwrap()
+            .id,
+        "id-alpine"
+    );
+    assert!(matches!(
+        store.resolve_agent(Some("alp"), ResolveMode::Default),
+        Err(StoreError::AmbiguousAgent { .. })
+    ));
+
+    // Archived exact name falls back in Default, excluded in LiveOnly.
+    assert_eq!(
+        store
+            .resolve_agent(Some("ghost"), ResolveMode::Default)
+            .unwrap()
+            .id,
+        "id-arch"
+    );
+    assert!(matches!(
+        store.resolve_agent(Some("ghost"), ResolveMode::LiveOnly),
+        Err(StoreError::AgentNotFound(name)) if name == "ghost"
+    ));
+}

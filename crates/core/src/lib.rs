@@ -26,7 +26,9 @@ pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     project_name, resolve_project, resolve_recent_project_names,
 };
-pub use store::{Store, StoreError, StoreSnapshot};
+pub use store::{
+    ArchiveOutcome, LiveHandle, ResolveMode, RestoreHandle, Store, StoreError, StoreSnapshot,
+};
 pub use summarizer::{
     HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
     PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole, PromptDialogueTurn,

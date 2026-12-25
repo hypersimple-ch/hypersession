@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use chrono::Utc;
 use hypersession_core::{
@@ -94,70 +93,11 @@ fn find_agent_for_event(agents: &[Agent], cli: AgentCli, pid: u32) -> Option<Age
 
 pub struct EventProcessor {
     summarizer: TurnSummarizer,
-    active_turn_sources: Mutex<HashMap<(AgentCli, u32), TurnSource>>,
-    turn_generations: Mutex<HashMap<String, u64>>,
 }
 
 impl EventProcessor {
     pub fn new(summarizer: TurnSummarizer) -> Self {
-        Self {
-            summarizer,
-            active_turn_sources: Mutex::new(HashMap::new()),
-            turn_generations: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn bump_turn_generation(&self, agent_id: &str) -> u64 {
-        let mut gens = self
-            .turn_generations
-            .lock()
-            .expect("turn generation mutex poisoned");
-        let entry = gens.entry(agent_id.to_string()).or_insert(0);
-        *entry += 1;
-        *entry
-    }
-
-    pub fn turn_generation(&self, agent_id: &str) -> u64 {
-        self.turn_generations
-            .lock()
-            .expect("turn generation mutex poisoned")
-            .get(agent_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub fn set_turn_source(&self, cli: AgentCli, pid: u32, source: TurnSource) {
-        self.active_turn_sources
-            .lock()
-            .expect("turn source mutex poisoned")
-            .insert((cli, pid), source);
-    }
-
-    pub fn rekey_turn_source(&self, cli: AgentCli, old_pid: u32, new_pid: u32) {
-        if old_pid == new_pid {
-            return;
-        }
-        let mut map = self
-            .active_turn_sources
-            .lock()
-            .expect("turn source mutex poisoned");
-        if let Some(source) = map.remove(&(cli, old_pid)) {
-            map.entry((cli, new_pid)).or_insert(source);
-        }
-    }
-
-    pub(crate) fn take_turn_source(
-        &self,
-        cli: AgentCli,
-        pid: u32,
-        fallback: Option<TurnSource>,
-    ) -> TurnSource {
-        let recorded = self
-            .active_turn_sources
-            .lock()
-            .expect("turn source mutex poisoned")
-            .remove(&(cli, pid));
-        recorded.or(fallback).unwrap_or(TurnSource::Keyboard)
+        Self { summarizer }
     }
 
     pub fn summarizer(&self) -> &TurnSummarizer {
@@ -251,12 +191,7 @@ impl DaemonRuntime {
                 });
 
                 if is_existing {
-                    crate::identity::promote_live_identity(
-                        &mut agent,
-                        pid,
-                        proc_start_time,
-                        &self.events,
-                    );
+                    crate::identity::promote_live_identity(&mut agent, pid, proc_start_time);
                 }
                 if let Some(meta) = git_meta {
                     agent.repo_path = meta.repo_path;
@@ -287,38 +222,50 @@ impl DaemonRuntime {
                 Ok(None)
             }
             AgentEvent::TurnStarted { cli, pid, source } => {
-                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
+                let Some(agent) = find_agent_for_event(&agents, cli, pid) else {
                     debug!(?cli, pid, "ignoring TurnStarted for unknown agent");
                     return Ok(None);
                 };
-                self.events.bump_turn_generation(&agent.id);
-                agent.status = AgentStatus::Running;
-                agent.pending_question = None;
-                if let Some(src) = source {
-                    agent.last_turn_source = Some(src);
-                    self.events.set_turn_source(cli, pid, src);
+                if self
+                    .store
+                    .record_turn_started(&agent.id, source, &now)?
+                    .is_some()
+                {
+                    self.notify_changed();
                 }
-                agent.updated_at = now;
-                self.store.upsert_agent(&agent)?;
-                self.notify_changed();
                 Ok(None)
             }
             AgentEvent::NeedsInput { cli, pid, question } => {
-                let mut agent = find_agent_for_event(&agents, cli, pid).unwrap_or_else(|| {
-                    ensure_placeholder_agent(cli, pid, AgentStatus::NeedsInput, &now)
-                });
-                let summary_gen = self.events.bump_turn_generation(&agent.id);
+                let mut agent = match find_agent_for_event(&agents, cli, pid) {
+                    Some(existing) => existing,
+                    None => {
+                        let placeholder =
+                            ensure_placeholder_agent(cli, pid, AgentStatus::NeedsInput, &now);
+                        self.store.upsert_agent(&placeholder)?;
+                        placeholder
+                    }
+                };
+                let Some(summary_gen) = self.store.record_needs_input(&agent.id, &question, &now)?
+                else {
+                    return Ok(None);
+                };
                 agent.status = AgentStatus::NeedsInput;
                 agent.pending_question = Some(question);
                 agent.updated_at = now.clone();
-                self.store.upsert_agent(&agent)?;
 
                 let transcript = self.read_summary_transcript(&agent).await;
                 let input =
                     build_summary_input(&agent, AttentionReason::NeedsInput, None, transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
-                let Some(mut current) =
-                    self.load_fresh_agent_for_summary(&agent.id, summary_gen)?
+                let apply_now = Utc::now().to_rfc3339();
+                let Some(persisted) = self.store.apply_agent_summary(
+                    &agent.id,
+                    summary_gen,
+                    None,
+                    &summary.summary,
+                    summary.needs_from_user.as_deref(),
+                    &apply_now,
+                )?
                 else {
                     debug!(
                         agent_id = %agent.id,
@@ -327,11 +274,6 @@ impl DaemonRuntime {
                     );
                     return Ok(None);
                 };
-                current.last_summary = Some(summary.summary.clone());
-                current.needs_from_user = summary.needs_from_user.clone();
-                current.updated_at = Utc::now().to_rfc3339();
-                self.store.upsert_agent(&current)?;
-                let persisted = self.store.get_agent(&current.id)?.unwrap_or(current);
 
                 let item = build_attention_item(
                     &persisted,
@@ -357,18 +299,12 @@ impl DaemonRuntime {
                 Ok(Some(ev))
             }
             AgentEvent::QuestionAnswered { cli, pid } => {
-                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
+                let Some(agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                self.events.bump_turn_generation(&agent.id);
-                agent.pending_question = None;
-                agent.needs_from_user = None;
-                if agent.status == AgentStatus::NeedsInput {
-                    agent.status = AgentStatus::Running;
+                if self.store.record_question_answered(&agent.id, &now)?.is_some() {
+                    self.notify_changed();
                 }
-                agent.updated_at = now;
-                self.store.upsert_agent(&agent)?;
-                self.notify_changed();
                 Ok(None)
             }
             AgentEvent::TurnCompleted {
@@ -379,33 +315,51 @@ impl DaemonRuntime {
                 canceled,
                 session_id,
             } => {
-                let mut agent = find_agent_for_event(&agents, cli, pid).unwrap_or_else(|| {
-                    ensure_placeholder_agent(cli, pid, AgentStatus::Completed, &now)
-                });
-                let summary_gen = self.events.bump_turn_generation(&agent.id);
-                if let Some(sid) = session_id {
-                    agent.session_id = Some(sid);
-                }
-
-                let turn_source = self.events.take_turn_source(cli, pid, agent.last_turn_source);
-                agent.last_turn_source = Some(turn_source);
-                agent.pending_question = None;
-
                 let has_error = error.as_deref().is_some_and(|e| !e.trim().is_empty());
                 let (next_status, reason) = if has_error {
                     (AgentStatus::Failed, AttentionReason::Failed)
                 } else {
                     (AgentStatus::Completed, AttentionReason::Completed)
                 };
+                let mut agent = match find_agent_for_event(&agents, cli, pid) {
+                    Some(existing) => existing,
+                    None => {
+                        let placeholder = ensure_placeholder_agent(cli, pid, next_status, &now);
+                        self.store.upsert_agent(&placeholder)?;
+                        placeholder
+                    }
+                };
+                let Some((summary_gen, turn_source)) = self.store.record_turn_completed(
+                    &agent.id,
+                    next_status,
+                    session_id.as_deref(),
+                    &now,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if let Some(sid) = session_id {
+                    agent.session_id = Some(sid);
+                }
+                agent.last_turn_source = Some(turn_source);
+                agent.pending_question = None;
                 agent.status = next_status;
                 agent.updated_at = now.clone();
-                self.store.upsert_agent(&agent)?;
 
                 let transcript = self.read_summary_transcript(&agent).await;
                 let input = build_summary_input(&agent, reason, error.clone(), transcript);
                 let summary = self.events.summarizer().summarize(&input).await;
-                let Some(mut current) =
-                    self.load_fresh_agent_for_summary(&agent.id, summary_gen)?
+                let (resolved_status, resolved_reason) =
+                    resolve_turn_completed_status(has_error, summary.status, next_status, reason);
+                let apply_now = Utc::now().to_rfc3339();
+                let Some(persisted) = self.store.apply_agent_summary(
+                    &agent.id,
+                    summary_gen,
+                    Some(resolved_status),
+                    &summary.summary,
+                    summary.needs_from_user.as_deref(),
+                    &apply_now,
+                )?
                 else {
                     debug!(
                         agent_id = %agent.id,
@@ -414,14 +368,6 @@ impl DaemonRuntime {
                     );
                     return Ok(None);
                 };
-                let (resolved_status, resolved_reason) =
-                    resolve_turn_completed_status(has_error, summary.status, next_status, reason);
-                current.status = resolved_status;
-                current.last_summary = Some(summary.summary.clone());
-                current.needs_from_user = summary.needs_from_user.clone();
-                current.updated_at = Utc::now().to_rfc3339();
-                self.store.upsert_agent(&current)?;
-                let persisted = self.store.get_agent(&current.id)?.unwrap_or(current);
 
                 let resolved_kitty_focused = match kitty_focused {
                     Some(focused) => Some(focused),
@@ -497,17 +443,16 @@ impl DaemonRuntime {
                 Ok(Some(ev))
             }
             AgentEvent::Shutdown { cli, pid, clean } => {
-                let Some(mut agent) = find_agent_for_event(&agents, cli, pid) else {
+                let Some(agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                self.events.bump_turn_generation(&agent.id);
                 let changed = if clean {
-                    mark_agent_archived(&self.store, &mut agent, &now)?;
-                    true
+                    self.store
+                        .archive_agent_with_siblings(&agent.id, &now)?
+                        .is_some_and(|o| !o.already_archived)
                 } else {
-                    mark_agent_interrupted(&self.store, &mut agent, &now)?
+                    self.store.mark_interrupted(&agent.id, &now)?
                 };
-                self.events.take_turn_source(cli, pid, None);
                 if changed {
                     self.notify_changed();
                 }
@@ -555,33 +500,12 @@ impl DaemonRuntime {
         Ok((decision, prompt))
     }
 
-    /// Marks the active turn source for `(cli, pid)` (used by Orchestrator dispatch).
+    /// Marks the active turn source for `(cli, pid)` directly on the persisted live Agent row.
     pub fn record_turn_source(&self, cli: AgentCli, pid: u32, source: TurnSource) {
-        self.events.set_turn_source(cli, pid, source);
-    }
-
-    pub(crate) fn bump_turn_generation(&self, agent_id: &str) -> u64 {
-        self.events.bump_turn_generation(agent_id)
-    }
-
-    fn load_fresh_agent_for_summary(
-        &self,
-        agent_id: &str,
-        expected_gen: u64,
-    ) -> Result<Option<Agent>, DaemonError> {
-        if self.events.turn_generation(agent_id) != expected_gen {
-            return Ok(None);
-        }
-        let Some(current) = self.store.get_agent(agent_id)? else {
-            return Ok(None);
-        };
-        if matches!(
-            current.status,
-            AgentStatus::Archived | AgentStatus::Interrupted | AgentStatus::Running
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(current))
+        let now = Utc::now().to_rfc3339();
+        let _ = self
+            .store
+            .record_turn_source_for_process(cli, pid, source, &now);
     }
 
     /// Subscribes to semantic runtime events (`SilentContextSync`, `AttentionEnqueued`, `TurnBoundary`).
@@ -707,44 +631,6 @@ fn build_attention_item(
         created_at,
         updated_at: agent.updated_at.clone(),
     }
-}
-
-/// Archives an Agent, clears its pending question and previous status, and clears
-/// logical Focus if this Agent was focused.
-/// Live handle fields are preserved so reconciliation does not re-adopt it.
-pub(crate) fn mark_agent_archived(
-    store: &hypersession_core::Store,
-    agent: &mut Agent,
-    now: &str,
-) -> Result<(), DaemonError> {
-    agent.status = AgentStatus::Archived;
-    agent.previous_status = None;
-    agent.attention_since = None;
-    agent.pending_question = None;
-    agent.updated_at = now.to_string();
-    store.upsert_agent(agent)?;
-    if store.get_focus()?.as_deref() == Some(agent.id.as_str()) {
-        store.set_focus(None)?;
-    }
-    Ok(())
-}
-
-/// Transitions a live Agent to `Interrupted`, preserving its prior status and clearing
-/// pending question and live terminal handles. Returns `Ok(false)` if the row is missing
-/// or already `Archived`/`Interrupted`.
-pub(crate) fn mark_agent_interrupted(
-    store: &hypersession_core::Store,
-    agent: &mut Agent,
-    now: &str,
-) -> Result<bool, DaemonError> {
-    agent.previous_status = Some(agent.status);
-    agent.status = AgentStatus::Interrupted;
-    agent.pending_question = None;
-    agent.kitty_socket = None;
-    agent.kitty_window_id = None;
-    agent.proc_start_time = None;
-    agent.updated_at = now.to_string();
-    store.transition_live_agent(agent).map_err(Into::into)
 }
 
 pub fn pending_question_text(q: &PendingQuestion) -> String {

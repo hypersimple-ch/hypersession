@@ -1,8 +1,6 @@
 use hypersession_core::{Agent, AgentCli};
 use hypersession_terminal::DiscoveredAgent;
 
-use crate::events::EventProcessor;
-
 /// Identity attributes used to match discovered or registered processes against
 /// persisted `Agent` rows across daemon modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,35 +42,6 @@ impl<'a> AgentIdentity<'a> {
             kitty_window_id,
         }
     }
-}
-
-/// Snapshot of a live agent's process/window handle taken before async liveness
-/// discovery so stale dead verdicts are skipped if the handle changed concurrently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LiveHandleSnapshot {
-    pub pid: u32,
-    pub proc_start_time: Option<u64>,
-    pub kitty_window_id: Option<u64>,
-}
-
-impl LiveHandleSnapshot {
-    pub(crate) fn from_agent(agent: &Agent) -> Self {
-        Self {
-            pid: agent.pid,
-            proc_start_time: agent.proc_start_time,
-            kitty_window_id: agent.kitty_window_id,
-        }
-    }
-}
-
-/// Returns true when both agents belong to the same CLI and share a concrete
-/// Kitty `(kitty_socket, kitty_window_id)` surface.
-pub(crate) fn shares_live_surface(a: &Agent, b: &Agent) -> bool {
-    a.cli == b.cli
-        && a.kitty_socket.is_some()
-        && a.kitty_socket == b.kitty_socket
-        && a.kitty_window_id.is_some()
-        && a.kitty_window_id == b.kitty_window_id
 }
 
 /// Finds a matching live agent by exact `(cli, pid)` with compatible `proc_start_time`,
@@ -138,8 +107,8 @@ pub(crate) fn partition_agents_by_lifecycle(
 
 /// Promotes a live agent's process identity when PID or `proc_start_time` changes.
 ///
-/// - If `agent.pid != pid`, replaces both `pid` and `proc_start_time` (even if `None`),
-///   rekeys any active turn source from `old_pid` to `pid`, and returns `true`.
+/// - If `agent.pid != pid`, replaces both `pid` and `proc_start_time` (even if `None`)
+///   and returns `true`. Turn source stays persisted on the Agent row in SQLite.
 /// - Else if `proc_start_time.is_some() && agent.proc_start_time != proc_start_time`,
 ///   replaces `agent.proc_start_time` and returns `true` (fixes stale `Some(...)` when
 ///   window fallback matches the same PID on PID reuse).
@@ -148,13 +117,10 @@ pub(crate) fn promote_live_identity(
     agent: &mut Agent,
     pid: u32,
     proc_start_time: Option<u64>,
-    events: &EventProcessor,
 ) -> bool {
     if agent.pid != pid {
-        let old_pid = agent.pid;
         agent.pid = pid;
         agent.proc_start_time = proc_start_time;
-        events.rekey_turn_source(agent.cli, old_pid, pid);
         true
     } else if proc_start_time.is_some() && agent.proc_start_time != proc_start_time {
         agent.proc_start_time = proc_start_time;

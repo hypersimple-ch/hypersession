@@ -1,5 +1,5 @@
 use chrono::Utc;
-use hypersession_core::{Agent, AgentStatus, PendingQuestion, TurnSource};
+use hypersession_core::{Agent, AgentStatus, PendingQuestion, ResolveMode};
 use hypersession_terminal::{
     AnswerQuestionResult, QuestionAnswerInput, is_other_option, match_item_multi_options,
     match_item_option,
@@ -59,90 +59,46 @@ pub(crate) async fn apply_question_answers(
         .answer_question_steps(agent, &question, answers)
         .await?;
 
-    if result.used_fallback || result.remaining_count == 0 {
-        runtime.bump_turn_generation(&agent.id);
-        agent.pending_question = None;
-        agent.needs_from_user = None;
-        agent.status = AgentStatus::Running;
-    } else {
-        let count = result.answered_count.min(answers.len());
-        for (offset, ans) in answers.iter().take(count).enumerate() {
-            let idx = question.current_index;
-            let label = items
-                .get(idx)
-                .map(|it| format_step_label(it, ans))
-                .unwrap_or_else(|| {
-                    let _ = offset;
-                    ans.text.trim().to_string()
-                });
-            let _ = question.advance(label);
-        }
-        agent.needs_from_user = question.current_item().map(|it| {
-            format!(
-                "Question {}/{}: {}",
-                question.current_index + 1,
-                question.total_questions(),
-                it.question
-            )
-        });
-        agent.pending_question = Some(question);
-        agent.status = AgentStatus::NeedsInput;
-    }
+    let (next_status, next_question, next_needs) =
+        if result.used_fallback || result.remaining_count == 0 {
+            (AgentStatus::Running, None, None)
+        } else {
+            let count = result.answered_count.min(answers.len());
+            for (offset, ans) in answers.iter().take(count).enumerate() {
+                let idx = question.current_index;
+                let label = items
+                    .get(idx)
+                    .map(|it| format_step_label(it, ans))
+                    .unwrap_or_else(|| {
+                        let _ = offset;
+                        ans.text.trim().to_string()
+                    });
+                let _ = question.advance(label);
+            }
+            let needs = question.current_item().map(|it| {
+                format!(
+                    "Question {}/{}: {}",
+                    question.current_index + 1,
+                    question.total_questions(),
+                    it.question
+                )
+            });
+            (AgentStatus::NeedsInput, Some(question), needs)
+        };
 
-    agent.last_turn_source = Some(TurnSource::Voice);
-    agent.updated_at = Utc::now().to_rfc3339();
-    runtime.store().upsert_agent(agent)?;
+    let now = Utc::now().to_rfc3339();
+    if let Some(updated) = runtime.store().apply_question_progress(
+        &agent.id,
+        next_status,
+        next_question.as_ref(),
+        next_needs.as_deref(),
+        &now,
+    )? {
+        *agent = updated;
+    }
     runtime.notify_changed();
 
     Ok(result)
-}
-
-fn resolve_question_agent(
-    runtime: &DaemonRuntime,
-    agent_id: Option<&str>,
-) -> Result<Agent, DaemonError> {
-    if let Some(id) = agent_id {
-        let agent = runtime
-            .store()
-            .get_agent(id)?
-            .ok_or_else(|| DaemonError::AgentNotFound(id.to_string()))?;
-        crate::dispatch::ensure_agent_live(&agent)?;
-        if agent.status != AgentStatus::NeedsInput || agent.pending_question.is_none() {
-            return Err(DaemonError::AgentNotAwaitingInput(agent.id));
-        }
-        return Ok(agent);
-    }
-
-    if let Some(focused_id) = runtime.store().get_focus()?
-        && let Some(focused) = runtime.store().get_agent(&focused_id)?
-        && focused.status == AgentStatus::NeedsInput
-        && focused.pending_question.is_some()
-    {
-        return Ok(focused);
-    }
-
-    let waiting: Vec<Agent> = runtime
-        .store()
-        .list_agents(false)?
-        .into_iter()
-        .filter(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
-        .collect();
-
-    if waiting.len() == 1 {
-        return Ok(waiting.into_iter().next().expect("checked len == 1"));
-    }
-
-    if waiting.is_empty() {
-        let label = runtime
-            .store()
-            .get_focus()?
-            .unwrap_or_else(|| "<none>".to_string());
-        return Err(DaemonError::AgentNotAwaitingInput(label));
-    }
-
-    Err(DaemonError::AgentNotAwaitingInput(
-        "multiple agents are awaiting input; specify agent_id".to_string(),
-    ))
 }
 
 impl DaemonRuntime {
@@ -156,7 +112,39 @@ impl DaemonRuntime {
         agent_id: Option<&str>,
         answer: &str,
     ) -> Result<(Agent, AnswerQuestionResult), DaemonError> {
-        let mut agent = resolve_question_agent(self, agent_id)?;
+        let mut agent = if agent_id.is_some() {
+            let found = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
+            crate::dispatch::ensure_agent_live(&found)?;
+            if found.status != AgentStatus::NeedsInput || found.pending_question.is_none() {
+                return Err(DaemonError::AgentNotAwaitingInput(found.id));
+            }
+            found
+        } else if let Ok(focused) = self.store().resolve_agent(None, ResolveMode::Default)
+            && focused.status == AgentStatus::NeedsInput
+            && focused.pending_question.is_some()
+        {
+            focused
+        } else {
+            let waiting: Vec<Agent> = self
+                .store()
+                .list_agents(false)?
+                .into_iter()
+                .filter(|w| w.status == AgentStatus::NeedsInput && w.pending_question.is_some())
+                .collect();
+            if waiting.len() == 1 {
+                waiting.into_iter().next().expect("checked len == 1")
+            } else if waiting.is_empty() {
+                let label = self
+                    .store()
+                    .get_focus()?
+                    .unwrap_or_else(|| "<none>".to_string());
+                return Err(DaemonError::AgentNotAwaitingInput(label));
+            } else {
+                return Err(DaemonError::AgentNotAwaitingInput(
+                    "multiple agents are awaiting input; specify agent_id".to_string(),
+                ));
+            }
+        };
         crate::dispatch::ensure_agent_live(&agent)?;
         let question = agent
             .pending_question
