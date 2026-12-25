@@ -79,7 +79,12 @@ enum ToolTranscriptPlan {
         summarizer: TurnSummarizer,
         dialogue: Vec<PromptDialogueTurn>,
         watermark: TranscriptWatermark,
+        initial_focus: Option<String>,
     },
+}
+
+pub(crate) fn is_active_focus_switch(previous: Option<&str>, next: Option<&str>) -> bool {
+    matches!((previous, next), (Some(prev), Some(next_id)) if prev != next_id)
 }
 
 /// Manages in-flight tool execution, Focus-wait ordering, prompt refinement,
@@ -193,6 +198,7 @@ impl ToolRunner {
             &runtime,
             transcript_buffer,
             !pending_focus_waits.is_empty(),
+            changes_focus,
         );
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -257,14 +263,26 @@ impl ToolRunner {
                     summarizer,
                     dialogue,
                     watermark,
+                    initial_focus,
                 } => {
-                    if is_dispatch_answering_question(&arguments, &runtime) {
+                    let current_focus = runtime.store().get_focus().ok().flatten();
+                    if is_active_focus_switch(initial_focus.as_deref(), current_focus.as_deref()) {
+                        debug!(
+                            call_id = %call_id_task,
+                            tool = %name_task,
+                            previous_focus = initial_focus.as_deref().unwrap_or(""),
+                            next_focus = current_focus.as_deref().unwrap_or(""),
+                            "discarding stale transcript snapshot after active Agent Focus switch"
+                        );
+                        (None, false)
+                    } else if is_dispatch_answering_question(&arguments, &runtime) {
                         debug!(
                             call_id = %call_id_task,
                             tool = %name_task,
                             reason = "answering_question",
                             "skipped prompt refinement"
                         );
+                        (Some(watermark), false)
                     } else if !refine_and_apply_prompt(
                         &summarizer,
                         PromptRefinementMode::Dispatch,
@@ -285,8 +303,9 @@ impl ToolRunner {
                             args_for_log,
                         );
                         return;
+                    } else {
+                        (Some(watermark), false)
                     }
-                    (Some(watermark), false)
                 }
             };
             let dispatched_message = if deduplicates {
@@ -439,10 +458,23 @@ fn plan_tool_transcript(
     runtime: &Arc<DaemonRuntime>,
     transcript_buffer: &TranscriptBuffer,
     defer_focus_check: bool,
+    changes_focus: bool,
 ) -> ToolTranscriptPlan {
     if !transcript_buffer.has_user_speech() {
         return ToolTranscriptPlan::None;
     }
+    let initial_focus = runtime.store().get_focus().ok().flatten();
+    let targets_other_active_agent = changes_focus
+        && initial_focus.is_some()
+        && arguments
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|agent_arg| runtime.find_target_agent(Some(agent_arg)))
+            .is_some_and(|target| {
+                is_active_focus_switch(initial_focus.as_deref(), Some(target.id.as_str()))
+            });
     match policy {
         ToolTranscriptPolicy::None => ToolTranscriptPlan::None,
         ToolTranscriptPolicy::ClearOnly { clear_on_error } => {
@@ -453,13 +485,21 @@ fn plan_tool_transcript(
             }
         }
         ToolTranscriptPolicy::Refine { mode, target_field } => {
-            let (dialogue, watermark) = transcript_buffer.snapshot();
-            ToolTranscriptPlan::Refine {
-                mode,
-                target_field,
-                summarizer: runtime.summarizer().clone(),
-                dialogue,
-                watermark,
+            if targets_other_active_agent {
+                let (_, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::ClearOnly {
+                    watermark,
+                    clear_on_error: false,
+                }
+            } else {
+                let (dialogue, watermark) = transcript_buffer.snapshot();
+                ToolTranscriptPlan::Refine {
+                    mode,
+                    target_field,
+                    summarizer: runtime.summarizer().clone(),
+                    dialogue,
+                    watermark,
+                }
             }
         }
         ToolTranscriptPolicy::DeferredDispatch => {
@@ -470,8 +510,10 @@ fn plan_tool_transcript(
                     summarizer: runtime.summarizer().clone(),
                     dialogue,
                     watermark,
+                    initial_focus,
                 }
-            } else if is_dispatch_answering_question(arguments, runtime) {
+            } else if targets_other_active_agent || is_dispatch_answering_question(arguments, runtime)
+            {
                 let (_, watermark) = transcript_buffer.snapshot();
                 ToolTranscriptPlan::ClearOnly {
                     watermark,
