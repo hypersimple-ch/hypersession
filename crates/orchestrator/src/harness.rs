@@ -1691,7 +1691,7 @@ impl OrchestratorHarness {
                         Vec::new()
                     };
                 let changes_focus = match name.as_str() {
-                    "switch_focus" => true,
+                    "switch_focus" | "drain_attention_queue" => true,
                     "create_agent" => arguments
                         .get("focus")
                         .and_then(Value::as_bool)

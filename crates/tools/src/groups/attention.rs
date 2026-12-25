@@ -23,7 +23,7 @@ impl Tool for DrainAttentionQueueTool {
         ToolSpec {
             name: "drain_attention_queue".to_string(),
             group: GROUP_ATTENTION.to_string(),
-            description: "Evaluate the Attention Queue at a Turn Boundary (0 -> none, 1 -> confirm_next without shifting Focus, >1 -> briefing without shifting Focus).".to_string(),
+            description: "Pull the Attention Queue when the user asks to move on or check waiting work. Excludes the currently focused Agent (keeping it queued if still unarchived and not Running). 0 other candidates -> none with running Agent summaries and whether the focused Agent is still waiting; 1 candidate -> shifts both logical Focus and visual presentation to that Agent immediately (focus_next); >1 candidates -> clears logical Focus to none without shifting tabs and returns the urgency-ordered briefing list.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {},

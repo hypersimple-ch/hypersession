@@ -781,7 +781,7 @@ async fn harness_never_auto_announces_on_turn_boundary_and_refreshes_instruction
     store.remove_attention_for_agent("w2").unwrap();
     store.remove_attention_for_agent("w3").unwrap();
     let (decision, _) = runtime.drain_attention_queue().await.unwrap();
-    assert_eq!(decision, TurnBoundaryDecision::None);
+    assert!(matches!(decision, TurnBoundaryDecision::None { .. }));
 
     handle.shutdown().await;
 }

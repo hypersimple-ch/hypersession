@@ -253,13 +253,24 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
 
-    // 0 waiting -> None
+    // 0 other waiting (both Running) -> None with running_agents, Focus unchanged, no Kitty focus_window
     let (d0, p0) = runtime.drain_attention_queue().await.unwrap();
-    assert_eq!(d0, TurnBoundaryDecision::None);
-    assert!(p0.is_none());
+    match &d0 {
+        TurnBoundaryDecision::None {
+            running_agents,
+            focused_agent_waiting,
+            ..
+        } => {
+            assert!(!focused_agent_waiting);
+            assert_eq!(running_agents.len(), 2);
+        }
+        other => panic!("expected None, got {other:?}"),
+    }
+    assert!(p0.unwrap().contains("[PULL_NONE]"));
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
     assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 
-    // 1 waiting -> ConfirmNext (Focus unchanged, queue retained, no Kitty focus_window)
+    // 1 other waiting (w1 NeedsInput, w2 Focused & Running) -> FocusNext shifts logical Focus AND presents w1
     runtime
         .process_agent_event(AgentEvent::NeedsInput {
             cli: AgentCli::Agy,
@@ -279,14 +290,20 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         .await
         .unwrap();
     let (d1, p1) = runtime.drain_attention_queue().await.unwrap();
-    assert!(matches!(d1, TurnBoundaryDecision::ConfirmNext { ref item } if item.agent_id == w1_id));
-    assert!(p1.unwrap().starts_with("[TURN_BOUNDARY:CONFIRM_NEXT]"));
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
+    assert!(matches!(d1, TurnBoundaryDecision::FocusNext { ref candidate } if candidate.agent_id == w1_id));
+    let p1_text = p1.unwrap();
+    assert!(p1_text.starts_with("[PULL_FOCUS_NEXT]"), "{p1_text}");
+    assert!(p1_text.contains("Confirm deploy?"), "{p1_text}");
+    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w1_id.as_str()));
     assert_eq!(store.list_attention().unwrap().len(), 1);
-    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
+    assert_eq!(
+        *transport.presented_agent_ids.lock().unwrap(),
+        vec![w1_id.clone()]
+    );
 
-    // >1 waiting -> Briefing (Focus unchanged, queue retained, no Kitty focus_window)
+    // >1 other waiting (Focus cleared to none first, both w1 and w2 queued) -> Briefing clears Focus, no tab switch
     transport.presented_agent_ids.lock().unwrap().clear();
+    store.set_focus(None).unwrap();
     runtime
         .process_agent_event(AgentEvent::TurnCompleted {
             cli: AgentCli::Agy,
@@ -309,14 +326,51 @@ async fn drain_attention_queue_handles_zero_one_autofocus_and_briefing() {
         })
         .await
         .unwrap();
+    // Set focus back to w2 temporarily to verify Briefing clears it to None?
+    // Wait: if w2 is focused, only w1 is another candidate (FocusNext).
+    // With Focus None, both w1 and w2 are candidates -> Briefing, Focus stays None, no present_agent.
     let (d2, p2) = runtime.drain_attention_queue().await.unwrap();
     match d2 {
-        TurnBoundaryDecision::Briefing { items } => assert_eq!(items.len(), 2),
+        TurnBoundaryDecision::Briefing { candidates } => {
+            assert_eq!(candidates.len(), 2);
+            // Urgency ordering: Failed (w2) before Completed (w1).
+            assert_eq!(candidates[0].agent_id, w2_id);
+            assert_eq!(candidates[1].agent_id, w1_id);
+        }
         other => panic!("expected Briefing, got {other:?}"),
     }
-    assert!(p2.unwrap().starts_with("[TURN_BOUNDARY:BRIEFING]"));
-    assert_eq!(store.get_focus().unwrap().as_deref(), Some(w2_id.as_str()));
+    assert!(p2.unwrap().starts_with("[PULL_BRIEFING]"));
+    assert!(store.get_focus().unwrap().is_none());
     assert_eq!(store.list_attention().unwrap().len(), 2);
+    assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
+
+    // Register a 3rd waiting agent while w2 is focused -> 2 other candidates (w1, w3) -> Briefing clears Focus to None!
+    runtime
+        .process_agent_event(AgentEvent::Registered {
+            cli: AgentCli::Omp,
+            pid: 2003,
+            proc_start_time: Some(33),
+            cwd: PathBuf::from("/tmp/w3"),
+            kitty_socket: Some("unix:/tmp/kitty-1".into()),
+            kitty_window_id: Some(23),
+            session_id: Some("s3".into()),
+            title: Some("AgentThree".into()),
+            transcript_path: None,
+        })
+        .await
+        .unwrap();
+    store.set_focus(Some(&w2_id)).unwrap();
+    let (d3, p3) = runtime.drain_attention_queue().await.unwrap();
+    match d3 {
+        TurnBoundaryDecision::Briefing { candidates } => {
+            assert_eq!(candidates.len(), 2);
+            assert!(candidates.iter().all(|c| c.agent_id != w2_id));
+        }
+        other => panic!("expected Briefing, got {other:?}"),
+    }
+    assert!(p3.unwrap().starts_with("[PULL_BRIEFING]"));
+    assert!(store.get_focus().unwrap().is_none());
+    assert_eq!(store.list_attention().unwrap().len(), 3);
     assert!(transport.presented_agent_ids.lock().unwrap().is_empty());
 }
 
@@ -708,8 +762,8 @@ async fn drain_attention_queue_embeds_all_questions_in_confirm_next_prompt() {
         .unwrap();
 
     let (_decision, prompt) = runtime.drain_attention_queue().await.unwrap();
-    let prompt = prompt.expect("expected confirm_next prompt");
-    assert!(prompt.contains("[TURN_BOUNDARY:CONFIRM_NEXT]"), "{prompt}");
+    let prompt = prompt.expect("expected focus_next prompt");
+    assert!(prompt.contains("[PULL_FOCUS_NEXT]"), "{prompt}");
     assert!(prompt.contains("Q1/2 [active]: [H1] First?"), "{prompt}");
     assert!(prompt.contains("1. Alpha (Recommended)"), "{prompt}");
     assert!(prompt.contains("Q2/2 [multi-select]: [H2] Second?"), "{prompt}");

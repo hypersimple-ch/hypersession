@@ -437,11 +437,90 @@ pub struct AttentionItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestionSummary {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub remaining_count: usize,
+    #[serde(default)]
+    pub total_questions: usize,
+}
+
+impl PendingQuestion {
+    pub fn to_summary(&self) -> PendingQuestionSummary {
+        let item = self.current_item();
+        let (text, options, multi_select) = match item {
+            Some(it) => (
+                it.question,
+                it.options.into_iter().map(|o| o.label).collect(),
+                it.multi_select,
+            ),
+            None => (
+                self.question.clone(),
+                self.options.iter().map(|o| o.label.clone()).collect(),
+                self.multi_select,
+            ),
+        };
+        PendingQuestionSummary {
+            text,
+            options,
+            multi_select,
+            remaining_count: self.remaining_count(),
+            total_questions: self.total_questions(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionCandidate {
+    pub agent_id: String,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    pub reason: AttentionReason,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_from_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningAgentSummary {
+    pub agent_id: String,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnBoundaryDecision {
-    None,
-    ConfirmNext { item: AttentionItem },
-    Briefing { items: Vec<AttentionItem> },
+    None {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        running_agents: Vec<RunningAgentSummary>,
+        #[serde(default)]
+        focused_agent_waiting: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused_agent: Option<AttentionCandidate>,
+    },
+    FocusNext {
+        candidate: AttentionCandidate,
+    },
+    Briefing {
+        candidates: Vec<AttentionCandidate>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
