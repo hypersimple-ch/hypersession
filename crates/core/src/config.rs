@@ -9,7 +9,7 @@ use crate::{VoiceProvider, WorkerCli};
 pub const DEFAULT_VOICE_SPEED: f32 = 1.15;
 pub const MIN_VOICE_SPEED: f32 = 0.25;
 pub const MAX_VOICE_SPEED: f32 = 1.5;
-pub const DEFAULT_VOICE_IDLE_SLEEP_MS: u64 = 30_000;
+pub const DEFAULT_VOICE_IDLE_SLEEP_MS: u64 = 15_000;
 pub const DEFAULT_ELEVENLABS_REALTIME_MODEL: &str = "eleven_realtime_v1_max";
 pub const DEFAULT_ELEVENLABS_REALTIME_VOICE: &str = "brian";
 pub const DEFAULT_ELEVENLABS_API_BASE_URL: &str = "https://api.elevenlabs.io";
@@ -17,6 +17,9 @@ pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
 pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
 pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
+pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "low";
+pub const DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS: u64 = 12_000;
+pub const DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS: u64 = 6_000;
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const DEFAULT_SUMMARIZER_API_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const DEFAULT_SUMMARIZER_MODEL: &str = "gpt-4.1-mini";
@@ -58,6 +61,8 @@ pub struct AppConfig {
     pub gemini_language: Option<String>,
     pub gemini_thinking_level: Option<String>,
     pub gemini_custom_vocabulary: Vec<String>,
+    pub gemini_compression_trigger_tokens: u64,
+    pub gemini_compression_target_tokens: u64,
     pub gemini_api_base_url: String,
     pub summarizer_api_url: String,
     pub summarizer_api_key: Option<String>,
@@ -199,6 +204,25 @@ impl AppConfig {
         let gemini_custom_vocabulary = get("GEMINI_CUSTOM_VOCABULARY")
             .map(|raw| parse_custom_vocabulary(&raw))
             .unwrap_or_default();
+        let gemini_thinking_level = match env.get("GEMINI_THINKING_LEVEL") {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
+        };
+        let gemini_compression_trigger_tokens = match get("GEMINI_COMPRESSION_TRIGGER_TOKENS") {
+            Some(raw) => parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?,
+            None => DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
+        };
+        let gemini_compression_target_tokens = match get("GEMINI_COMPRESSION_TARGET_TOKENS") {
+            Some(raw) => parse_u64("GEMINI_COMPRESSION_TARGET_TOKENS", raw)?,
+            None => DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS,
+        };
 
         Ok(Self {
             db_path,
@@ -225,8 +249,10 @@ impl AppConfig {
             gemini_live_voice: get("GEMINI_LIVE_VOICE")
                 .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string()),
             gemini_language: get("GEMINI_LANGUAGE"),
-            gemini_thinking_level: get("GEMINI_THINKING_LEVEL"),
+            gemini_thinking_level,
             gemini_custom_vocabulary,
+            gemini_compression_trigger_tokens,
+            gemini_compression_target_tokens,
             gemini_api_base_url: get("GEMINI_API_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_GEMINI_API_BASE_URL.to_string()),
             summarizer_api_url: get("SUMMARIZER_API_URL")
@@ -258,8 +284,10 @@ impl AppConfig {
             gemini_live_model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
             gemini_live_voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
             gemini_language: None,
-            gemini_thinking_level: None,
+            gemini_thinking_level: Some(DEFAULT_GEMINI_THINKING_LEVEL.to_string()),
             gemini_custom_vocabulary: Vec::new(),
+            gemini_compression_trigger_tokens: DEFAULT_GEMINI_COMPRESSION_TRIGGER_TOKENS,
+            gemini_compression_target_tokens: DEFAULT_GEMINI_COMPRESSION_TARGET_TOKENS,
             gemini_api_base_url: DEFAULT_GEMINI_API_BASE_URL.to_string(),
             summarizer_api_url: DEFAULT_SUMMARIZER_API_URL.to_string(),
             summarizer_api_key: None,
@@ -327,6 +355,14 @@ impl AppConfig {
             (
                 "gemini_custom_vocabulary",
                 Some(gemini_custom_vocab_joined),
+            ),
+            (
+                "gemini_compression_trigger_tokens",
+                Some(self.gemini_compression_trigger_tokens.to_string()),
+            ),
+            (
+                "gemini_compression_target_tokens",
+                Some(self.gemini_compression_target_tokens.to_string()),
             ),
             (
                 "gemini_api_base_url",
@@ -424,6 +460,14 @@ impl AppConfig {
                 .as_deref()
                 .map(parse_custom_vocabulary)
                 .unwrap_or_default();
+        }
+        if let Some(raw) = opt("gemini_compression_trigger_tokens") {
+            cfg.gemini_compression_trigger_tokens =
+                parse_u64("GEMINI_COMPRESSION_TRIGGER_TOKENS", raw)?;
+        }
+        if let Some(raw) = opt("gemini_compression_target_tokens") {
+            cfg.gemini_compression_target_tokens =
+                parse_u64("GEMINI_COMPRESSION_TARGET_TOKENS", raw)?;
         }
         if let Some(v) = opt("gemini_api_base_url") {
             cfg.gemini_api_base_url = v;
@@ -576,4 +620,9 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+fn parse_u64(key: &'static str, raw: String) -> Result<u64, ConfigError> {
+    raw.parse::<u64>()
+        .map_err(|_| ConfigError::InvalidNumber { key, value: raw })
 }

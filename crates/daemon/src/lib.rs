@@ -174,6 +174,10 @@ impl DaemonRuntime {
         &self.backend
     }
 
+    pub fn summarizer(&self) -> &TurnSummarizer {
+        self.events.summarizer()
+    }
+
     /// Reads `project_roots` live from SQLite, falling back to the startup config
     /// when the `project_roots` row is not yet present in the `settings` table.
     pub fn project_roots(&self) -> Vec<PathBuf> {

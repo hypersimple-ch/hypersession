@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize coding-agent Worker turns for a voice Orchestrator. Use the fewest words possible—fragments fine, no filler, concrete facts only. Match the user's language when clear. Never invent file paths or results.";
+pub const HISTORY_COMPACTION_SYSTEM_PROMPT: &str = "You compress earlier voice-Orchestrator conversation history into a terse rolling memory block. Keep key decisions, Worker names, blockers, pending questions, and user preferences. Omit filler and redundant status echoes. Match the user's language. Return plain compact text only, under 800 characters.";
+pub const MAX_COMPACTED_HISTORY_CHARS: usize = 800;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_MESSAGES: usize = 6;
 const MAX_TRANSCRIPT_CHARS: usize = 600;
@@ -192,6 +194,101 @@ impl TurnSummarizer {
             used_fallback: false,
         })
     }
+
+    pub async fn compact_conversation_history(
+        &self,
+        previous_summary: Option<&str>,
+        messages: &[crate::OrchestratorMessage],
+    ) -> String {
+        if messages.is_empty() {
+            return previous_summary
+                .map(|s| compact_text(s, MAX_COMPACTED_HISTORY_CHARS))
+                .unwrap_or_default();
+        }
+
+        let Some(api_key) = self.api_key.as_deref() else {
+            return deterministic_compact_history(
+                previous_summary,
+                messages,
+                MAX_COMPACTED_HISTORY_CHARS,
+            );
+        };
+
+        match self
+            .call_compact_api(api_key, previous_summary, messages)
+            .await
+        {
+            Ok(summary) if !summary.is_empty() => summary,
+            _ => deterministic_compact_history(
+                previous_summary,
+                messages,
+                MAX_COMPACTED_HISTORY_CHARS,
+            ),
+        }
+    }
+
+    async fn call_compact_api(
+        &self,
+        api_key: &str,
+        previous_summary: Option<&str>,
+        messages: &[crate::OrchestratorMessage],
+    ) -> Result<String, ()> {
+        let mut user_parts = Vec::new();
+        if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            user_parts.push(format!("Previous summary:\n{prev}"));
+        }
+        let lines: Vec<String> = messages
+            .iter()
+            .filter_map(|m| {
+                let text = compact_text(&m.text, 240);
+                if text.is_empty() {
+                    None
+                } else {
+                    let label = match m.role {
+                        crate::OrchestratorRole::User => "User",
+                        crate::OrchestratorRole::Assistant => "Orchestrator",
+                        crate::OrchestratorRole::Tool => "Tool",
+                        crate::OrchestratorRole::System => "Context",
+                    };
+                    Some(format!("[{label}] {text}"))
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            return Err(());
+        }
+        user_parts.push(format!("New messages to fold in:\n{}", lines.join("\n")));
+
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": HISTORY_COMPACTION_SYSTEM_PROMPT },
+                { "role": "user", "content": user_parts.join("\n\n") }
+            ]
+        });
+
+        let resp = self
+            .client
+            .post(&self.api_url)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| ())?;
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?;
+        Ok(compact_text(content, MAX_COMPACTED_HISTORY_CHARS))
+    }
 }
 
 pub fn build_user_prompt(input: &SummaryInput) -> String {
@@ -321,4 +418,82 @@ pub fn compact_text(input: &str, max_chars: usize) -> String {
     let mut out: String = collapsed.chars().take(keep).collect();
     out.push('…');
     out
+}
+
+fn is_bare_tool_ok(text: &str) -> bool {
+    text.ends_with(" ok") && !text.contains('(') && !text.contains(':')
+}
+
+pub fn deterministic_compact_history(
+    previous_summary: Option<&str>,
+    messages: &[crate::OrchestratorMessage],
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let prev = previous_summary.map(str::trim).filter(|s| !s.is_empty());
+
+    let has_conversational = messages.iter().any(|m| {
+        matches!(
+            m.role,
+            crate::OrchestratorRole::User | crate::OrchestratorRole::Assistant
+        )
+    });
+
+    let mut new_lines = Vec::new();
+    for m in messages {
+        let text = compact_text(&m.text, 180);
+        if text.is_empty() {
+            continue;
+        }
+        // Deprioritize bare "<tool> ok" echoes when conversational turns are present.
+        if has_conversational
+            && m.role == crate::OrchestratorRole::Tool
+            && m.tool_ok == Some(true)
+            && is_bare_tool_ok(&text)
+        {
+            continue;
+        }
+        let label = match m.role {
+            crate::OrchestratorRole::User => "U",
+            crate::OrchestratorRole::Assistant => "O",
+            crate::OrchestratorRole::Tool => "T",
+            crate::OrchestratorRole::System => "C",
+        };
+        new_lines.push(format!("{label}: {text}"));
+    }
+
+    if new_lines.is_empty() {
+        return prev.map(|s| compact_text(s, max_chars)).unwrap_or_default();
+    }
+
+    let prev_part = prev.map(|s| {
+        let cap = (max_chars / 2).max(1);
+        compact_text(s, cap)
+    });
+    let reserved = prev_part
+        .as_ref()
+        .map(|s| s.chars().count() + 3) // " | "
+        .unwrap_or(0);
+    let remaining = max_chars.saturating_sub(reserved);
+
+    let mut chosen_rev = Vec::new();
+    let mut used = 0usize;
+    for line in new_lines.into_iter().rev() {
+        let add_len = line.chars().count() + usize::from(!chosen_rev.is_empty()) * 3;
+        if !chosen_rev.is_empty() && used + add_len > remaining {
+            break;
+        }
+        used += add_len;
+        chosen_rev.push(line);
+    }
+    chosen_rev.reverse();
+
+    let combined = match prev_part {
+        Some(p) if !p.is_empty() => format!("{p} | {}", chosen_rev.join(" | ")),
+        _ => chosen_rev.join(" | "),
+    };
+    compact_text(&combined, max_chars)
 }

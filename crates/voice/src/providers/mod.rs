@@ -13,7 +13,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use crate::realtime::{ClientSecret, VoiceError};
 
 pub use elevenlabs::{ElevenLabsRealtimeModel, ElevenLabsRealtimeSession};
-pub use gemini::{GeminiLiveModel, GeminiLiveSession};
+pub use gemini::{
+    GeminiLiveModel, GeminiLiveSession, GeminiUsageMetadata, parse_gemini_usage_metadata,
+};
 pub use openai::{OpenAiRealtimeModel, OpenAiRealtimeSession};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;

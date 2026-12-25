@@ -9,7 +9,9 @@ pub use harness::{
     HarnessConfig, HarnessEvent, OrchestratorHarness, OrchestratorHarnessHandle,
 };
 pub use prompt::{
+    COMPACT_KEEP_RECENT_ENTRIES, COMPACT_MIN_UNCOMPACTED_CHARS, COMPACT_MIN_UNCOMPACTED_ENTRIES,
     DEFAULT_HISTORY_CHAR_BUDGET, MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_CHARS, PromptContext,
     PromptProfile, UltraBriefBilingualProfile, build_orchestrator_instructions,
-    build_session_config, format_conversation_history,
+    build_session_config, compact_orchestrator_history, format_conversation_history,
+    format_conversation_history_with_workers,
 };

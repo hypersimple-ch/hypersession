@@ -95,6 +95,51 @@ impl ToolRegistry {
         self.bump_revision();
     }
 
+    pub fn unregister(&self, name: &str) -> bool {
+        let (removed, active_changed) = {
+            let mut inner = self.inner.write().expect("tool registry lock poisoned");
+            let Some(entry) = inner.tools.remove(name) else {
+                return false;
+            };
+            let was_active = inner.is_entry_active(&entry);
+            inner.order.retain(|n| n != name);
+            (true, was_active)
+        };
+        if active_changed {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    pub fn unregister_group(&self, group: &str) -> usize {
+        let (removed_count, active_changed) = {
+            let mut inner = self.inner.write().expect("tool registry lock poisoned");
+            let to_remove: Vec<String> = inner
+                .tools
+                .iter()
+                .filter(|(_, entry)| entry.spec.group == group)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let mut had_active = false;
+            for name in &to_remove {
+                if let Some(entry) = inner.tools.remove(name)
+                    && inner.is_entry_active(&entry)
+                {
+                    had_active = true;
+                }
+            }
+            if !to_remove.is_empty() {
+                inner.order.retain(|n| !to_remove.contains(n));
+            }
+            inner.groups.remove(group);
+            (to_remove.len(), had_active)
+        };
+        if active_changed {
+            self.bump_revision();
+        }
+        removed_count
+    }
+
     pub fn set_tool_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         let changed = {
             let mut inner = self.inner.write().expect("tool registry lock poisoned");

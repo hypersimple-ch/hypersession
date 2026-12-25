@@ -18,7 +18,7 @@ pub use model::{
 pub use pipewire_io::PipeWireCatAudioIo;
 pub use providers::{
     ElevenLabsRealtimeModel, ElevenLabsRealtimeSession, GeminiLiveModel, GeminiLiveSession,
-    OpenAiRealtimeModel, OpenAiRealtimeSession,
+    GeminiUsageMetadata, OpenAiRealtimeModel, OpenAiRealtimeSession, parse_gemini_usage_metadata,
 };
 pub use realtime::{
     ClientSecret, DEFAULT_ELEVENLABS_API_BASE_URL, DEFAULT_GEMINI_API_BASE_URL,

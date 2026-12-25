@@ -142,6 +142,97 @@ async fn registry_handles_registration_toggles_revisions_and_rejections() {
 }
 
 #[tokio::test]
+async fn registry_unregister_and_unregister_group_emit_revisions_only_when_active_changes() {
+    let registry = ToolRegistry::new();
+    let mut rev = registry.subscribe();
+
+    registry.register(Arc::new(EchoTool {
+        name: "solo",
+        group: "g_solo",
+    }));
+    registry.register_group(
+        "g_batch",
+        vec![
+            Arc::new(EchoTool {
+                name: "b1",
+                group: "g_batch",
+            }),
+            Arc::new(EchoTool {
+                name: "b2",
+                group: "g_batch",
+            }),
+        ],
+    );
+    registry.register(Arc::new(EchoTool {
+        name: "disabled_tool",
+        group: "g_disabled",
+    }));
+    registry.set_tool_enabled("disabled_tool", false).unwrap();
+    let _ = rev.borrow_and_update();
+
+    // Unregistering an unknown tool does nothing and emits no revision.
+    let r = *rev.borrow();
+    assert!(!registry.unregister("does_not_exist"));
+    assert_eq!(*rev.borrow_and_update(), r);
+
+    // Unregistering an inactive (disabled) tool removes it without bumping revision.
+    assert!(registry.unregister("disabled_tool"));
+    assert_eq!(*rev.borrow_and_update(), r);
+    let removed_disabled = registry
+        .execute("disabled_tool", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(removed_disabled["ok"], false);
+    assert_eq!(removed_disabled["code"], "unknown_tool");
+
+    // Unregistering an active tool bumps revision and rejects subsequent execution with unknown_tool.
+    assert!(registry.unregister("solo"));
+    assert!(*rev.borrow_and_update() > r);
+    assert!(registry.get("solo").is_none());
+    let removed_solo = registry
+        .execute("solo", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(removed_solo["ok"], false);
+    assert_eq!(removed_solo["code"], "unknown_tool");
+
+    // Unregistering an unknown group removes 0 tools and emits no revision.
+    let r = *rev.borrow();
+    assert_eq!(registry.unregister_group("no_such_group"), 0);
+    assert_eq!(*rev.borrow_and_update(), r);
+
+    // Unregistering a disabled group removes its tools without bumping revision.
+    registry.register_group(
+        "g_off",
+        vec![Arc::new(EchoTool {
+            name: "off1",
+            group: "g_off",
+        })],
+    );
+    registry.set_group_enabled("g_off", false).unwrap();
+    let r = *rev.borrow_and_update();
+    assert_eq!(registry.unregister_group("g_off"), 1);
+    assert_eq!(*rev.borrow_and_update(), r);
+    let removed_off = registry
+        .execute("off1", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(removed_off["ok"], false);
+    assert_eq!(removed_off["code"], "unknown_tool");
+
+    // Unregistering an active group removes all tools, bumps revision, and rejects executions.
+    let r = *rev.borrow();
+    assert_eq!(registry.unregister_group("g_batch"), 2);
+    assert!(*rev.borrow_and_update() > r);
+    assert!(registry.active_specs().is_empty());
+    assert!(registry.summaries().is_empty());
+    for name in ["b1", "b2"] {
+        let res = registry
+            .execute(name, json!({}), ToolContext::default())
+            .await;
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "unknown_tool");
+    }
+}
+
+#[tokio::test]
 async fn tool_context_supports_cancellation_and_non_blocking_progress() {
     let tool = EchoTool {
         name: "alpha",

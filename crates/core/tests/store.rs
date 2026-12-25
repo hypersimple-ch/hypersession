@@ -221,6 +221,8 @@ fn store_persists_all_settings_including_gemini_and_worker_defaults() {
         gemini_language: Some("fr-FR".into()),
         gemini_thinking_level: Some("medium".into()),
         gemini_custom_vocabulary: vec!["Kubernetes".into(), "PostgreSQL".into()],
+        gemini_compression_trigger_tokens: 16_000,
+        gemini_compression_target_tokens: 8_000,
         gemini_api_base_url: "https://custom.googleapis.com".into(),
         summarizer_api_url: "https://sum.example/v1/chat/completions".into(),
         summarizer_api_key: Some("sum-key".into()),
@@ -364,6 +366,7 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     entries.insert("voice_provider".into(), Some("openai".into()));
     let cfg = AppConfig::from_settings_entries(db_path, sock_path, &entries).unwrap();
     assert_eq!(cfg.voice_provider, VoiceProvider::Openai);
+    assert_eq!(cfg.voice_idle_sleep_ms, 15_000);
     assert_eq!(cfg.gemini_live_model, "gemini-live-1");
     assert_eq!(cfg.gemini_live_voice, "Kore");
     assert_eq!(
@@ -372,6 +375,9 @@ fn load_settings_uses_defaults_for_missing_keys_in_partial_table() {
     );
     assert_eq!(cfg.default_worker_cli, WorkerCli::Omp);
     assert_eq!(cfg.default_worker_model, None);
+    assert_eq!(cfg.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(cfg.gemini_compression_trigger_tokens, 12_000);
+    assert_eq!(cfg.gemini_compression_target_tokens, 6_000);
 }
 
 #[test]
@@ -398,4 +404,89 @@ fn load_default_worker_settings_parses_case_insensitive_cli() {
     let (cli, model) = store.load_default_worker_settings().unwrap();
     assert_eq!(cli, Some(WorkerCli::Omp));
     assert_eq!(model, None);
+}
+
+#[test]
+fn store_persists_orchestrator_history_summary_cursor_and_messages_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("summary.db")).unwrap();
+
+    assert_eq!(store.get_orchestrator_history_summary().unwrap(), None);
+
+    for i in 1..=5 {
+        store
+            .append_orchestrator_message(&OrchestratorMessage {
+                id: format!("m{i}"),
+                role: if i % 2 == 1 {
+                    OrchestratorRole::User
+                } else {
+                    OrchestratorRole::Assistant
+                },
+                text: format!("msg {i}"),
+                tool_name: None,
+                tool_ok: None,
+                provider: Some(VoiceProvider::Gemini),
+                created_at: format!("2026-12-24T00:00:0{i}Z"),
+                updated_at: format!("2026-12-24T00:00:0{i}Z"),
+            })
+            .unwrap();
+    }
+
+    // None cursor falls back to full tail up to limit.
+    let all = store.list_orchestrator_messages_since(None, 10).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0].id, "m1");
+    assert_eq!(all[4].id, "m5");
+
+    // Missing cursor falls back to list_orchestrator_messages(limit).
+    let missing = store
+        .list_orchestrator_messages_since(Some("nonexistent"), 2)
+        .unwrap();
+    assert_eq!(
+        missing.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m4", "m5"]
+    );
+
+    // Persist summary + cursor atomically.
+    store
+        .set_orchestrator_history_summary("Discussed auth and billing.", "m2")
+        .unwrap();
+    let (summary, cursor) = store
+        .get_orchestrator_history_summary()
+        .unwrap()
+        .expect("summary and cursor present");
+    assert_eq!(summary, "Discussed auth and billing.");
+    assert_eq!(cursor, "m2");
+
+    let since = store
+        .list_orchestrator_messages_since(Some(&cursor), 10)
+        .unwrap();
+    assert_eq!(
+        since.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m3", "m4", "m5"]
+    );
+
+    // Limit returns the newest `limit` messages strictly after cursor, oldest to newest.
+    let limited = store
+        .list_orchestrator_messages_since(Some(&cursor), 2)
+        .unwrap();
+    assert_eq!(
+        limited.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m4", "m5"]
+    );
+
+    // Update summary and advance cursor.
+    store
+        .set_orchestrator_history_summary("Updated rolling summary.", "m4")
+        .unwrap();
+    let (summary2, cursor2) = store.get_orchestrator_history_summary().unwrap().unwrap();
+    assert_eq!(summary2, "Updated rolling summary.");
+    assert_eq!(cursor2, "m4");
+    let since2 = store
+        .list_orchestrator_messages_since(Some(&cursor2), 10)
+        .unwrap();
+    assert_eq!(
+        since2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m5"]
+    );
 }

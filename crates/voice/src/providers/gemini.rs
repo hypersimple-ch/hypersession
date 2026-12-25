@@ -16,6 +16,98 @@ use crate::realtime::{ProviderEndpointConfig, VoiceError};
 
 const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Structured token usage breakdown parsed from Gemini Live `usageMetadata` frames.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GeminiUsageMetadata {
+    pub prompt_tokens: u64,
+    pub prompt_text_tokens: u64,
+    pub prompt_audio_tokens: u64,
+    pub response_tokens: u64,
+    pub response_text_tokens: u64,
+    pub response_audio_tokens: u64,
+    pub thoughts_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl GeminiUsageMetadata {
+    /// Adds another turn's token counts into this cumulative accumulator.
+    pub fn add(&mut self, other: &Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.prompt_text_tokens = self
+            .prompt_text_tokens
+            .saturating_add(other.prompt_text_tokens);
+        self.prompt_audio_tokens = self
+            .prompt_audio_tokens
+            .saturating_add(other.prompt_audio_tokens);
+        self.response_tokens = self.response_tokens.saturating_add(other.response_tokens);
+        self.response_text_tokens = self
+            .response_text_tokens
+            .saturating_add(other.response_text_tokens);
+        self.response_audio_tokens = self
+            .response_audio_tokens
+            .saturating_add(other.response_audio_tokens);
+        self.thoughts_tokens = self.thoughts_tokens.saturating_add(other.thoughts_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+    }
+}
+
+fn json_u64(value: &Value, key: &str) -> u64 {
+    match value.get(key) {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn accumulate_modality_details(value: &Value, key: &str, text_out: &mut u64, audio_out: &mut u64) {
+    let Some(items) = value.get(key).and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let count = json_u64(item, "tokenCount");
+        match item.get("modality").and_then(Value::as_str) {
+            Some(m) if m.eq_ignore_ascii_case("TEXT") => {
+                *text_out = text_out.saturating_add(count);
+            }
+            Some(m) if m.eq_ignore_ascii_case("AUDIO") => {
+                *audio_out = audio_out.saturating_add(count);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a Gemini Live `usageMetadata` JSON object into a `GeminiUsageMetadata`.
+/// Supports both numeric integers and numeric strings for token counts.
+pub fn parse_gemini_usage_metadata(usage: &Value) -> GeminiUsageMetadata {
+    let mut parsed = GeminiUsageMetadata {
+        prompt_tokens: json_u64(usage, "promptTokenCount"),
+        response_tokens: json_u64(usage, "responseTokenCount"),
+        thoughts_tokens: json_u64(usage, "thoughtsTokenCount"),
+        total_tokens: json_u64(usage, "totalTokenCount"),
+        ..GeminiUsageMetadata::default()
+    };
+    accumulate_modality_details(
+        usage,
+        "promptTokensDetails",
+        &mut parsed.prompt_text_tokens,
+        &mut parsed.prompt_audio_tokens,
+    );
+    accumulate_modality_details(
+        usage,
+        "responseTokensDetails",
+        &mut parsed.response_text_tokens,
+        &mut parsed.response_audio_tokens,
+    );
+    parsed
+}
+
+fn is_non_minimal_thinking(thinking_level: Option<&str>) -> bool {
+    thinking_level
+        .map(str::trim)
+        .is_some_and(|level| !level.is_empty() && !level.eq_ignore_ascii_case("minimal"))
+}
+
 /// Serializes provider-neutral `ToolSpec` definitions into Gemini Live
 /// `[{ "functionDeclarations": [...] }]`, omitting empty `properties`/`required`.
 pub fn serialize_gemini_tools(tools: &[ToolSpec]) -> Vec<Value> {
@@ -100,6 +192,17 @@ pub fn build_gemini_setup_event(
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
         }
     });
+    if cfg.compression_trigger_tokens > 0 {
+        let target_tokens = cfg
+            .compression_target_tokens
+            .min(cfg.compression_trigger_tokens);
+        setup["contextWindowCompression"] = json!({
+            "triggerTokens": cfg.compression_trigger_tokens,
+            "slidingWindow": {
+                "targetTokens": target_tokens
+            }
+        });
+    }
     let tools = serialize_gemini_tools(&session_cfg.tools);
     if !tools.is_empty() {
         setup["tools"] = Value::Array(tools);
@@ -108,8 +211,9 @@ pub fn build_gemini_setup_event(
 }
 
 /// Isolated `RealtimeModel` adapter for Gemini Live API.
-/// Reports `SessionUpdateSupport::ReconnectRequired` because Gemini binds
-/// system instructions and tool declarations at WebSocket setup handshake.
+/// Reports `SessionUpdateSupport::InPlace` because Gemini Live supports
+/// mid-session `contextUpdate` (sessions started with 0 tools and a non-minimal
+/// `thinkingLevel` report `ReconnectRequired` on the active session).
 pub struct GeminiLiveModel {
     cfg: std::sync::RwLock<ProviderEndpointConfig>,
 }
@@ -144,7 +248,7 @@ impl RealtimeModel for GeminiLiveModel {
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     }
 
     fn apply_settings_entries(
@@ -218,6 +322,11 @@ impl RealtimeModel for GeminiLiveModel {
             user_transcript_buf: String::new(),
             assistant_transcript_buf: String::new(),
             in_flight_tool_calls: 0,
+            started_with_tools: !config.tools.is_empty(),
+            non_minimal_thinking: is_non_minimal_thinking(cfg.thinking_level.as_deref()),
+            cumulative_usage: GeminiUsageMetadata::default(),
+            usage_turns: 0,
+            usage_summary_logged: false,
         }))
     }
 }
@@ -229,9 +338,35 @@ pub struct GeminiLiveSession {
     user_transcript_buf: String,
     assistant_transcript_buf: String,
     in_flight_tool_calls: usize,
+    started_with_tools: bool,
+    non_minimal_thinking: bool,
+    cumulative_usage: GeminiUsageMetadata,
+    usage_turns: u64,
+    usage_summary_logged: bool,
 }
 
 impl GeminiLiveSession {
+    fn log_usage_summary(&mut self, reason: &str) {
+        if self.usage_summary_logged || self.usage_turns == 0 {
+            return;
+        }
+        self.usage_summary_logged = true;
+        let total = &self.cumulative_usage;
+        info!(
+            provider = "gemini",
+            reason,
+            turns = self.usage_turns,
+            prompt_tokens = total.prompt_tokens,
+            prompt_text_tokens = total.prompt_text_tokens,
+            prompt_audio_tokens = total.prompt_audio_tokens,
+            response_tokens = total.response_tokens,
+            response_text_tokens = total.response_text_tokens,
+            response_audio_tokens = total.response_audio_tokens,
+            thoughts_tokens = total.thoughts_tokens,
+            total_tokens = total.total_tokens,
+            "gemini live session usage summary"
+        );
+    }
     fn flush_user_transcript(&mut self, out: &mut Vec<ModelEvent>) {
         let transcript = self.user_transcript_buf.trim().to_string();
         self.user_transcript_buf.clear();
@@ -253,6 +388,32 @@ impl GeminiLiveSession {
 
     fn normalize_event(&mut self, event: &Value) -> Vec<ModelEvent> {
         let mut out = Vec::new();
+
+        if let Some(usage) = event.get("usageMetadata") {
+            let parsed = parse_gemini_usage_metadata(usage);
+            self.cumulative_usage.add(&parsed);
+            self.usage_turns = self.usage_turns.saturating_add(1);
+            let total = &self.cumulative_usage;
+            info!(
+                provider = "gemini",
+                turn = self.usage_turns,
+                prompt_tokens = parsed.prompt_tokens,
+                prompt_text_tokens = parsed.prompt_text_tokens,
+                prompt_audio_tokens = parsed.prompt_audio_tokens,
+                response_tokens = parsed.response_tokens,
+                response_text_tokens = parsed.response_text_tokens,
+                response_audio_tokens = parsed.response_audio_tokens,
+                thoughts_tokens = parsed.thoughts_tokens,
+                total_tokens = parsed.total_tokens,
+                cumulative_prompt_tokens = total.prompt_tokens,
+                cumulative_prompt_audio_tokens = total.prompt_audio_tokens,
+                cumulative_response_tokens = total.response_tokens,
+                cumulative_response_audio_tokens = total.response_audio_tokens,
+                cumulative_thoughts_tokens = total.thoughts_tokens,
+                cumulative_total_tokens = total.total_tokens,
+                "gemini live turn usage"
+            );
+        }
 
         if let Some(go_away) = event.get("goAway") {
             warn!(provider = "gemini", %go_away, "gemini live server sent goAway");
@@ -378,6 +539,17 @@ impl GeminiLiveSession {
     }
 }
 
+impl GeminiLiveSession {
+    fn check_tool_update_supported(&self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        if !self.started_with_tools && self.non_minimal_thinking && !tools.is_empty() {
+            return Err(VoiceError::UnsupportedSessionUpdate(
+                VoiceProvider::Gemini.as_str(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RealtimeSession for GeminiLiveSession {
     fn provider(&self) -> VoiceProvider {
@@ -385,7 +557,11 @@ impl RealtimeSession for GeminiLiveSession {
     }
 
     fn update_support(&self) -> SessionUpdateSupport {
-        SessionUpdateSupport::ReconnectRequired
+        if !self.started_with_tools && self.non_minimal_thinking {
+            SessionUpdateSupport::ReconnectRequired
+        } else {
+            SessionUpdateSupport::InPlace
+        }
     }
 
     async fn send_audio_pcm16(&mut self, pcm16_le: &[u8]) -> Result<(), VoiceError> {
@@ -453,10 +629,31 @@ impl RealtimeSession for GeminiLiveSession {
         .await
     }
 
-    async fn update_session(&mut self, _config: &SessionConfig) -> Result<(), VoiceError> {
-        Err(VoiceError::UnsupportedSessionUpdate(
-            VoiceProvider::Gemini.as_str(),
-        ))
+    async fn update_session(&mut self, config: &SessionConfig) -> Result<(), VoiceError> {
+        self.check_tool_update_supported(&config.tools)?;
+        let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
+        let tools = serialize_gemini_tools(&config.tools);
+        ws.send_json(&json!({
+            "contextUpdate": {
+                "systemInstruction": {
+                    "parts": [{ "text": config.instructions }]
+                },
+                "tools": { "tools": tools }
+            }
+        }))
+        .await
+    }
+
+    async fn update_tools(&mut self, tools: &[ToolSpec]) -> Result<(), VoiceError> {
+        self.check_tool_update_supported(tools)?;
+        let ws = self.ws.as_mut().ok_or(VoiceError::NotConnected)?;
+        let serialized = serialize_gemini_tools(tools);
+        ws.send_json(&json!({
+            "contextUpdate": {
+                "tools": { "tools": serialized }
+            }
+        }))
+        .await
     }
 
     async fn next_event(&mut self) -> Result<Option<ModelEvent>, VoiceError> {
@@ -475,6 +672,7 @@ impl RealtimeSession for GeminiLiveSession {
                 }
                 None => {
                     self.ws = None;
+                    self.log_usage_summary("disconnected");
                     return Ok(Some(ModelEvent::Disconnected {
                         provider: VoiceProvider::Gemini,
                         reason: "closed by server".into(),
@@ -487,6 +685,7 @@ impl RealtimeSession for GeminiLiveSession {
     async fn close(&mut self) -> Result<(), VoiceError> {
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.close().await;
+            self.log_usage_summary("closed");
         }
         Ok(())
     }

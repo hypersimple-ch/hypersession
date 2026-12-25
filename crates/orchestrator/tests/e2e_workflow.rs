@@ -347,6 +347,8 @@ fn build_models(
             speed: 1.0,
             thinking_level: None,
             custom_vocabulary: Vec::new(),
+            compression_trigger_tokens: 0,
+            compression_target_tokens: 0,
             openai_direct_bearer: false,
         })),
     );
@@ -363,6 +365,8 @@ fn build_models(
             speed: 1.1,
             thinking_level: None,
             custom_vocabulary: Vec::new(),
+            compression_trigger_tokens: 0,
+            compression_target_tokens: 0,
             openai_direct_bearer: false,
         })),
     );

@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use hypersession_core::{
-    OrchestratorMessage, OrchestratorRole, TurnBoundaryDecision, VoiceProvider, VoiceState,
+    OrchestratorMessage, OrchestratorRole, ToolSpec, TurnBoundaryDecision, VoiceProvider,
+    VoiceState,
 };
 use hypersession_daemon::{DaemonRuntime, RuntimeEvent};
 use hypersession_tools::{ToolContext, ToolProgressEvent, ToolRegistry};
 use hypersession_voice::{
     AudioGates, AudioIo, AudioPipeline, FRAME_DURATION_MS, IdleActivityTracker,
     LocalSpeechDetector, ModelEvent, PlaybackRingBuffer, RealtimeModel, RealtimeSession,
-    StandbyQueues, WakeReason, compute_rms, open_default_audio_or_null, pcm16_le_to_f32,
+    StandbyQueues, VoiceError, WakeReason, compute_rms, open_default_audio_or_null,
+    pcm16_le_to_f32,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -19,7 +22,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::{PromptProfile, build_session_config};
+use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
 
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
@@ -107,6 +110,7 @@ struct InFlightTool {
 struct ToolCompletion {
     call_id: String,
     name: String,
+    arguments: Value,
     output: Value,
     cancelled: bool,
 }
@@ -133,6 +137,9 @@ pub struct OrchestratorHarness {
     last_voice_enabled: bool,
     last_runtime_provider: VoiceProvider,
     last_ptt: bool,
+    pending_tools_sync: bool,
+    last_synced_tools: Vec<ToolSpec>,
+    compacting: Arc<AtomicBool>,
     in_flight_tools: HashMap<String, InFlightTool>,
 }
 
@@ -171,6 +178,9 @@ impl OrchestratorHarness {
             last_voice_enabled: initial_status.voice_enabled,
             last_runtime_provider: initial_status.provider,
             last_ptt: initial_status.ptt_active,
+            pending_tools_sync: false,
+            last_synced_tools: Vec::new(),
+            compacting: Arc::new(AtomicBool::new(false)),
             in_flight_tools: HashMap::new(),
         }
     }
@@ -306,6 +316,8 @@ impl OrchestratorHarness {
             .connect(&cfg, resumed)
             .await
             .map_err(|err| err.to_string())?;
+        self.last_synced_tools = cfg.tools;
+        self.pending_tools_sync = false;
         self.session = Some(session);
         self.has_ever_connected = true;
         self.mark_active();
@@ -334,13 +346,20 @@ impl OrchestratorHarness {
             self.runtime.set_voice_state(VoiceState::Error);
             return;
         }
-        self.flush_standby_queues().await;
+        self.flush_standby_queues(resumed).await;
     }
 
-    async fn flush_standby_queues(&mut self) {
+    async fn flush_standby_queues(&mut self, resumed: bool) {
         self.standby.seed_wake_audio_from_pre_roll();
         let wake_audio = self.standby.wake_audio.drain_all();
-        let silent_syncs: Vec<String> = self.standby.pending_silent_syncs.drain(..).collect();
+        // When resuming, build_session_config already loaded persisted SQLite history
+        // and live Worker state, so pending silent syncs would duplicate context.
+        let silent_syncs: Vec<String> = if resumed {
+            self.standby.pending_silent_syncs.clear();
+            Vec::new()
+        } else {
+            self.standby.pending_silent_syncs.drain(..).collect()
+        };
         let text_msgs: Vec<String> = self.standby.pending_text_messages.drain(..).collect();
         let tb_prompt = self.standby.pending_turn_boundary_prompt.take();
 
@@ -375,12 +394,35 @@ impl OrchestratorHarness {
             let _ = session.close().await;
         }
         self.activity.reset();
+        self.pending_tools_sync = false;
         self.standby.clear_audio();
         self.runtime.clear_all_streaming_messages();
+        self.spawn_history_compaction();
         self.emit_event(HarnessEvent::Slept {
             provider: self.provider,
         });
         self.sync_voice_state_to_runtime();
+    }
+
+    fn spawn_history_compaction(&self) {
+        if self
+            .compacting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let store = self.runtime.store().clone();
+        let summarizer = self.runtime.summarizer().clone();
+        let flag = self.compacting.clone();
+        tokio::spawn(async move {
+            match compact_orchestrator_history(&store, &summarizer).await {
+                Ok(true) => debug!("compacted orchestrator conversation history on sleep"),
+                Ok(false) => {}
+                Err(err) => warn!(%err, "failed to compact orchestrator conversation history"),
+            }
+            flag.store(false, Ordering::Release);
+        });
     }
 
     fn cancel_all_in_flight_tools(&mut self) {
@@ -408,17 +450,16 @@ impl OrchestratorHarness {
         false
     }
 
-    async fn sync_registry_to_session(&mut self) {
-        if self.session.is_none() {
+    async fn maybe_flush_pending_tools_sync(&mut self) {
+        if !self.pending_tools_sync || self.session.is_none() || !self.is_voice_idle() {
             return;
         }
-        let cfg = build_session_config(
-            &*self.profile,
-            self.runtime.store(),
-            self.registry.active_specs(),
-            true,
-        );
-        let active_tools = cfg.tools.len();
+        self.pending_tools_sync = false;
+        let tools = self.registry.active_specs();
+        if tools == self.last_synced_tools {
+            return;
+        }
+        let active_tools = tools.len();
         let supports_in_place = self
             .session
             .as_ref()
@@ -426,37 +467,50 @@ impl OrchestratorHarness {
 
         if supports_in_place {
             if let Some(session) = self.session.as_mut() {
-                if let Err(err) = session.update_session(&cfg).await {
-                    warn!(%err, "failed to apply in-place session update");
-                    return;
-                }
-            }
-            self.emit_event(HarnessEvent::SessionUpdated {
-                provider: self.provider,
-                reconnected: false,
-                active_tools,
-            });
-        } else {
-            self.refresh_voice_config_from_store();
-            self.cancel_all_in_flight_tools();
-            if let Some(mut old) = self.session.take() {
-                let _ = old.close().await;
-            }
-            if let Some(model) = self.active_model() {
-                match model.connect(&cfg, true).await {
-                    Ok(new_session) => {
-                        self.session = Some(new_session);
-                        self.mark_active();
+                match session.update_tools(&tools).await {
+                    Ok(()) => {
+                        self.last_synced_tools = tools;
                         self.emit_event(HarnessEvent::SessionUpdated {
                             provider: self.provider,
-                            reconnected: true,
+                            reconnected: false,
                             active_tools,
                         });
+                        return;
+                    }
+                    Err(VoiceError::UnsupportedSessionUpdate(_)) => {
+                        debug!("provider requires reconnect for current tool update");
                     }
                     Err(err) => {
-                        warn!(%err, "failed to reconnect session after tool registry change");
-                        self.runtime.set_voice_state(VoiceState::Error);
+                        warn!(%err, "failed to apply in-place tool registry update");
+                        return;
                     }
+                }
+            } else {
+                return;
+            }
+        }
+
+        self.refresh_voice_config_from_store();
+        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
+        self.cancel_all_in_flight_tools();
+        if let Some(mut old) = self.session.take() {
+            let _ = old.close().await;
+        }
+        if let Some(model) = self.active_model() {
+            match model.connect(&cfg, true).await {
+                Ok(new_session) => {
+                    self.last_synced_tools = tools;
+                    self.session = Some(new_session);
+                    self.mark_active();
+                    self.emit_event(HarnessEvent::SessionUpdated {
+                        provider: self.provider,
+                        reconnected: true,
+                        active_tools,
+                    });
+                }
+                Err(err) => {
+                    warn!(%err, "failed to reconnect session after tool registry change");
+                    self.runtime.set_voice_state(VoiceState::Error);
                 }
             }
         }
@@ -614,13 +668,13 @@ impl OrchestratorHarness {
                 res = reg_rx.changed() => {
                     if res.is_ok() {
                         let _ = reg_rx.borrow_and_update();
-                        self.sync_registry_to_session().await;
+                        self.pending_tools_sync = true;
+                        self.maybe_flush_pending_tools_sync().await;
                     }
                 }
                 ev = event_rx.recv() => {
                     match ev {
                         Ok(RuntimeEvent::SilentContextSync { text, .. }) => {
-                            self.persist_message(OrchestratorRole::System, &text, None, None);
                             if let Some(session) = self.session.as_mut() {
                                 if let Err(err) = session.send_silent_context(&text).await {
                                     debug!(%err, "failed to inject silent context sync");
@@ -693,7 +747,7 @@ impl OrchestratorHarness {
         let rms = compute_rms(&samples);
 
         if self.session.is_some() {
-            if rms >= self.speech_detector.min_rms_threshold {
+            if rms >= self.speech_detector.current_threshold() {
                 self.mark_active();
             }
             if let Some(session) = self.session.as_mut()
@@ -735,21 +789,7 @@ impl OrchestratorHarness {
             return;
         }
 
-        let ok = done
-            .output
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let log_text = if ok {
-            format!("{} ok", done.name)
-        } else {
-            let err = done
-                .output
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            format!("{} error: {err}", done.name)
-        };
+        let (ok, log_text) = format_tool_log(&done.name, &done.arguments, &done.output);
         // Single-source OrchestratorRole::Tool SQLite persistence.
         self.persist_message(
             OrchestratorRole::Tool,
@@ -770,6 +810,7 @@ impl OrchestratorHarness {
         {
             warn!(%err, tool = %done.name, "failed to send tool output to session");
         }
+        self.maybe_flush_pending_tools_sync().await;
     }
 
     async fn handle_model_event(
@@ -787,6 +828,7 @@ impl OrchestratorHarness {
             }
             ModelEvent::Disconnected { .. } => {
                 self.session = None;
+                self.pending_tools_sync = false;
                 self.cancel_all_in_flight_tools();
                 self.runtime.clear_all_streaming_messages();
                 self.sync_voice_state_to_runtime();
@@ -805,6 +847,7 @@ impl OrchestratorHarness {
                 self.activity.user_speaking = false;
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
+                self.maybe_flush_pending_tools_sync().await;
             }
             ModelEvent::UserTranscriptDelta { item_id, delta } => {
                 self.mark_active();
@@ -846,6 +889,7 @@ impl OrchestratorHarness {
                 self.activity.output_audio_playing = false;
                 self.mark_active();
                 self.sync_voice_state_to_runtime();
+                self.maybe_flush_pending_tools_sync().await;
             }
             ModelEvent::AssistantTranscriptDelta { delta } => {
                 self.mark_active();
@@ -877,11 +921,13 @@ impl OrchestratorHarness {
                 let name_task = name.clone();
                 let cancel_rx_check = cancel_tx.subscribe();
                 let task = tokio::spawn(async move {
+                    let args_for_log = arguments.clone();
                     let output = registry.execute(&name_task, arguments, ctx).await;
                     let cancelled = *cancel_rx_check.borrow();
                     let _ = tx.send(ToolCompletion {
                         call_id: call_id_task,
                         name: name_task,
+                        arguments: args_for_log,
                         output,
                         cancelled,
                     });
@@ -912,6 +958,7 @@ impl OrchestratorHarness {
                     .clear_streaming_message(OrchestratorRole::Assistant);
                 self.runtime
                     .clear_empty_streaming_message(OrchestratorRole::User);
+                self.maybe_flush_pending_tools_sync().await;
                 if self.last_voice_enabled {
                     self.drain_and_announce().await;
                 }
@@ -924,6 +971,87 @@ impl OrchestratorHarness {
             }
         }
     }
+}
+
+fn format_tool_log(name: &str, args: &Value, output: &Value) -> (bool, String) {
+    let ok = output.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let mut ctx_parts: Vec<&str> = Vec::new();
+
+    if let Some(worker) = output
+        .pointer("/worker/name")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("worker").and_then(Value::as_str))
+        .or_else(|| output.get("workerId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ctx_parts.push(worker);
+    }
+
+    match name {
+        "call_skill" => {
+            if let Some(skill) = output
+                .get("skill")
+                .and_then(Value::as_str)
+                .or_else(|| output.get("query").and_then(Value::as_str))
+                .or_else(|| args.get("skill").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(skill);
+            }
+        }
+        "control_worker_cli" => {
+            if let Some(action) = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(action);
+            }
+        }
+        "reset_worker_branch" => {
+            if let Some(base_branch) = args
+                .get("baseBranch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(base_branch);
+            }
+        }
+        _ => {}
+    }
+
+    let header = if ctx_parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}({})", ctx_parts.join(", "))
+    };
+
+    let text = if ok {
+        format!("{header}: ok")
+    } else if let Some(err) = output
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{header}: error: {err}")
+    } else if name == "call_skill"
+        && let Some(status) = output
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        format!("{header}: {status}")
+    } else {
+        format!("{header}: error: unknown error")
+    };
+
+    (ok, text)
 }
 
 async fn next_session_event(

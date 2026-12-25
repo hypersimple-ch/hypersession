@@ -2,10 +2,11 @@ use std::path::PathBuf;
 
 use hypersession_core::{
     AttentionItem, AttentionReason, OrchestratorMessage, OrchestratorRole, Store, ToolSpec,
-    VoiceProvider, Worker, WorkerCli, WorkerStatus,
+    TurnSummarizer, VoiceProvider, Worker, WorkerCli, WorkerStatus,
 };
 use hypersession_orchestrator::{
-    PromptContext, PromptProfile, UltraBriefBilingualProfile, build_session_config,
+    COMPACT_KEEP_RECENT_ENTRIES, COMPACT_MIN_UNCOMPACTED_ENTRIES, PromptContext, PromptProfile,
+    UltraBriefBilingualProfile, build_session_config, compact_orchestrator_history,
     format_conversation_history,
 };
 use serde_json::json;
@@ -90,6 +91,7 @@ fn ultra_brief_profile_emits_required_rules_and_dynamic_state() {
         workers: vec![w1, w2, w_archived],
         focused_worker_id: Some("w1".to_string()),
         attention_queue: attention,
+        history_summary: None,
         history_text: Some(history),
         resumed_from_sleep: true,
     };
@@ -178,4 +180,164 @@ fn custom_prompt_profile_replaces_instructions() {
     let store = Store::open_in_memory().expect("in-memory store");
     let cfg = build_session_config(&CustomTestProfile, &store, vec![], false);
     assert_eq!(cfg.instructions, "CUSTOM: workers=0, focus=None");
+}
+
+#[test]
+fn build_session_config_prunes_stale_silent_context_sync_for_workers_with_summary() {
+    let store = Store::open_in_memory().expect("in-memory store");
+    // Auth has a non-empty last_summary rendered in Active Workers -> stale sync pruned.
+    let mut auth = sample_worker("w1", "Auth", WorkerStatus::Running, Some("JWT refactored"));
+    auth.pid = 1001;
+    // Docs has no last_summary -> sync preserved in resume history.
+    let mut docs = sample_worker("w2", "Docs", WorkerStatus::Running, None);
+    docs.pid = 1002;
+    // Old is archived -> not rendered in Active Workers, so sync preserved.
+    let mut old = sample_worker("w3", "Old", WorkerStatus::Archived, Some("Final summary"));
+    old.pid = 1003;
+    store.upsert_worker(&auth).unwrap();
+    store.upsert_worker(&docs).unwrap();
+    store.upsert_worker(&old).unwrap();
+    store.set_focus(Some("w1")).unwrap();
+
+    let messages = vec![
+        OrchestratorMessage {
+            id: "m1".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Auth completed in focused window: Old auth summary".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:01Z".to_string(),
+            updated_at: "2026-01-01T00:00:01Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m2".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Docs completed in focused window: Updated README".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:02Z".to_string(),
+            updated_at: "2026-01-01T00:00:02Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m3".to_string(),
+            role: OrchestratorRole::System,
+            text: "[CONTEXT_SYNC] Old completed in focused window: Archived note".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: None,
+            created_at: "2026-01-01T00:00:03Z".to_string(),
+            updated_at: "2026-01-01T00:00:03Z".to_string(),
+        },
+        OrchestratorMessage {
+            id: "m4".to_string(),
+            role: OrchestratorRole::User,
+            text: "Keep moving".to_string(),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Gemini),
+            created_at: "2026-01-01T00:00:04Z".to_string(),
+            updated_at: "2026-01-01T00:00:04Z".to_string(),
+        },
+    ];
+    for m in &messages {
+        store.append_orchestrator_message(m).unwrap();
+    }
+
+    let cfg = build_session_config(&UltraBriefBilingualProfile, &store, vec![], true);
+    assert!(cfg.instructions.contains("JWT refactored"));
+    assert!(
+        !cfg.instructions.contains("Old auth summary"),
+        "stale [CONTEXT_SYNC] for active worker with summary must be filtered out"
+    );
+    assert!(
+        cfg.instructions.contains("Updated README"),
+        "[CONTEXT_SYNC] for active worker without summary must be kept"
+    );
+    assert!(
+        cfg.instructions.contains("Archived note"),
+        "[CONTEXT_SYNC] for archived worker (not in Active Workers) must be kept"
+    );
+    assert!(cfg.instructions.contains("[User] Keep moving"));
+}
+
+#[tokio::test]
+async fn compact_orchestrator_history_thresholds_cursor_and_resume_prompt_rendering() {
+    let store = Store::open_in_memory().expect("in-memory store");
+    let summarizer = TurnSummarizer::new(
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+        None,
+        "gpt-4.1-mini".into(),
+    );
+
+    // Below threshold (11 short entries < 12 entries and < 2000 chars): no compaction.
+    for i in 1..COMPACT_MIN_UNCOMPACTED_ENTRIES {
+        store
+            .append_orchestrator_message(&OrchestratorMessage {
+                id: format!("m{i:02}"),
+                role: if i % 2 == 1 {
+                    OrchestratorRole::User
+                } else {
+                    OrchestratorRole::Assistant
+                },
+                text: format!("short turn {i}"),
+                tool_name: None,
+                tool_ok: None,
+                provider: Some(VoiceProvider::Gemini),
+                created_at: format!("2026-01-01T00:00:{i:02}Z"),
+                updated_at: format!("2026-01-01T00:00:{i:02}Z"),
+            })
+            .unwrap();
+    }
+    assert!(!compact_orchestrator_history(&store, &summarizer).await.unwrap());
+    assert_eq!(store.get_orchestrator_history_summary().unwrap(), None);
+
+    // Push to threshold (12 entries): compacts oldest 6, keeps newest 6 verbatim.
+    let i = COMPACT_MIN_UNCOMPACTED_ENTRIES;
+    store
+        .append_orchestrator_message(&OrchestratorMessage {
+            id: format!("m{i:02}"),
+            role: OrchestratorRole::Assistant,
+            text: format!("short turn {i}"),
+            tool_name: None,
+            tool_ok: None,
+            provider: Some(VoiceProvider::Gemini),
+            created_at: format!("2026-01-01T00:00:{i:02}Z"),
+            updated_at: format!("2026-01-01T00:00:{i:02}Z"),
+        })
+        .unwrap();
+
+    assert!(compact_orchestrator_history(&store, &summarizer).await.unwrap());
+    let (summary, cursor) = store
+        .get_orchestrator_history_summary()
+        .unwrap()
+        .expect("summary and cursor persisted");
+    assert!(summary.contains("short turn 1"));
+    assert_eq!(
+        cursor,
+        format!("m{:02}", COMPACT_MIN_UNCOMPACTED_ENTRIES - COMPACT_KEEP_RECENT_ENTRIES)
+    );
+
+    let cfg = build_session_config(&UltraBriefBilingualProfile, &store, vec![], true);
+    let summary_pos = cfg
+        .instructions
+        .find("Earlier conversation summary:")
+        .expect("summary header present");
+    let recent_pos = cfg
+        .instructions
+        .find("Recent conversation context (oldest to newest):")
+        .expect("recent header present");
+    assert!(summary_pos < recent_pos);
+
+    let recent_section = &cfg.instructions[recent_pos..];
+    assert!(
+        !recent_section.contains("short turn 1\n"),
+        "compacted message should not appear in recent section"
+    );
+    assert!(recent_section.contains("short turn 7"));
+    assert!(recent_section.contains("short turn 12"));
+
+    // Only 6 post-cursor messages remain, so re-running compaction is a no-op.
+    assert!(!compact_orchestrator_history(&store, &summarizer).await.unwrap());
 }

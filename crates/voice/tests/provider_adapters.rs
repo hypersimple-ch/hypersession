@@ -335,6 +335,8 @@ fn make_cfg(
         speed: 1.2,
         thinking_level: Some("low".into()),
         custom_vocabulary: Vec::new(),
+        compression_trigger_tokens: 12_000,
+        compression_target_tokens: 6_000,
         openai_direct_bearer: direct_bearer,
     }
 }
@@ -646,9 +648,9 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     assert!(model.has_api_key());
     assert_eq!(
         model.update_support(),
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     );
-    assert!(!model.update_support().supports_in_place());
+    assert!(model.update_support().supports_in_place());
 
     server.push_event(json!({ "setupComplete": {} }));
     let mut session = model
@@ -664,7 +666,7 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
 
     assert_eq!(
         session.update_support(),
-        SessionUpdateSupport::ReconnectRequired
+        SessionUpdateSupport::InPlace
     );
     assert_eq!(
         session.next_event().await.unwrap(),
@@ -679,6 +681,22 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
     assert_eq!(
         msgs[0]["setup"]["systemInstruction"]["parts"][0]["text"],
         "Gemini prompt."
+    );
+    assert_eq!(
+        msgs[0]["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "LOW"
+    );
+    assert_eq!(
+        msgs[0]["setup"]["contextWindowCompression"]["triggerTokens"],
+        12_000
+    );
+    assert_eq!(
+        msgs[0]["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
+        6_000
+    );
+    assert!(
+        msgs[0]["setup"].get("sessionResumption").is_none(),
+        "Standby wakes must not enable sessionResumption"
     );
     let decls = msgs[0]["setup"]["tools"][0]["functionDeclarations"]
         .as_array()
@@ -702,29 +720,43 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         assert_eq!(st.ws_connections[0].query.as_deref(), Some("key=gm_test_key"));
     }
 
-    // In-place update_session MUST return an error for Gemini Live.
-    assert!(
-        session
-            .update_session(&SessionConfig {
-                instructions: "New prompt.".into(),
-                tools: vec![],
-            })
-            .await
-            .is_err()
-    );
+    // In-place update_session and update_tools emit contextUpdate (including empty tool array).
+    session
+        .update_session(&SessionConfig {
+            instructions: "New prompt.".into(),
+            tools: vec![],
+        })
+        .await
+        .unwrap();
+    session.update_tools(&sample_tools()[..1]).await.unwrap();
+    session.update_tools(&[]).await.unwrap();
 
     // Audio, silent context, user text + respond.
     session.send_audio_pcm16(&[10, 20, 30, 40]).await.unwrap();
     session.send_silent_context("silent gemini").await.unwrap();
     session.send_user_text_and_respond("status?").await.unwrap();
 
-    let msgs = wait_for_messages(&server.state, 4).await;
+    let msgs = wait_for_messages(&server.state, 7).await;
     assert_eq!(
-        msgs[1]["realtimeInput"]["audio"]["mimeType"],
+        msgs[1]["contextUpdate"]["systemInstruction"]["parts"][0]["text"],
+        "New prompt."
+    );
+    assert_eq!(msgs[1]["contextUpdate"]["tools"]["tools"], json!([]));
+    assert!(msgs[2]["contextUpdate"].get("systemInstruction").is_none());
+    assert_eq!(
+        msgs[2]["contextUpdate"]["tools"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(msgs[3]["contextUpdate"]["tools"]["tools"], json!([]));
+    assert_eq!(
+        msgs[4]["realtimeInput"]["audio"]["mimeType"],
         "audio/pcm;rate=24000"
     );
-    assert_eq!(msgs[2]["clientContent"]["turnComplete"], false);
-    assert_eq!(msgs[3]["clientContent"]["turnComplete"], true);
+    assert_eq!(msgs[5]["clientContent"]["turnComplete"], false);
+    assert_eq!(msgs[6]["clientContent"]["turnComplete"], true);
 
     // Tool call + tool response roundtrip.
     server.push_event(json!({
@@ -748,8 +780,8 @@ async fn gemini_adapter_setup_tools_audio_turn_boundary_no_in_place_update_and_d
         .send_tool_output("g-fc-1", "ping_worker", &json!({ "ok": true }))
         .await
         .unwrap();
-    let msgs = wait_for_messages(&server.state, 5).await;
-    assert_eq!(msgs[4]["toolResponse"]["functionResponses"][0]["id"], "g-fc-1");
+    let msgs = wait_for_messages(&server.state, 8).await;
+    assert_eq!(msgs[7]["toolResponse"]["functionResponses"][0]["id"], "g-fc-1");
 
     // IN_PROGRESS suppresses TurnBoundary; IDLE emits TurnBoundary.
     server.push_event(json!({
@@ -898,4 +930,307 @@ fn gemini_setup_includes_custom_vocabulary_only_when_non_empty() {
     );
     cfg.apply_settings_entries(&entries);
     assert_eq!(cfg.custom_vocabulary, vec!["OAuth2", "FastAPI"]);
+}
+
+#[tokio::test]
+async fn openai_and_elevenlabs_update_tools_omit_instructions() {
+    let oai_server = MockRealtimeServer::start().await;
+    let oai = OpenAiRealtimeModel::new(make_cfg(
+        VoiceProvider::Openai,
+        oai_server.http_base_url(),
+        oai_server.ws_url("/v1/realtime?model=gpt-realtime"),
+        true,
+    ));
+    let mut oai_session = oai
+        .connect(
+            &SessionConfig {
+                instructions: "Keep me.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    oai_session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let oai_msgs = wait_for_messages(&oai_server.state, 2).await;
+    assert_eq!(oai_msgs[1]["type"], "session.update");
+    assert!(oai_msgs[1]["session"].get("instructions").is_none());
+    assert_eq!(oai_msgs[1]["session"]["tools"].as_array().unwrap().len(), 1);
+
+    let el_server = MockRealtimeServer::start().await;
+    let el = ElevenLabsRealtimeModel::new(make_cfg(
+        VoiceProvider::Elevenlabs,
+        el_server.http_base_url(),
+        el_server.ws_url("/v1/convai/realtime"),
+        false,
+    ));
+    let mut el_session = el
+        .connect(
+            &SessionConfig {
+                instructions: "Keep EL.".into(),
+                tools: sample_tools(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    el_session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let el_msgs = wait_for_messages(&el_server.state, 2).await;
+    assert_eq!(el_msgs[1]["type"], "session.update");
+    assert!(el_msgs[1]["session"].get("instructions").is_none());
+    assert_eq!(el_msgs[1]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(el_msgs[1]["session"]["tools"][0]["response_timeout_secs"], 60);
+}
+
+#[test]
+fn gemini_setup_compression_clamps_target_and_omits_when_zero() {
+    use hypersession_voice::providers::gemini::build_gemini_setup_event;
+
+    let mut cfg = make_cfg(
+        VoiceProvider::Gemini,
+        "https://generativelanguage.googleapis.com".into(),
+        "ws://127.0.0.1:1/ws".into(),
+        false,
+    );
+    let session_cfg = SessionConfig {
+        instructions: "Test".into(),
+        tools: Vec::new(),
+    };
+
+    // targetTokens is clamped to <= triggerTokens.
+    cfg.compression_trigger_tokens = 5_000;
+    cfg.compression_target_tokens = 9_000;
+    let clamped = build_gemini_setup_event(&cfg, &session_cfg);
+    assert_eq!(
+        clamped["setup"]["contextWindowCompression"]["triggerTokens"],
+        5_000
+    );
+    assert_eq!(
+        clamped["setup"]["contextWindowCompression"]["slidingWindow"]["targetTokens"],
+        5_000
+    );
+
+    // triggerTokens == 0 omits contextWindowCompression; thinking_level == None omits thinkingConfig.
+    cfg.compression_trigger_tokens = 0;
+    cfg.thinking_level = None;
+    let disabled = build_gemini_setup_event(&cfg, &session_cfg);
+    assert!(disabled["setup"].get("contextWindowCompression").is_none());
+    assert!(disabled["setup"]["generationConfig"].get("thinkingConfig").is_none());
+    assert!(disabled["setup"].get("sessionResumption").is_none());
+
+    // Live settings update updates compression thresholds.
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("gemini_compression_trigger_tokens".into(), Some("20000".into()));
+    entries.insert("gemini_compression_target_tokens".into(), Some("10000".into()));
+    cfg.apply_settings_entries(&entries);
+    assert_eq!(cfg.compression_trigger_tokens, 20_000);
+    assert_eq!(cfg.compression_target_tokens, 10_000);
+}
+
+#[tokio::test]
+async fn gemini_usage_metadata_parses_numbers_and_strings_without_disrupting_events() {
+    use hypersession_voice::providers::gemini::{
+        GeminiUsageMetadata, parse_gemini_usage_metadata,
+    };
+
+    let parsed = parse_gemini_usage_metadata(&json!({
+        "promptTokenCount": "1200",
+        "responseTokenCount": 350,
+        "thoughtsTokenCount": "45",
+        "totalTokenCount": 1595,
+        "promptTokensDetails": [
+            { "modality": "TEXT", "tokenCount": "900" },
+            { "modality": "AUDIO", "tokenCount": 300 }
+        ],
+        "responseTokensDetails": [
+            { "modality": "TEXT", "tokenCount": 50 },
+            { "modality": "AUDIO", "tokenCount": "300" }
+        ]
+    }));
+    assert_eq!(
+        parsed,
+        GeminiUsageMetadata {
+            prompt_tokens: 1200,
+            prompt_text_tokens: 900,
+            prompt_audio_tokens: 300,
+            response_tokens: 350,
+            response_text_tokens: 50,
+            response_audio_tokens: 300,
+            thoughts_tokens: 45,
+            total_tokens: 1595,
+        }
+    );
+
+    let mut total = GeminiUsageMetadata::default();
+    total.add(&parsed);
+    total.add(&parsed);
+    assert_eq!(total.prompt_tokens, 2400);
+    assert_eq!(total.prompt_audio_tokens, 600);
+    assert_eq!(total.response_audio_tokens, 600);
+    assert_eq!(total.thoughts_tokens, 90);
+    assert_eq!(total.total_tokens, 3190);
+
+    // Ensure a live WebSocket usageMetadata frame does not disrupt normal ModelEvent flow.
+    let server = MockRealtimeServer::start().await;
+    let cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    let model = GeminiLiveModel::new(cfg);
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Usage test.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Gemini,
+            resumed: false,
+        })
+    );
+
+    // Standalone usageMetadata frame + turnComplete with embedded usageMetadata.
+    server.push_event(json!({
+        "usageMetadata": {
+            "promptTokenCount": 500,
+            "responseTokenCount": 100,
+            "totalTokenCount": 600,
+            "promptTokensDetails": [{ "modality": "AUDIO", "tokenCount": 500 }],
+            "responseTokensDetails": [{ "modality": "AUDIO", "tokenCount": 100 }]
+        }
+    }));
+    server.push_event(json!({
+        "serverContent": {
+            "turnComplete": true,
+            "interactionStatus": "IDLE"
+        },
+        "usageMetadata": {
+            "promptTokenCount": "600",
+            "responseTokenCount": "150",
+            "thoughtsTokenCount": 25,
+            "totalTokenCount": "775",
+            "promptTokensDetails": [{ "modality": "TEXT", "tokenCount": "600" }],
+            "responseTokensDetails": [{ "modality": "TEXT", "tokenCount": "150" }]
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Gemini,
+            response_id: None,
+        })
+    );
+
+    server.close_ws();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Gemini,
+            reason: "closed by server".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn gemini_zero_tools_non_minimal_thinking_requires_reconnect_to_add_tools() {
+    for level in ["low", "medium", "high"] {
+        let server = MockRealtimeServer::start().await;
+        let mut cfg = make_cfg(
+            VoiceProvider::Gemini,
+            server.http_base_url(),
+            server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+            false,
+        );
+        cfg.thinking_level = Some(level.into());
+        let model = GeminiLiveModel::new(cfg);
+
+        server.push_event(json!({ "setupComplete": {} }));
+        let mut session = model
+            .connect(
+                &SessionConfig {
+                    instructions: "Zero tools non-minimal.".into(),
+                    tools: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.update_support(),
+            SessionUpdateSupport::ReconnectRequired,
+            "level={level} with 0 initial tools must require reconnect"
+        );
+        assert!(matches!(
+            session.update_tools(&sample_tools()[..1]).await,
+            Err(hypersession_voice::VoiceError::UnsupportedSessionUpdate("gemini"))
+        ));
+        assert!(matches!(
+            session
+                .update_session(&SessionConfig {
+                    instructions: "Try adding tool.".into(),
+                    tools: sample_tools()[..1].to_vec(),
+                })
+                .await,
+            Err(hypersession_voice::VoiceError::UnsupportedSessionUpdate("gemini"))
+        ));
+
+        // Clearing tools (empty array) still works in place via contextUpdate.
+        session.update_tools(&[]).await.unwrap();
+        let msgs = wait_for_messages(&server.state, 2).await;
+        assert_eq!(msgs[1]["contextUpdate"]["tools"]["tools"], json!([]));
+
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gemini_zero_tools_minimal_thinking_updates_in_place() {
+    let server = MockRealtimeServer::start().await;
+    let mut cfg = make_cfg(
+        VoiceProvider::Gemini,
+        server.http_base_url(),
+        server.ws_url("/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"),
+        false,
+    );
+    cfg.thinking_level = Some("minimal".into());
+    let model = GeminiLiveModel::new(cfg);
+
+    server.push_event(json!({ "setupComplete": {} }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Zero tools minimal.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(session.update_support(), SessionUpdateSupport::InPlace);
+    session.update_tools(&sample_tools()[..1]).await.unwrap();
+    let msgs = wait_for_messages(&server.state, 2).await;
+    assert_eq!(
+        msgs[1]["contextUpdate"]["tools"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    session.update_tools(&[]).await.unwrap();
+    let msgs = wait_for_messages(&server.state, 3).await;
+    assert_eq!(msgs[2]["contextUpdate"]["tools"]["tools"], json!([]));
+
+    session.close().await.unwrap();
 }

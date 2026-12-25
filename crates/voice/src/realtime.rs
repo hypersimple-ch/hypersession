@@ -47,6 +47,10 @@ pub struct ProviderEndpointConfig {
     pub thinking_level: Option<String>,
     /// Optional custom vocabulary hints for Gemini Live `inputAudioTranscription`.
     pub custom_vocabulary: Vec<String>,
+    /// Gemini Live sliding window compression trigger token threshold (`0` disables compression).
+    pub compression_trigger_tokens: u64,
+    /// Gemini Live sliding window compression target token count (clamped to `<= trigger_tokens`).
+    pub compression_target_tokens: u64,
     /// When true for OpenAI, connect directly using `Authorization: Bearer <api_key>`
     /// instead of minting an ephemeral client secret first.
     pub openai_direct_bearer: bool,
@@ -66,6 +70,8 @@ impl ProviderEndpointConfig {
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
                 custom_vocabulary: Vec::new(),
+                compression_trigger_tokens: 0,
+                compression_target_tokens: 0,
                 openai_direct_bearer: false,
             },
             VoiceProvider::Openai => Self {
@@ -79,6 +85,8 @@ impl ProviderEndpointConfig {
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
                 custom_vocabulary: Vec::new(),
+                compression_trigger_tokens: 0,
+                compression_target_tokens: 0,
                 openai_direct_bearer: false,
             },
             VoiceProvider::Gemini => Self {
@@ -92,6 +100,8 @@ impl ProviderEndpointConfig {
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: cfg.gemini_thinking_level.clone(),
                 custom_vocabulary: cfg.gemini_custom_vocabulary.clone(),
+                compression_trigger_tokens: cfg.gemini_compression_trigger_tokens,
+                compression_target_tokens: cfg.gemini_compression_target_tokens,
                 openai_direct_bearer: false,
             },
         }
@@ -169,6 +179,28 @@ impl ProviderEndpointConfig {
                         .as_deref()
                         .map(hypersession_core::config::parse_custom_vocabulary)
                         .unwrap_or_default();
+                }
+                if let Some(raw) = get("gemini_compression_trigger_tokens") {
+                    match raw.parse::<u64>() {
+                        Ok(tokens) => self.compression_trigger_tokens = tokens,
+                        Err(err) => tracing::warn!(
+                            key = "gemini_compression_trigger_tokens",
+                            value = %raw,
+                            %err,
+                            "ignoring invalid compression threshold setting"
+                        ),
+                    }
+                }
+                if let Some(raw) = get("gemini_compression_target_tokens") {
+                    match raw.parse::<u64>() {
+                        Ok(tokens) => self.compression_target_tokens = tokens,
+                        Err(err) => tracing::warn!(
+                            key = "gemini_compression_target_tokens",
+                            value = %raw,
+                            %err,
+                            "ignoring invalid compression threshold setting"
+                        ),
+                    }
                 }
                 if let Some(v) = get("gemini_api_base_url") {
                     self.api_base_url = v;
