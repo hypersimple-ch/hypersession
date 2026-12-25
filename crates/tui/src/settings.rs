@@ -761,6 +761,7 @@ impl SettingsField {
             Self::SummarizerModel => Some(SUMMARIZER_MODEL_OPTIONS),
             Self::DefaultAgentCli
             | Self::VoiceProvider
+            | Self::PromptClarificationMode
             | Self::GeminiCustomVocabulary
             | Self::ProjectRoots
             | Self::GeminiApiBaseUrl

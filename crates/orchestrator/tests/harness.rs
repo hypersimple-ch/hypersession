@@ -5574,6 +5574,8 @@ async fn harness_default_live_mode_bypasses_refiner_dispatches_verbatim_and_clea
         kind: hypersession_terminal::SkillKind::Skill,
         source: hypersession_terminal::SkillSource::Global,
         path: PathBuf::from("/tmp/skills/review/SKILL.md"),
+        aliases: Vec::new(),
+        behavior: hypersession_terminal::SlashCommandBehavior::AgentTurn,
     });
     model.emit(ModelEvent::UserTranscriptCompleted {
         item_id: Some("u2".into()),
@@ -6899,6 +6901,8 @@ async fn harness_supervisor_call_skill_gates_prompted_and_bypasses_empty_prompt(
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+        aliases: Vec::new(),
+        behavior: hypersession_terminal::SlashCommandBehavior::AgentTurn,
     });
 
     wait_for("initial connect", || {
@@ -7523,6 +7527,8 @@ async fn harness_supervisor_cross_agent_dispatch_and_call_skill_gate_without_pre
         kind: SkillKind::Skill,
         source: SkillSource::Global,
         path: PathBuf::from("/tmp/skills/grill-me/SKILL.md"),
+        aliases: Vec::new(),
+        behavior: hypersession_terminal::SlashCommandBehavior::AgentTurn,
     });
 
     wait_for("initial connect", || {
