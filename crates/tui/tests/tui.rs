@@ -2731,3 +2731,73 @@ async fn settings_non_blocking_discovery_indicator_refresh_and_stale_handling() 
         },
     ));
 }
+
+#[tokio::test]
+async fn settings_cross_session_discovery_generation_does_not_collide() {
+    let cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/disc2.db"), PathBuf::from("/tmp/disc2.sock"));
+    let frontend: std::sync::Arc<dyn RuntimeFrontend> =
+        std::sync::Arc::new(FakeFrontend::new(empty_snapshot(VoiceProvider::Elevenlabs)));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Session 1: open Settings and start discovery.
+    let mut tui_state = TuiState {
+        settings: Some(SettingsState::new(cfg.clone())),
+        ..TuiState::default()
+    };
+    let gen_session1 =
+        hypersession_tui::start_settings_discovery(&mut tui_state, frontend.clone(), &tx)
+            .expect("session 1 generation");
+
+    // Close Settings and reopen a fresh SettingsState (Session 2).
+    tui_state.settings = None;
+    tui_state.settings = Some(SettingsState::new(cfg));
+    let gen_session2 =
+        hypersession_tui::start_settings_discovery(&mut tui_state, frontend, &tx)
+            .expect("session 2 generation");
+    assert!(gen_session2 > gen_session1);
+
+    // Late response from session 1 must NOT overwrite session 2's catalog or clear discovering.
+    let late_cat = hypersession_tui::SettingsOptionCatalog {
+        agy_models: vec![hypersession_tui::OptionChoice::owned("late-model", "Late")],
+        ..Default::default()
+    };
+    assert!(!hypersession_tui::apply_settings_discovery_event(
+        &mut tui_state,
+        hypersession_tui::SettingsDiscoveryEvent {
+            generation: gen_session1,
+            result: Ok(late_cat),
+        },
+    ));
+    let reopened = tui_state.settings.as_ref().unwrap();
+    assert!(reopened.discovering);
+    assert_ne!(
+        reopened.catalog.agy_models.first().map(|c| c.value.as_ref()),
+        Some("late-model")
+    );
+}
+
+#[test]
+fn settings_gemini_thinking_level_rejects_invalid_values() {
+    let cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/think.db"), PathBuf::from("/tmp/think.sock"));
+    let mut state = SettingsState::new(cfg);
+
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "turbo")
+            .is_err()
+    );
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "high")
+            .is_ok()
+    );
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("high"));
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "")
+            .is_ok()
+    );
+    assert_eq!(state.config.gemini_thinking_level, None);
+}
