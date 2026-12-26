@@ -1229,6 +1229,8 @@ impl OrchestratorHarness {
             ModelEvent::Error { message } => {
                 warn!(%message, "RealtimeSession reported error");
                 self.awaiting_tool_response_since = None;
+                self.activity.assistant_responding = false;
+                self.activity.output_audio_playing = false;
                 self.cancel_pending_visual_switches();
                 self.runtime.clear_all_streaming_messages();
                 self.runtime.set_voice_state(VoiceState::Error);

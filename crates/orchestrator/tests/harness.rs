@@ -7781,3 +7781,72 @@ async fn manual_question_advance_and_answer_refresh_orchestrator_instructions() 
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn harness_model_error_clears_active_response_and_preserves_error_voice_state() {
+    let cfg = AppConfig::defaults(
+        PathBuf::from("/tmp/err-state.db"),
+        PathBuf::from("/tmp/err-state.sock"),
+    );
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let backend = Arc::new(hypersession_terminal::test_support::FakeAgentBackend::default());
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store, backend));
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let (model, state) =
+        FakeRealtimeModel::new(VoiceProvider::Elevenlabs, SessionUpdateSupport::InPlace);
+
+    let harness = OrchestratorHarness::new(
+        runtime.clone(),
+        registry,
+        make_models(model.clone()),
+        Arc::new(UltraBriefBilingualProfile),
+        HarnessConfig {
+            initial_provider: VoiceProvider::Elevenlabs,
+            idle_sleep_ms: 150,
+            idle_check_interval: Duration::from_millis(25),
+            auto_connect: true,
+            enable_audio_io: false,
+        },
+    );
+    let mut events = harness.subscribe_events();
+    let handle = harness.spawn_with_audio(None, false);
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // Simulate an active assistant response + audio playback that fails mid-turn.
+    model.emit(ModelEvent::AssistantResponseStarted);
+    model.emit(ModelEvent::AssistantAudioBufferStarted);
+    wait_for("speaking state", || {
+        runtime.status().voice_state == VoiceState::Speaking
+    })
+    .await;
+
+    model.emit(ModelEvent::Error {
+        message: "response failed: [server_error/rate_limit_exceeded] Too many requests".into(),
+    });
+    wait_for("error voice state preserved", || {
+        runtime.status().voice_state == VoiceState::Error
+    })
+    .await;
+    assert_eq!(runtime.status().voice_state, VoiceState::Error);
+
+    // Because ModelEvent::Error cleared assistant_responding and output_audio_playing,
+    // idle sleep must NOT deadlock and should fire within the idle_sleep_ms window.
+    let slept = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(HarnessEvent::Slept { provider }) = events.recv().await
+                && provider == VoiceProvider::Elevenlabs
+            {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("harness deadlocked instead of idling after ModelEvent::Error");
+    assert!(slept);
+
+    handle.shutdown().await;
+}

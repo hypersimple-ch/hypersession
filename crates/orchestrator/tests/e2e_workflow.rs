@@ -219,7 +219,12 @@ async fn handle_ws(
     capture: Arc<Mutex<ServerCapture>>,
     script_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>>,
 ) {
-    let callback = |req: &Request, mut resp: Response| {
+    let is_elevenlabs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_el_cb = is_elevenlabs.clone();
+    let callback = move |req: &Request, mut resp: Response| {
+        if req.uri().path().contains("convai") {
+            is_el_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if req.headers().get("sec-websocket-protocol").is_some() {
             resp.headers_mut()
                 .insert("Sec-WebSocket-Protocol", "realtime".parse().unwrap());
@@ -230,6 +235,21 @@ async fn handle_ws(
         return;
     };
     let (mut writer, mut reader) = ws_stream.split();
+    if is_elevenlabs.load(std::sync::atomic::Ordering::SeqCst)
+        && writer
+            .send(Message::Text(
+                json!({
+                    "type": "session.created",
+                    "session": { "type": "realtime" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .is_err()
+    {
+        return;
+    }
 
     loop {
         let mut rx = script_rx.lock().await;
@@ -341,6 +361,7 @@ fn build_models(
             model: "eleven_realtime_v1_max".into(),
             voice: "brian".into(),
             language: Some("en".into()),
+            elevenlabs_turn_eagerness: "low".into(),
             speed: 1.0,
             thinking_level: None,
             vad_silence_duration_ms: 1_000,
@@ -360,6 +381,7 @@ fn build_models(
             model: "gpt-realtime".into(),
             voice: "marin".into(),
             language: None,
+            elevenlabs_turn_eagerness: "low".into(),
             speed: 1.1,
             thinking_level: None,
             vad_silence_duration_ms: 1_000,
@@ -450,11 +472,17 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         .await
         .unwrap();
 
-    // Wait for initial WS session.update.
-    wait_for_ws_predicate(&backend.capture, "session.update", |msgs| {
-        msgs.iter().any(|m| m["type"] == "session.update")
-    })
-    .await;
+    // Wait for ElevenLabs session.created handshake to finish and enter Listening.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while runtime.status().voice_state != VoiceState::Listening {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ElevenLabs session to connect (state={:?})",
+            runtime.status().voice_state
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(backend.capture.lock().unwrap().secret_requests >= 1);
     assert!(runtime.status().aec_enabled);
 
     // Invoke all 13 Orchestrator tools via Realtime WS function calls.
@@ -891,14 +919,12 @@ async fn hands_free_speech_wakes_harness_from_standby_without_ptt() {
     );
     let handle = harness.spawn_with_audio(Some(Box::new(SpeechAudioIo { reads: 0 })), true);
 
-    let msgs = wait_for_ws_predicate(&backend.capture, "hands-free wake session.update", |msgs| {
-        msgs.iter().any(|m| m["type"] == "session.update")
-            && msgs
-                .iter()
-                .any(|m| m["type"] == "input_audio_buffer.append")
+    let msgs = wait_for_ws_predicate(&backend.capture, "hands-free wake audio", |msgs| {
+        msgs.iter()
+            .any(|m| m["type"] == "input_audio_buffer.append")
     })
     .await;
-    assert!(msgs.iter().any(|m| m["type"] == "session.update"));
+    assert!(backend.capture.lock().unwrap().secret_requests >= 1);
     assert!(
         msgs.iter()
             .any(|m| m["type"] == "input_audio_buffer.append")

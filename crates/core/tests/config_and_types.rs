@@ -131,6 +131,7 @@ fn config_uses_defaults_and_socket_xdg_fallback() {
     assert_eq!(cfg.voice_idle_sleep_ms, 15_000);
     assert_eq!(cfg.elevenlabs_realtime_model, "eleven_realtime_v1_max");
     assert_eq!(cfg.elevenlabs_realtime_voice, "brian");
+    assert_eq!(cfg.elevenlabs_turn_eagerness, "low");
     assert_eq!(cfg.elevenlabs_api_base_url, "https://api.elevenlabs.io");
     assert_eq!(cfg.openai_realtime_model, "gpt-realtime");
     assert_eq!(cfg.openai_realtime_voice, "marin");
@@ -768,5 +769,69 @@ fn bootstrap_from_store_applies_chrome_env_on_existing_db() {
     assert_eq!(
         loaded_override.chrome_socket_path,
         PathBuf::from("/tmp/override-chrome.sock")
+    );
+}
+
+#[test]
+fn elevenlabs_turn_eagerness_normalizes_validates_and_roundtrips() {
+    use hypersession_core::{
+        DEFAULT_ELEVENLABS_TURN_EAGERNESS, ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS,
+        normalize_elevenlabs_turn_eagerness,
+    };
+
+    assert_eq!(DEFAULT_ELEVENLABS_TURN_EAGERNESS, "low");
+    assert_eq!(normalize_elevenlabs_turn_eagerness("low"), Some("low"));
+    assert_eq!(normalize_elevenlabs_turn_eagerness(" MEDIUM "), Some("medium"));
+    assert_eq!(normalize_elevenlabs_turn_eagerness("High"), Some("high"));
+    assert_eq!(normalize_elevenlabs_turn_eagerness("auto"), None);
+    assert_eq!(normalize_elevenlabs_turn_eagerness(""), None);
+
+    // Static voice fallbacks include ElevenLabs' "default" while preserving "brian" as default config.
+    assert!(
+        ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS
+            .iter()
+            .any(|c| c.value == "default")
+    );
+    assert!(
+        ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS
+            .iter()
+            .any(|c| c.value == "brian")
+    );
+
+    let mut env = HashMap::new();
+    env.insert("ELEVENLABS_TURN_EAGERNESS".into(), " HIGH ".into());
+    let cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(cfg.elevenlabs_turn_eagerness, "high");
+
+    let mut bad_env = HashMap::new();
+    bad_env.insert("ELEVENLABS_TURN_EAGERNESS".into(), "auto".into());
+    assert!(AppConfig::from_map(&bad_env).is_err());
+
+    let entries: HashMap<String, Option<String>> = cfg
+        .settings_entries()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    assert_eq!(
+        entries.get("elevenlabs_turn_eagerness"),
+        Some(&Some("high".to_string()))
+    );
+    let roundtrip = AppConfig::from_settings_entries(
+        cfg.db_path.clone(),
+        cfg.socket_path.clone(),
+        &entries,
+    )
+    .unwrap();
+    assert_eq!(roundtrip.elevenlabs_turn_eagerness, "high");
+
+    let mut bad_entries = HashMap::new();
+    bad_entries.insert("elevenlabs_turn_eagerness".into(), Some("turbo".into()));
+    assert!(
+        AppConfig::from_settings_entries(
+            cfg.db_path.clone(),
+            cfg.socket_path.clone(),
+            &bad_entries,
+        )
+        .is_err()
     );
 }

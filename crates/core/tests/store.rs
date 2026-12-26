@@ -203,6 +203,7 @@ fn store_persists_all_settings_including_gemini_and_agent_defaults() {
         elevenlabs_realtime_model: "el-model-custom".into(),
         elevenlabs_realtime_voice: "rachel".into(),
         elevenlabs_language: Some("fr".into()),
+        elevenlabs_turn_eagerness: "medium".into(),
         elevenlabs_api_base_url: "https://api.eu.elevenlabs.io".into(),
         openai_api_key: Some("oa-key".into()),
         openai_realtime_model: "gpt-realtime-custom".into(),

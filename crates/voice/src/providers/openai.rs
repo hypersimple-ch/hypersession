@@ -12,7 +12,9 @@ use tracing::{debug, info, warn};
 
 use crate::audio::REALTIME_SAMPLE_RATE;
 use crate::model::{ModelEvent, RealtimeModel, RealtimeSession, SessionConfig, SessionUpdateSupport};
-use crate::providers::{WsJsonStream, parse_client_secret_response};
+use crate::providers::{
+    WsCloseInfo, WsIncoming, WsJsonStream, json_u64, parse_client_secret_response,
+};
 use crate::realtime::{ClientSecret, ProviderEndpointConfig, VoiceError};
 
 /// Serializes provider-neutral `ToolSpec` definitions into OpenAI Realtime function schemas.
@@ -328,27 +330,28 @@ impl OpenAiRealtimeSession {
             }
             "response.done" => {
                 let response = event.get("response");
-                if let Some(usage) = response.and_then(|r| r.get("usage")) {
-                    let prompt_tokens = usage
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let response_tokens = usage
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let total_tokens = usage
-                        .get("total_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(prompt_tokens.saturating_add(response_tokens));
+                if let Some(usage) = response
+                    .and_then(|r| r.get("usage"))
+                    .filter(|u| u.is_object())
+                {
+                    let prompt_tokens = json_u64(usage, "input_tokens");
+                    let response_tokens = json_u64(usage, "output_tokens");
+                    let raw_total = json_u64(usage, "total_tokens");
+                    let total_tokens = if raw_total > 0 {
+                        raw_total
+                    } else {
+                        prompt_tokens.saturating_add(response_tokens)
+                    };
                     let used_tokens = total_tokens.max(prompt_tokens.saturating_add(response_tokens));
-                    out.push(ModelEvent::UsageUpdated {
-                        used_tokens,
-                        limit_tokens: Some(128_000),
-                        prompt_tokens,
-                        response_tokens,
-                        total_tokens,
-                    });
+                    if used_tokens > 0 {
+                        out.push(ModelEvent::UsageUpdated {
+                            used_tokens,
+                            limit_tokens: Some(128_000),
+                            prompt_tokens,
+                            response_tokens,
+                            total_tokens,
+                        });
+                    }
                 }
                 let response_id = response
                     .and_then(|r| r.get("id"))
@@ -474,16 +477,16 @@ impl RealtimeSession for OpenAiRealtimeSession {
                 return Ok(None);
             };
             match ws.recv_json().await? {
-                Some(frame) => {
+                WsIncoming::Json(frame) => {
                     for ev in Self::normalize_event(&frame) {
                         self.pending.push_back(ev);
                     }
                 }
-                None => {
+                WsIncoming::Closed(close) => {
                     self.ws = None;
                     return Ok(Some(ModelEvent::Disconnected {
                         provider: VoiceProvider::Openai,
-                        reason: "closed by server".into(),
+                        reason: WsCloseInfo::format_reason(close.as_ref()),
                     }));
                 }
             }

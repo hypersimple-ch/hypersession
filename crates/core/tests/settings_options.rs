@@ -223,6 +223,7 @@ EOF"#,
     assert_eq!(
         catalog.elevenlabs_voices,
         vec![
+            OptionChoice::static_choice("default", "default (ElevenLabs default)"),
             OptionChoice::owned("v1", "Alice Custom (v1)"),
             OptionChoice::owned("v2", "v2"),
             OptionChoice::owned("NameOnly", "NameOnly"),

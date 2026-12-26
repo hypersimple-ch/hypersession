@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 #[derive(Debug, Default)]
 struct ServerState {
@@ -40,11 +42,14 @@ struct CapturedWsConnection {
     subprotocol_header: Option<String>,
 }
 
+type CloseSpec = Option<(u16, String)>;
+type SharedCloseRx = Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<CloseSpec>>>;
+
 struct MockRealtimeServer {
     addr: SocketAddr,
     state: Arc<Mutex<ServerState>>,
     script_tx: mpsc::UnboundedSender<Value>,
-    close_tx: mpsc::UnboundedSender<()>,
+    close_tx: mpsc::UnboundedSender<CloseSpec>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
@@ -54,7 +59,7 @@ impl MockRealtimeServer {
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(ServerState::default()));
         let (script_tx, script_rx) = mpsc::unbounded_channel::<Value>();
-        let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
+        let (close_tx, close_rx) = mpsc::unbounded_channel::<CloseSpec>();
         let script_rx = Arc::new(tokio::sync::Mutex::new(script_rx));
         let close_rx = Arc::new(tokio::sync::Mutex::new(close_rx));
 
@@ -107,7 +112,11 @@ impl MockRealtimeServer {
     }
 
     fn close_ws(&self) {
-        let _ = self.close_tx.send(());
+        let _ = self.close_tx.send(None);
+    }
+
+    fn close_ws_with_code(&self, code: u16, reason: &str) {
+        let _ = self.close_tx.send(Some((code, reason.to_string())));
     }
 }
 
@@ -192,7 +201,7 @@ async fn handle_ws(
     stream: TcpStream,
     state: Arc<Mutex<ServerState>>,
     script_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>>,
-    close_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>>,
+    close_rx: SharedCloseRx,
 ) {
     let captured = Arc::clone(&state);
     let callback = move |req: &Request, mut response: Response| {
@@ -240,10 +249,14 @@ async fn handle_ws(
                     break;
                 }
             }
-            Some(()) = crx.recv() => {
+            Some(close_spec) = crx.recv() => {
                 drop(crx);
                 drop(srx);
-                let _ = writer.send(Message::Close(None)).await;
+                let frame = close_spec.map(|(code, reason)| CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: reason.into(),
+                });
+                let _ = writer.send(Message::Close(frame)).await;
                 break;
             }
             msg = reader.next() => {
@@ -332,6 +345,7 @@ fn make_cfg(
             VoiceProvider::Gemini => "Kore".into(),
         },
         language: Some("fr".into()),
+        elevenlabs_turn_eagerness: "low".into(),
         speed: 1.2,
         thinking_level: Some("low".into()),
         vad_silence_duration_ms: 1_000,
@@ -561,6 +575,10 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
         instructions: "EL prompt.".into(),
         tools: sample_tools(),
     };
+    server.push_event(json!({
+        "type": "session.created",
+        "session": { "type": "realtime", "model": "eleven_realtime_v1_max" }
+    }));
     let mut session = model.connect(&session_cfg, true).await.unwrap();
     assert_eq!(
         session.next_event().await.unwrap(),
@@ -570,24 +588,14 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
         })
     );
 
-    let msgs = wait_for_messages(&server.state, 1).await;
-    assert_eq!(msgs[0]["type"], "session.update");
-    assert_eq!(msgs[0]["session"]["instructions"], "EL prompt.");
-    assert_eq!(
-        msgs[0]["session"]["audio"]["input"]["turn_detection"]["type"],
-        "semantic_vad"
-    );
-    assert_eq!(
-        msgs[0]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
-        "low"
-    );
-    let tools = msgs[0]["session"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
-    assert_eq!(tools[0]["response_timeout_secs"], 60);
-    assert_eq!(tools[1]["response_timeout_secs"], 60);
-
+    // connect() must NOT send a redundant initial session.update; full config is seeded via client_secrets.
     {
         let st = server.state.lock().unwrap();
+        assert!(
+            st.ws_client_messages.is_empty(),
+            "connect() should not send redundant initial session.update: {:?}",
+            st.ws_client_messages
+        );
         assert_eq!(st.secret_requests.len(), 1);
         assert_eq!(
             st.secret_requests[0].path,
@@ -600,6 +608,19 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
                 .any(|(k, v)| k == "xi-api-key" && v == "el_test_key")
         );
         assert_eq!(
+            st.secret_requests[0].body["session"]["max_duration_seconds"],
+            7_200
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["output"]["format"],
+            json!({ "type": "audio/pcm" })
+        );
+        assert!(
+            st.secret_requests[0].body["session"]["audio"]["output"]["format"]
+                .get("rate")
+                .is_none()
+        );
+        assert_eq!(
             st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["type"],
             "semantic_vad"
         );
@@ -608,7 +629,18 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
             "low"
         );
         assert_eq!(
+            st.secret_requests[0].body["session"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
             st.secret_requests[0].body["session"]["tools"][0]["response_timeout_secs"],
+            60
+        );
+        assert_eq!(
+            st.secret_requests[0].body["session"]["tools"][1]["response_timeout_secs"],
             60
         );
         assert_eq!(st.ws_connections[0].path, "/v1/convai/realtime");
@@ -619,7 +651,7 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
         assert!(sub.contains("openai-insecure-api-key.ek_el_adapter_secret"));
     }
 
-    // Audio, silent context, tool output, and in-place update_session.
+    // Audio, silent context, tool output, and trimmed in-place update_session.
     session.send_audio_pcm16(&[5, 6, 7, 8]).await.unwrap();
     session.send_silent_context("bg update").await.unwrap();
     session
@@ -634,24 +666,26 @@ async fn elevenlabs_adapter_mints_secret_adds_timeout_updates_in_place_and_disco
         .await
         .unwrap();
 
-    let msgs = wait_for_messages(&server.state, 6).await;
-    assert_eq!(msgs[1]["type"], "input_audio_buffer.append");
+    let msgs = wait_for_messages(&server.state, 5).await;
+    assert_eq!(msgs[0]["type"], "input_audio_buffer.append");
+    assert_eq!(msgs[1]["type"], "conversation.item.create");
     assert_eq!(msgs[2]["type"], "conversation.item.create");
-    assert_eq!(msgs[3]["type"], "conversation.item.create");
-    assert_eq!(msgs[3]["item"]["type"], "function_call_output");
-    assert_eq!(msgs[4]["type"], "response.create");
-    assert_eq!(msgs[5]["type"], "session.update");
-    assert_eq!(msgs[5]["session"]["instructions"], "EL updated.");
-    assert_eq!(
-        msgs[5]["session"]["audio"]["input"]["turn_detection"]["type"],
-        "semantic_vad"
+    assert_eq!(msgs[2]["item"]["type"], "function_call_output");
+    assert_eq!(msgs[3]["type"], "response.create");
+    assert_eq!(msgs[4]["type"], "session.update");
+    assert_eq!(msgs[4]["session"]["type"], "realtime");
+    assert_eq!(msgs[4]["session"]["instructions"], "EL updated.");
+    assert_eq!(msgs[4]["session"]["tool_choice"], "auto");
+    assert!(
+        msgs[4]["session"].get("model").is_none(),
+        "mid-session update_session must not resend connect-time model"
     );
-    assert_eq!(
-        msgs[5]["session"]["audio"]["input"]["turn_detection"]["eagerness"],
-        "low"
+    assert!(
+        msgs[4]["session"].get("audio").is_none(),
+        "mid-session update_session must not resend connect-time audio"
     );
-    assert_eq!(msgs[5]["session"]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(msgs[5]["session"]["tools"][0]["response_timeout_secs"], 60);
+    assert_eq!(msgs[4]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(msgs[4]["session"]["tools"][0]["response_timeout_secs"], 60);
 
     server.push_event(json!({
         "type": "input_audio_buffer.speech_started"
@@ -1051,6 +1085,10 @@ async fn openai_and_elevenlabs_update_tools_omit_instructions() {
         el_server.ws_url("/v1/convai/realtime"),
         false,
     ));
+    el_server.push_event(json!({
+        "type": "session.created",
+        "session": { "type": "realtime" }
+    }));
     let mut el_session = el
         .connect(
             &SessionConfig {
@@ -1062,11 +1100,11 @@ async fn openai_and_elevenlabs_update_tools_omit_instructions() {
         .await
         .unwrap();
     el_session.update_tools(&sample_tools()[..1]).await.unwrap();
-    let el_msgs = wait_for_messages(&el_server.state, 2).await;
-    assert_eq!(el_msgs[1]["type"], "session.update");
-    assert!(el_msgs[1]["session"].get("instructions").is_none());
-    assert_eq!(el_msgs[1]["session"]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(el_msgs[1]["session"]["tools"][0]["response_timeout_secs"], 60);
+    let el_msgs = wait_for_messages(&el_server.state, 1).await;
+    assert_eq!(el_msgs[0]["type"], "session.update");
+    assert!(el_msgs[0]["session"].get("instructions").is_none());
+    assert_eq!(el_msgs[0]["session"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(el_msgs[0]["session"]["tools"][0]["response_timeout_secs"], 60);
 }
 
 #[test]
@@ -1501,4 +1539,580 @@ async fn gemini_zero_tools_minimal_thinking_updates_in_place() {
     assert_eq!(msgs[2]["contextUpdate"]["tools"]["tools"], json!([]));
 
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn elevenlabs_payloads_apply_turn_eagerness_max_duration_live_reload_and_output_format() {
+    use hypersession_core::AppConfig;
+    use hypersession_voice::providers::elevenlabs::{
+        ELEVENLABS_MAX_DURATION_SECONDS, build_elevenlabs_client_secret_payload,
+        build_elevenlabs_mid_session_update_event,
+    };
+    use std::path::PathBuf;
+
+    assert_eq!(ELEVENLABS_MAX_DURATION_SECONDS, 7_200);
+
+    // ProviderEndpointConfig::from_app_config preserves elevenlabs_turn_eagerness and trims language.
+    let mut app_cfg = AppConfig::defaults(PathBuf::from("/tmp/el.db"), PathBuf::from("/tmp/el.sock"));
+    app_cfg.elevenlabs_api_key = Some("el_live_key".into());
+    app_cfg.elevenlabs_turn_eagerness = "medium".into();
+    app_cfg.elevenlabs_language = Some("  fr  ".into());
+    let mut endpoint_cfg =
+        ProviderEndpointConfig::from_app_config(&app_cfg, VoiceProvider::Elevenlabs);
+    assert_eq!(endpoint_cfg.elevenlabs_turn_eagerness, "medium");
+
+    let session_cfg = SessionConfig {
+        instructions: "Test EL".into(),
+        tools: sample_tools(),
+    };
+
+    let initial_payload = build_elevenlabs_client_secret_payload(&endpoint_cfg, &session_cfg);
+    assert_eq!(initial_payload["session"]["max_duration_seconds"], 7_200);
+    assert_eq!(
+        initial_payload["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+        "medium"
+    );
+    assert_eq!(
+        initial_payload["session"]["audio"]["input"]["transcription"]["language"],
+        "fr"
+    );
+    assert_eq!(
+        initial_payload["session"]["audio"]["output"]["format"],
+        json!({ "type": "audio/pcm" })
+    );
+    assert!(
+        initial_payload["session"]["audio"]["output"]["format"]
+            .get("rate")
+            .is_none()
+    );
+
+    // Mid-session update event only sends mutable fields without model/audio.
+    let mid_update = build_elevenlabs_mid_session_update_event(&session_cfg);
+    assert_eq!(mid_update["type"], "session.update");
+    assert_eq!(mid_update["session"]["type"], "realtime");
+    assert_eq!(mid_update["session"]["instructions"], "Test EL");
+    assert_eq!(mid_update["session"]["tool_choice"], "auto");
+    assert!(mid_update["session"].get("model").is_none());
+    assert!(mid_update["session"].get("audio").is_none());
+    assert_eq!(mid_update["session"]["tools"].as_array().unwrap().len(), 2);
+
+    // Live reload via ElevenLabsRealtimeModel::apply_settings_entries propagates into subsequent connect().
+    let server = MockRealtimeServer::start().await;
+    endpoint_cfg.api_base_url = server.http_base_url();
+    endpoint_cfg.ws_url_override = Some(server.ws_url("/v1/convai/realtime"));
+    endpoint_cfg.language = Some("   ".into()); // whitespace-only language must be omitted
+    let model = ElevenLabsRealtimeModel::new(endpoint_cfg);
+
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("elevenlabs_turn_eagerness".into(), Some(" HIGH ".into()));
+    model.apply_settings_entries(&entries);
+    entries.insert("elevenlabs_turn_eagerness".into(), Some("auto".into()));
+    model.apply_settings_entries(&entries);
+
+    server.push_event(json!({
+        "type": "session.created",
+        "session": { "type": "realtime" }
+    }));
+    let mut session = model.connect(&session_cfg, false).await.unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.secret_requests.len(), 1);
+        assert_eq!(
+            st.secret_requests[0].body["session"]["audio"]["input"]["turn_detection"]["eagerness"],
+            "high",
+            "live apply_settings_entries must propagate into connect() and ignore invalid values"
+        );
+        assert!(
+            st.secret_requests[0].body["session"]["audio"]["input"]
+                .get("transcription")
+                .is_none(),
+            "whitespace-only language must be omitted"
+        );
+    }
+
+    // Empty close reason formats cleanly without trailing colon.
+    server.close_ws_with_code(1000, "");
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Elevenlabs,
+            resumed: false,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Elevenlabs,
+            reason: "closed by server (code 1000)".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn elevenlabs_handshake_fails_on_timeout_error_frame_and_ws_close_codes() {
+    let session_cfg = SessionConfig {
+        instructions: "Handshake test.".into(),
+        tools: Vec::new(),
+    };
+
+    // 1. Handshake timeout when server never sends session.created.
+    let server_timeout = MockRealtimeServer::start().await;
+    let model_timeout = ElevenLabsRealtimeModel::new(make_cfg(
+        VoiceProvider::Elevenlabs,
+        server_timeout.http_base_url(),
+        server_timeout.ws_url("/v1/convai/realtime"),
+        false,
+    ))
+    .with_setup_timeout(Duration::from_millis(80));
+    let err = model_timeout
+        .connect(&session_cfg, false)
+        .await
+        .err()
+        .expect("expected handshake timeout error");
+    assert!(
+        err.to_string().contains("session.created"),
+        "unexpected timeout error: {err}"
+    );
+
+    // 2. Pre-session.created error frame fails connect() cleanly with code/type.
+    let server_err = MockRealtimeServer::start().await;
+    let model_err = ElevenLabsRealtimeModel::new(make_cfg(
+        VoiceProvider::Elevenlabs,
+        server_err.http_base_url(),
+        server_err.ws_url("/v1/convai/realtime"),
+        false,
+    ));
+    server_err.push_event(json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "invalid_audio_format",
+            "message": "Unsupported sample rate"
+        }
+    }));
+    let err = model_err
+        .connect(&session_cfg, false)
+        .await
+        .err()
+        .expect("expected pre-session.created error");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid_audio_format"), "unexpected error: {msg}");
+    assert!(msg.contains("Unsupported sample rate"), "unexpected error: {msg}");
+
+    // 3. Pre-session.created WS close frames (4001 / 4003) surface close code & reason without double parens.
+    for (code, reason) in [(4001u16, "expired client secret"), (4003u16, "realtime access denied")] {
+        let server_close = MockRealtimeServer::start().await;
+        let model_close = ElevenLabsRealtimeModel::new(make_cfg(
+            VoiceProvider::Elevenlabs,
+            server_close.http_base_url(),
+            server_close.ws_url("/v1/convai/realtime"),
+            false,
+        ));
+        server_close.close_ws_with_code(code, reason);
+        let err = model_close
+            .connect(&session_cfg, false)
+            .await
+            .err()
+            .expect("expected close error before session.created");
+        let msg = err.to_string();
+        assert!(msg.contains(&code.to_string()), "missing code {code}: {msg}");
+        assert!(msg.contains(reason), "missing reason {reason}: {msg}");
+        assert!(!msg.contains("))"), "unexpected nested parens: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn elevenlabs_interrupt_transcript_finalization_usage_errors_failed_status_and_close_codes() {
+    use hypersession_voice::{ElevenLabsUsageMetadata, parse_elevenlabs_usage_metadata};
+
+    // Unit check for usage metadata parser + cumulative add.
+    let parsed = parse_elevenlabs_usage_metadata(&json!({
+        "input_tokens": 420,
+        "output_tokens": 130,
+        "total_tokens": 800,
+        "input_token_details": {
+            "text_tokens": 220,
+            "audio_tokens": 200,
+            "cached_tokens": 100
+        },
+        "output_token_details": {
+            "text_tokens": 30,
+            "audio_tokens": 100
+        }
+    }));
+    assert_eq!(
+        parsed,
+        ElevenLabsUsageMetadata {
+            input_tokens: 420,
+            input_text_tokens: 220,
+            input_audio_tokens: 200,
+            input_cached_tokens: 100,
+            output_tokens: 130,
+            output_text_tokens: 30,
+            output_audio_tokens: 100,
+            total_tokens: 800,
+        }
+    );
+    let mut cum = ElevenLabsUsageMetadata::default();
+    cum.add(&parsed);
+    cum.add(&parsed);
+    assert_eq!(cum.input_tokens, 840);
+    assert_eq!(cum.input_cached_tokens, 200);
+    assert_eq!(cum.output_audio_tokens, 200);
+    assert_eq!(cum.total_tokens, 1600);
+
+    let server = MockRealtimeServer::start().await;
+    let model = ElevenLabsRealtimeModel::new(make_cfg(
+        VoiceProvider::Elevenlabs,
+        server.http_base_url(),
+        server.ws_url("/v1/convai/realtime"),
+        false,
+    ));
+    server.push_event(json!({
+        "type": "session.created",
+        "session": { "type": "realtime" }
+    }));
+    let mut session = model
+        .connect(
+            &SessionConfig {
+                instructions: "Runtime checks.".into(),
+                tools: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Connected {
+            provider: VoiceProvider::Elevenlabs,
+            resumed: false,
+        })
+    );
+
+    // 1. Normal turn with .done + response.done does NOT emit duplicate AssistantTranscriptCompleted.
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Hello "
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "world."
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": "Hello world."
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r1",
+            "status": "completed",
+            "output": [{ "type": "message" }],
+            "usage": {
+                "input_tokens": 420,
+                "output_tokens": 130,
+                "total_tokens": 800,
+                "input_token_details": {
+                    "text_tokens": 220,
+                    "audio_tokens": 200,
+                    "cached_tokens": 100
+                },
+                "output_token_details": {
+                    "text_tokens": 30,
+                    "audio_tokens": 100
+                }
+            }
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "Hello ".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "world.".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptCompleted {
+            transcript: "Hello world.".into()
+        })
+    );
+    // used_tokens uses input + output (550), avoiding hidden reasoning inflation in total_tokens (800).
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 550,
+            limit_tokens: None,
+            prompt_tokens: 420,
+            response_tokens: 130,
+            total_tokens: 800,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Elevenlabs,
+            response_id: Some("r1".into()),
+        })
+    );
+
+    // 2. Empty .done transcript falls back to buffered deltas instead of dropping text;
+    //    "usage": null must NOT emit a zero-token UsageUpdated.
+    server.push_event(json!({
+        "type": "response.created"
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Buffered fallback"
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": ""
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r-null-usage",
+            "status": "completed",
+            "output": [{ "type": "message" }],
+            "usage": null
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantResponseStarted)
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "Buffered fallback".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptCompleted {
+            transcript: "Buffered fallback".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Elevenlabs,
+            response_id: Some("r-null-usage".into()),
+        })
+    );
+
+    // 3. Interrupted turn where output_audio_transcript.done is omitted finalizes on response.done.
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Partial "
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "reply"
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r2",
+            "status": "cancelled",
+            "output": [{ "type": "message" }],
+            "usage": {
+                "total_tokens": 250
+            }
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "Partial ".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "reply".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptCompleted {
+            transcript: "Partial reply".into()
+        })
+    );
+    // Falls back to total_tokens when both input_tokens and output_tokens are 0.
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::UsageUpdated {
+            used_tokens: 250,
+            limit_tokens: None,
+            prompt_tokens: 0,
+            response_tokens: 0,
+            total_tokens: 250,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Elevenlabs,
+            response_id: Some("r2".into()),
+        })
+    );
+
+    // 4. Barge-in speech_started flushes pending assistant transcript once;
+    //    subsequent .done AND response.done do NOT emit duplicates.
+    server.push_event(json!({
+        "type": "response.created"
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Cut off mid-sentence"
+    }));
+    server.push_event(json!({
+        "type": "input_audio_buffer.speech_started"
+    }));
+    server.push_event(json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": "Cut off mid-sentence"
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r3",
+            "status": "cancelled",
+            "output": []
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantResponseStarted)
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptDelta {
+            delta: "Cut off mid-sentence".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::AssistantTranscriptCompleted {
+            transcript: "Cut off mid-sentence".into()
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::SpeechStarted)
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::TurnBoundary {
+            provider: VoiceProvider::Elevenlabs,
+            response_id: Some("r3".into()),
+        })
+    );
+
+    // 5. Error frames preserve error.code and error.type (deduping when equal).
+    server.push_event(json!({
+        "type": "error",
+        "error": {
+            "type": "server_error",
+            "code": "session_idle_timeout",
+            "message": "Session timed out after inactivity"
+        }
+    }));
+    server.push_event(json!({
+        "type": "error",
+        "error": {
+            "type": "session_idle_timeout",
+            "code": "session_idle_timeout",
+            "message": "Idle timeout"
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Error {
+            message: "[server_error/session_idle_timeout] Session timed out after inactivity".into(),
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Error {
+            message: "[session_idle_timeout] Idle timeout".into(),
+        })
+    );
+
+    // 6. response.done with status == "failed" emits Error (handling nested error, error: null -> reason,
+    //    and missing status_details) and does NOT emit TurnBoundary (so VoiceState::Error is preserved).
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r-failed-obj",
+            "status": "failed",
+            "status_details": {
+                "type": "failed",
+                "error": {
+                    "type": "server_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "Too many requests"
+                }
+            },
+            "output": []
+        }
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r-failed-reason",
+            "status": "failed",
+            "status_details": {
+                "type": "failed",
+                "error": null,
+                "reason": "content_filter"
+            },
+            "output": []
+        }
+    }));
+    server.push_event(json!({
+        "type": "response.done",
+        "response": {
+            "id": "r-failed-empty",
+            "status": "failed",
+            "output": []
+        }
+    }));
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Error {
+            message: "response failed: [server_error/rate_limit_exceeded] Too many requests".into(),
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Error {
+            message: "response failed: content_filter".into(),
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Error {
+            message: "response failed: unknown failure".into(),
+        })
+    );
+
+    // 7. Server WS close frame surfaces close code & reason in Disconnected.
+    server.close_ws_with_code(1000, "max duration reached");
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(ModelEvent::Disconnected {
+            provider: VoiceProvider::Elevenlabs,
+            reason: "closed by server (code 1000: max duration reached)".into(),
+        })
+    );
+    assert_eq!(session.next_event().await.unwrap(), None);
 }

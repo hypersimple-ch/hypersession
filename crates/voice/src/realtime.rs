@@ -1,6 +1,7 @@
 use hypersession_core::config::{
-    DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS, MAX_GEMINI_VAD_SILENCE_DURATION_MS,
-    MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS, MIN_VOICE_SPEED,
+    DEFAULT_ELEVENLABS_TURN_EAGERNESS, DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
+    MAX_GEMINI_VAD_SILENCE_DURATION_MS, MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
+    MIN_VOICE_SPEED, normalize_elevenlabs_turn_eagerness,
 };
 use hypersession_core::{AppConfig, VoiceProvider};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,8 @@ pub struct ProviderEndpointConfig {
     pub model: String,
     pub voice: String,
     pub language: Option<String>,
+    /// Semantic VAD turn-taking eagerness for ElevenLabs Realtime (`low`, `medium`, `high`).
+    pub elevenlabs_turn_eagerness: String,
     pub speed: f32,
     /// Optional thinking level for Gemini Live (`minimal`, `low`, `medium`, `high`).
     pub thinking_level: Option<String>,
@@ -72,6 +75,11 @@ impl ProviderEndpointConfig {
                 model: cfg.elevenlabs_realtime_model.clone(),
                 voice: cfg.elevenlabs_realtime_voice.clone(),
                 language: cfg.elevenlabs_language.clone(),
+                elevenlabs_turn_eagerness: normalize_elevenlabs_turn_eagerness(
+                    &cfg.elevenlabs_turn_eagerness,
+                )
+                .unwrap_or(DEFAULT_ELEVENLABS_TURN_EAGERNESS)
+                .to_string(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
                 vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
@@ -88,6 +96,7 @@ impl ProviderEndpointConfig {
                 model: cfg.openai_realtime_model.clone(),
                 voice: cfg.openai_realtime_voice.clone(),
                 language: None,
+                elevenlabs_turn_eagerness: DEFAULT_ELEVENLABS_TURN_EAGERNESS.to_string(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: None,
                 vad_silence_duration_ms: DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
@@ -104,6 +113,7 @@ impl ProviderEndpointConfig {
                 model: cfg.gemini_live_model.clone(),
                 voice: cfg.gemini_live_voice.clone(),
                 language: cfg.gemini_language.clone(),
+                elevenlabs_turn_eagerness: DEFAULT_ELEVENLABS_TURN_EAGERNESS.to_string(),
                 speed: cfg.voice_speed.clamp(MIN_VOICE_SPEED, MAX_VOICE_SPEED),
                 thinking_level: cfg.gemini_thinking_level.clone(),
                 vad_silence_duration_ms: cfg.gemini_vad_silence_duration_ms.clamp(
@@ -153,6 +163,16 @@ impl ProviderEndpointConfig {
                 }
                 if entries.contains_key("elevenlabs_language") {
                     self.language = get("elevenlabs_language");
+                }
+                if let Some(raw) = get("elevenlabs_turn_eagerness") {
+                    match normalize_elevenlabs_turn_eagerness(&raw) {
+                        Some(eagerness) => self.elevenlabs_turn_eagerness = eagerness.to_string(),
+                        None => tracing::warn!(
+                            key = "elevenlabs_turn_eagerness",
+                            value = %raw,
+                            "ignoring invalid ElevenLabs turn eagerness setting"
+                        ),
+                    }
                 }
                 if let Some(v) = get("elevenlabs_api_base_url") {
                     self.api_base_url = v;

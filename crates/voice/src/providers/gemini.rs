@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio::REALTIME_SAMPLE_RATE;
 use crate::model::{ModelEvent, RealtimeModel, RealtimeSession, SessionConfig, SessionUpdateSupport};
-use crate::providers::WsJsonStream;
+use crate::providers::{WsCloseInfo, WsIncoming, WsJsonStream, json_u64};
 use crate::realtime::{ProviderEndpointConfig, VoiceError};
 
 const GEMINI_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -54,14 +54,6 @@ impl GeminiUsageMetadata {
             .saturating_add(other.response_audio_tokens);
         self.thoughts_tokens = self.thoughts_tokens.saturating_add(other.thoughts_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
-    }
-}
-
-fn json_u64(value: &Value, key: &str) -> u64 {
-    match value.get(key) {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
-        _ => 0,
     }
 }
 
@@ -308,14 +300,17 @@ impl RealtimeModel for GeminiLiveModel {
         let setup_res = tokio::time::timeout(GEMINI_SETUP_TIMEOUT, async {
             loop {
                 match ws.recv_json().await? {
-                    Some(frame) if frame.get("setupComplete").is_some() => return Ok(()),
-                    Some(frame) => {
+                    WsIncoming::Json(frame) if frame.get("setupComplete").is_some() => {
+                        return Ok(());
+                    }
+                    WsIncoming::Json(frame) => {
                         debug!(provider = "gemini", %frame, "ignoring pre-setupComplete frame");
                     }
-                    None => {
-                        return Err(VoiceError::WebSocket(
-                            "Gemini Live closed before setupComplete".into(),
-                        ));
+                    WsIncoming::Closed(close) => {
+                        return Err(VoiceError::WebSocket(format!(
+                            "Gemini Live closed before setupComplete: {}",
+                            WsCloseInfo::format_reason(close.as_ref())
+                        )));
                     }
                 }
             }
@@ -745,17 +740,17 @@ impl RealtimeSession for GeminiLiveSession {
                 return Ok(None);
             };
             match ws.recv_json().await? {
-                Some(frame) => {
+                WsIncoming::Json(frame) => {
                     for ev in self.normalize_event(&frame) {
                         self.pending.push_back(ev);
                     }
                 }
-                None => {
+                WsIncoming::Closed(close) => {
                     self.ws = None;
                     self.log_usage_summary("disconnected");
                     return Ok(Some(ModelEvent::Disconnected {
                         provider: VoiceProvider::Gemini,
-                        reason: "closed by server".into(),
+                        reason: WsCloseInfo::format_reason(close.as_ref()),
                     }));
                 }
             }

@@ -12,6 +12,7 @@ pub const MAX_VOICE_SPEED: f32 = 1.5;
 pub const DEFAULT_VOICE_IDLE_SLEEP_MS: u64 = 15_000;
 pub const DEFAULT_ELEVENLABS_REALTIME_MODEL: &str = "eleven_realtime_v1_max";
 pub const DEFAULT_ELEVENLABS_REALTIME_VOICE: &str = "brian";
+pub const DEFAULT_ELEVENLABS_TURN_EAGERNESS: &str = "low";
 pub const DEFAULT_ELEVENLABS_API_BASE_URL: &str = "https://api.elevenlabs.io";
 pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
 pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "marin";
@@ -170,6 +171,10 @@ pub enum ConfigError {
     InvalidAgentCli(String),
     #[error("invalid PROMPT_CLARIFICATION_MODE value '{0}' (expected 'live' or 'supervisor')")]
     InvalidPromptClarificationMode(String),
+    #[error(
+        "invalid ELEVENLABS_TURN_EAGERNESS value '{0}' (expected 'low', 'medium', or 'high')"
+    )]
+    InvalidElevenlabsTurnEagerness(String),
     #[error("invalid TUI_FOCUS_SHORTCUT value: {0}")]
     InvalidShortcut(String),
     #[error("invalid numeric value for {key}: '{value}'")]
@@ -194,6 +199,7 @@ pub struct AppConfig {
     pub elevenlabs_realtime_model: String,
     pub elevenlabs_realtime_voice: String,
     pub elevenlabs_language: Option<String>,
+    pub elevenlabs_turn_eagerness: String,
     pub elevenlabs_api_base_url: String,
     pub openai_api_key: Option<String>,
     pub openai_realtime_model: String,
@@ -366,6 +372,12 @@ impl AppConfig {
                 .canonical(),
             None => DEFAULT_TUI_FOCUS_SHORTCUT.to_string(),
         };
+        let elevenlabs_turn_eagerness = match get("ELEVENLABS_TURN_EAGERNESS") {
+            Some(raw) => normalize_elevenlabs_turn_eagerness(&raw)
+                .ok_or(ConfigError::InvalidElevenlabsTurnEagerness(raw))?
+                .to_string(),
+            None => DEFAULT_ELEVENLABS_TURN_EAGERNESS.to_string(),
+        };
         let gemini_custom_vocabulary = get("GEMINI_CUSTOM_VOCABULARY")
             .map(|raw| parse_custom_vocabulary(&raw))
             .unwrap_or_default();
@@ -416,6 +428,7 @@ impl AppConfig {
             elevenlabs_realtime_voice: get("ELEVENLABS_REALTIME_VOICE")
                 .unwrap_or_else(|| DEFAULT_ELEVENLABS_REALTIME_VOICE.to_string()),
             elevenlabs_language: get("ELEVENLABS_LANGUAGE"),
+            elevenlabs_turn_eagerness,
             elevenlabs_api_base_url: get("ELEVENLABS_API_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_ELEVENLABS_API_BASE_URL.to_string()),
             openai_api_key,
@@ -466,6 +479,7 @@ impl AppConfig {
             elevenlabs_realtime_model: DEFAULT_ELEVENLABS_REALTIME_MODEL.to_string(),
             elevenlabs_realtime_voice: DEFAULT_ELEVENLABS_REALTIME_VOICE.to_string(),
             elevenlabs_language: None,
+            elevenlabs_turn_eagerness: DEFAULT_ELEVENLABS_TURN_EAGERNESS.to_string(),
             elevenlabs_api_base_url: DEFAULT_ELEVENLABS_API_BASE_URL.to_string(),
             openai_api_key: None,
             openai_realtime_model: DEFAULT_OPENAI_REALTIME_MODEL.to_string(),
@@ -527,6 +541,10 @@ impl AppConfig {
                 Some(self.elevenlabs_realtime_voice.clone()),
             ),
             ("elevenlabs_language", clean(&self.elevenlabs_language)),
+            (
+                "elevenlabs_turn_eagerness",
+                Some(self.elevenlabs_turn_eagerness.clone()),
+            ),
             (
                 "elevenlabs_api_base_url",
                 Some(self.elevenlabs_api_base_url.clone()),
@@ -629,6 +647,11 @@ impl AppConfig {
         }
         if entries.contains_key("elevenlabs_language") {
             cfg.elevenlabs_language = opt("elevenlabs_language");
+        }
+        if let Some(raw) = opt("elevenlabs_turn_eagerness") {
+            cfg.elevenlabs_turn_eagerness = normalize_elevenlabs_turn_eagerness(&raw)
+                .ok_or(ConfigError::InvalidElevenlabsTurnEagerness(raw))?
+                .to_string();
         }
         if let Some(v) = opt("elevenlabs_api_base_url") {
             cfg.elevenlabs_api_base_url = v;
@@ -824,6 +847,17 @@ pub fn parse_project_roots(raw: &str) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(expand_tilde)
         .collect()
+}
+
+/// Normalizes and validates an ElevenLabs Realtime semantic VAD `turn_detection.eagerness`
+/// value (`"low"`, `"medium"`, or `"high"`, case-insensitive).
+pub fn normalize_elevenlabs_turn_eagerness(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
 }
 
 /// Parses a comma- or newline-separated list of Gemini `customVocabulary` terms,

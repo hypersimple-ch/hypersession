@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::config::{
     MAX_GEMINI_VAD_SILENCE_DURATION_MS, MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
-    MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots, parse_shortcut,
+    MIN_VOICE_SPEED, normalize_elevenlabs_turn_eagerness, parse_custom_vocabulary,
+    parse_project_roots, parse_shortcut,
 };
 pub use hypersession_core::{
     ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS, GEMINI_API_BASE_URL_OPTIONS,
@@ -141,10 +142,20 @@ pub const ELEVENLABS_LANGUAGE_OPTIONS: &[OptionChoice] = &[
     OptionChoice::static_choice("zh", "zh (Chinese)"),
 ];
 
+pub const ELEVENLABS_TURN_EAGERNESS_OPTIONS: &[OptionChoice] = &[
+    OptionChoice::static_choice("low", "low (patient, default)"),
+    OptionChoice::static_choice("medium", "medium (balanced)"),
+    OptionChoice::static_choice("high", "high (fast)"),
+];
+
 pub const ELEVENLABS_API_BASE_URL_OPTIONS: &[OptionChoice] = &[
     OptionChoice::static_choice(
         "https://api.elevenlabs.io",
         "https://api.elevenlabs.io (Global)",
+    ),
+    OptionChoice::static_choice(
+        "https://api.us.elevenlabs.io",
+        "https://api.us.elevenlabs.io (US)",
     ),
     OptionChoice::static_choice(
         "https://api.eu.residency.elevenlabs.io",
@@ -153,6 +164,10 @@ pub const ELEVENLABS_API_BASE_URL_OPTIONS: &[OptionChoice] = &[
     OptionChoice::static_choice(
         "https://api.in.residency.elevenlabs.io",
         "https://api.in.residency.elevenlabs.io (India)",
+    ),
+    OptionChoice::static_choice(
+        "https://api.sg.residency.elevenlabs.io",
+        "https://api.sg.residency.elevenlabs.io (Singapore)",
     ),
 ];
 
@@ -295,6 +310,7 @@ pub enum SettingsField {
     ElevenlabsRealtimeModel,
     ElevenlabsRealtimeVoice,
     ElevenlabsLanguage,
+    ElevenlabsTurnEagerness,
     ElevenlabsApiBaseUrl,
     OpenaiRealtimeModel,
     OpenaiRealtimeVoice,
@@ -326,6 +342,7 @@ impl SettingsField {
         Self::ElevenlabsRealtimeModel,
         Self::ElevenlabsRealtimeVoice,
         Self::ElevenlabsLanguage,
+        Self::ElevenlabsTurnEagerness,
         Self::ElevenlabsApiBaseUrl,
         Self::OpenaiRealtimeModel,
         Self::OpenaiRealtimeVoice,
@@ -356,6 +373,7 @@ impl SettingsField {
             | Self::ElevenlabsRealtimeModel
             | Self::ElevenlabsRealtimeVoice
             | Self::ElevenlabsLanguage
+            | Self::ElevenlabsTurnEagerness
             | Self::ElevenlabsApiBaseUrl
             | Self::OpenaiRealtimeModel
             | Self::OpenaiRealtimeVoice
@@ -388,6 +406,7 @@ impl SettingsField {
             Self::ElevenlabsRealtimeModel => "elevenlabs_realtime_model",
             Self::ElevenlabsRealtimeVoice => "elevenlabs_realtime_voice",
             Self::ElevenlabsLanguage => "elevenlabs_language",
+            Self::ElevenlabsTurnEagerness => "elevenlabs_turn_eagerness",
             Self::ElevenlabsApiBaseUrl => "elevenlabs_api_base_url",
             Self::OpenaiRealtimeModel => "openai_realtime_model",
             Self::OpenaiRealtimeVoice => "openai_realtime_voice",
@@ -421,6 +440,7 @@ impl SettingsField {
             Self::DefaultAgentCli
                 | Self::VoiceProvider
                 | Self::PromptClarificationMode
+                | Self::ElevenlabsTurnEagerness
                 | Self::GeminiThinkingLevel
         )
     }
@@ -438,6 +458,7 @@ impl SettingsField {
             Self::ElevenlabsRealtimeModel => Some(ELEVENLABS_REALTIME_MODEL_OPTIONS),
             Self::ElevenlabsRealtimeVoice => Some(ELEVENLABS_REALTIME_VOICE_OPTIONS),
             Self::ElevenlabsLanguage => Some(ELEVENLABS_LANGUAGE_OPTIONS),
+            Self::ElevenlabsTurnEagerness => Some(ELEVENLABS_TURN_EAGERNESS_OPTIONS),
             Self::ElevenlabsApiBaseUrl => Some(ELEVENLABS_API_BASE_URL_OPTIONS),
             Self::OpenaiRealtimeModel => Some(OPENAI_REALTIME_MODEL_OPTIONS),
             Self::OpenaiRealtimeVoice => Some(OPENAI_REALTIME_VOICE_OPTIONS),
@@ -641,7 +662,6 @@ impl SettingsState {
             SettingsField::TuiFocusShortcut,
             SettingsField::ProjectRoots,
             SettingsField::VoiceProvider,
-            SettingsField::VoiceSpeed,
             SettingsField::VoiceIdleSleepMs,
         ];
         match self.config.voice_provider {
@@ -649,9 +669,11 @@ impl SettingsState {
                 SettingsField::ElevenlabsRealtimeModel,
                 SettingsField::ElevenlabsRealtimeVoice,
                 SettingsField::ElevenlabsLanguage,
+                SettingsField::ElevenlabsTurnEagerness,
                 SettingsField::ElevenlabsApiBaseUrl,
             ]),
             VoiceProvider::Openai => fields.extend_from_slice(&[
+                SettingsField::VoiceSpeed,
                 SettingsField::OpenaiRealtimeModel,
                 SettingsField::OpenaiRealtimeVoice,
             ]),
@@ -874,6 +896,7 @@ impl SettingsState {
             SettingsField::ElevenlabsLanguage => {
                 self.config.elevenlabs_language.clone().unwrap_or_default()
             }
+            SettingsField::ElevenlabsTurnEagerness => self.config.elevenlabs_turn_eagerness.clone(),
             SettingsField::ElevenlabsApiBaseUrl => self.config.elevenlabs_api_base_url.clone(),
             SettingsField::OpenaiRealtimeModel => self.config.openai_realtime_model.clone(),
             SettingsField::OpenaiRealtimeVoice => self.config.openai_realtime_voice.clone(),
@@ -1046,6 +1069,14 @@ impl SettingsState {
             SettingsField::ElevenlabsLanguage => {
                 self.config.elevenlabs_language = opt;
             }
+            SettingsField::ElevenlabsTurnEagerness => {
+                let normalized = normalize_elevenlabs_turn_eagerness(trimmed).ok_or_else(|| {
+                    format!(
+                        "invalid elevenlabs_turn_eagerness: '{trimmed}' (expected one of: low, medium, high)"
+                    )
+                })?;
+                self.config.elevenlabs_turn_eagerness = normalized.to_string();
+            }
             SettingsField::ElevenlabsApiBaseUrl => {
                 if let Some(v) = opt {
                     self.config.elevenlabs_api_base_url = v;
@@ -1158,6 +1189,7 @@ impl SettingsState {
             || self.config.elevenlabs_realtime_model != self.original.elevenlabs_realtime_model
             || self.config.elevenlabs_realtime_voice != self.original.elevenlabs_realtime_voice
             || self.config.elevenlabs_language != self.original.elevenlabs_language
+            || self.config.elevenlabs_turn_eagerness != self.original.elevenlabs_turn_eagerness
             || self.config.elevenlabs_api_base_url != self.original.elevenlabs_api_base_url
             || self.config.openai_realtime_model != self.original.openai_realtime_model
             || self.config.openai_realtime_voice != self.original.openai_realtime_voice

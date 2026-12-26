@@ -54,6 +54,7 @@ pub const OMP_AGENT_MODEL_FALLBACK_OPTIONS: &[OptionChoice] = &[
 ];
 
 pub const ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS: &[OptionChoice] = &[
+    OptionChoice::static_choice("default", "default (ElevenLabs default)"),
     OptionChoice::static_choice("brian", "brian"),
     OptionChoice::static_choice("rachel", "rachel"),
     OptionChoice::static_choice("aria", "aria"),
@@ -397,8 +398,11 @@ async fn discover_elevenlabs_voices(
     let Some(body) = tokio::time::timeout(timeout, fut).await.ok().flatten() else {
         return ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS.to_vec();
     };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut out = vec![OptionChoice::static_choice(
+        "default",
+        "default (ElevenLabs default)",
+    )];
+    let mut seen = HashSet::from(["default".to_string()]);
     for voice in body.voices {
         let voice_id = voice.voice_id.trim();
         let name = voice.name.trim();
@@ -419,7 +423,7 @@ async fn discover_elevenlabs_voices(
         };
         out.push(OptionChoice::owned(value.to_string(), label));
     }
-    if out.is_empty() {
+    if out.len() <= 1 {
         ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS.to_vec()
     } else {
         out

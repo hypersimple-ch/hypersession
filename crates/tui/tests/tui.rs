@@ -865,11 +865,11 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "tui_focus_shortcut",
         "project_roots",
         "voice_provider",
-        "voice_speed",
         "voice_idle_sleep_ms",
         "elevenlabs_realtime_model",
         "elevenlabs_realtime_voice",
         "elevenlabs_language",
+        "elevenlabs_turn_eagerness",
         "elevenlabs_api_base_url",
         "summarizer_api_url",
         "summarizer_model",
@@ -880,8 +880,9 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     ] {
         assert!(rendered.contains(key), "missing field '{key}':\n{rendered}");
     }
-    // Inactive provider fields are hidden.
+    // Inactive provider fields (and OpenAI-only voice_speed) are hidden.
     for hidden in [
+        "voice_speed",
         "openai_realtime_model",
         "openai_realtime_voice",
         "gemini_live_model",
@@ -911,18 +912,20 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "expected masked secret indicator '••••':\n{rendered}"
     );
 
-    // Switching to OpenAI reveals OpenAI fields and hides ElevenLabs fields.
+    // Switching to OpenAI reveals OpenAI fields (including voice_speed) and hides ElevenLabs fields.
     state.settings.as_mut().unwrap().config.voice_provider = VoiceProvider::Openai;
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
         .unwrap();
     let oa_rendered = buffer_text(&terminal);
+    assert!(oa_rendered.contains("voice_speed"));
     assert!(oa_rendered.contains("openai_realtime_model"));
     assert!(oa_rendered.contains("openai_realtime_voice"));
     assert!(!oa_rendered.contains("elevenlabs_realtime_model"));
+    assert!(!oa_rendered.contains("elevenlabs_turn_eagerness"));
     assert!(!oa_rendered.contains("gemini_live_model"));
 
-    // Switching to Gemini reveals Gemini fields and hides OpenAI/ElevenLabs fields.
+    // Switching to Gemini reveals Gemini fields and hides OpenAI/ElevenLabs fields (including voice_speed).
     state.settings.as_mut().unwrap().config.voice_provider = VoiceProvider::Gemini;
     terminal
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
@@ -931,8 +934,10 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
     assert!(gem_rendered.contains("gemini_live_model"));
     assert!(gem_rendered.contains("gemini_vad_silence_duration_ms"));
     assert!(gem_rendered.contains("gemini_api_base_url"));
+    assert!(!gem_rendered.contains("voice_speed"));
     assert!(!gem_rendered.contains("openai_realtime_model"));
     assert!(!gem_rendered.contains("elevenlabs_realtime_model"));
+    assert!(!gem_rendered.contains("elevenlabs_turn_eagerness"));
     // All 4 API keys stay visible across provider switches.
     for key in [
         "elevenlabs_api_key",
@@ -1025,8 +1030,6 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
     assert_eq!(state.config.voice_provider, VoiceProvider::Elevenlabs);
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
     assert_eq!(state.config.voice_provider, VoiceProvider::Openai);
-    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
-    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
 
     jump_to(&mut state, SettingsField::VoiceSpeed);
     handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
@@ -1039,6 +1042,12 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
     type_str(&mut state, "1.25");
     handle_settings_key_event(&mut state, key(KeyCode::Enter));
     assert!(state.error.is_none());
+
+    // Switch from OpenAI to Gemini after configuring OpenAI-only voice_speed.
+    state.selected_index = 0;
+    jump_to(&mut state, SettingsField::VoiceProvider);
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
 
     jump_to(&mut state, SettingsField::OpenaiApiKey);
     handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
@@ -2244,7 +2253,9 @@ fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
     handle_settings_key_event(&mut state, key(KeyCode::Left));
     assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
 
-    // VoiceSpeed steps by 0.05 with arrows, h/l, and +/-, and clamps at [0.25, 1.5].
+    // VoiceSpeed (OpenAI-only) steps by 0.05 with arrows, h/l, and +/-, and clamps at [0.25, 1.5].
+    state.config.voice_provider = VoiceProvider::Openai;
+    state.selected_index = 0;
     jump_to(&mut state, SettingsField::VoiceSpeed);
     assert!((state.config.voice_speed - 1.15).abs() < 0.001);
     handle_settings_key_event(&mut state, key(KeyCode::Right));
@@ -2270,6 +2281,7 @@ fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
         SettingsField::ElevenlabsRealtimeModel,
         SettingsField::ElevenlabsRealtimeVoice,
         SettingsField::ElevenlabsLanguage,
+        SettingsField::ElevenlabsTurnEagerness,
         SettingsField::ElevenlabsApiBaseUrl,
         SettingsField::SummarizerApiUrl,
         SettingsField::SummarizerModel,
@@ -2693,8 +2705,10 @@ fn settings_position_counters_shift_jumping_and_picker_paging() {
     handle_settings_key_event(&mut state, key(KeyCode::PageDown));
     assert_eq!(state.option_picker.as_ref().unwrap().selected, 15); // custom row
 
-    // VoiceSpeed Shift+Right / Shift+Left jumps ±0.25.
+    // VoiceSpeed (OpenAI-only) Shift+Right / Shift+Left jumps ±0.25.
     handle_settings_key_event(&mut state, key(KeyCode::Esc));
+    state.config.voice_provider = VoiceProvider::Openai;
+    state.selected_index = 0;
     while state.selected_field() != SettingsField::VoiceSpeed {
         handle_settings_key_event(&mut state, key(KeyCode::Down));
     }
@@ -2868,4 +2882,62 @@ fn settings_gemini_thinking_level_rejects_invalid_values() {
             .is_ok()
     );
     assert_eq!(state.config.gemini_thinking_level, None);
+}
+
+#[test]
+fn settings_elevenlabs_turn_eagerness_and_regional_endpoints() {
+    use hypersession_tui::settings::ELEVENLABS_API_BASE_URL_OPTIONS;
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let cfg = AppConfig::defaults(PathBuf::from("/tmp/el.db"), PathBuf::from("/tmp/el.sock"));
+    let mut state = SettingsState::new(cfg);
+
+    // Regional endpoints include all 5 official ElevenLabs servers (including US and Singapore).
+    let urls: Vec<&str> = ELEVENLABS_API_BASE_URL_OPTIONS
+        .iter()
+        .map(|c| c.value.as_ref())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://api.elevenlabs.io",
+            "https://api.us.elevenlabs.io",
+            "https://api.eu.residency.elevenlabs.io",
+            "https://api.in.residency.elevenlabs.io",
+            "https://api.sg.residency.elevenlabs.io",
+        ]
+    );
+
+    // ElevenlabsTurnEagerness is strict, cycles low -> medium -> high, and rejects invalid values.
+    while state.selected_field() != SettingsField::ElevenlabsTurnEagerness {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    assert!(SettingsField::ElevenlabsTurnEagerness.is_strict_option());
+    assert_eq!(state.config.elevenlabs_turn_eagerness, "low");
+
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    assert!(state.editing.is_none());
+    assert_eq!(state.config.elevenlabs_turn_eagerness, "medium");
+
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert!(state.is_option_picker_open());
+    assert!(state.is_option_picker_strict());
+    for _ in 0..5 {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 2);
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.config.elevenlabs_turn_eagerness, "high");
+
+    assert!(
+        state
+            .apply_field_value(SettingsField::ElevenlabsTurnEagerness, "auto")
+            .is_err()
+    );
+    assert!(
+        state
+            .apply_field_value(SettingsField::ElevenlabsTurnEagerness, " LOW ")
+            .is_ok()
+    );
+    assert_eq!(state.config.elevenlabs_turn_eagerness, "low");
 }

@@ -127,13 +127,14 @@ bindsym $mod+Shift+p exec hypersession ctl switch-provider
 | `DB_PATH` | `./data/hypersession.db` | SQLite WAL state database path |
 | `HYPERSESSION_SOCKET` | `$XDG_RUNTIME_DIR/hypersession.sock` (fallback `/tmp/hypersession-$UID.sock`) | Unix control socket override |
 | `VOICE_PROVIDER` | `elevenlabs` | Default realtime voice backend (`elevenlabs`, `openai`, or `gemini`) |
-| `VOICE_SPEED` | `1.15` | Speaking speed multiplier (`0.25`–`1.5`, applied to OpenAI Realtime) |
-| `VOICE_IDLE_SLEEP_MS` | `30000` | Disconnect Realtime WS into standby after idle ms (`0` disables sleep) |
+| `VOICE_SPEED` | `1.15` | Speaking speed multiplier (`0.25`–`1.5`, OpenAI Realtime only) |
+| `VOICE_IDLE_SLEEP_MS` | `15000` | Disconnect Realtime WS into standby after idle ms (`0` disables sleep) |
 | `ELEVENLABS_API_KEY` | — | API key for ElevenLabs Realtime Conversations |
 | `ELEVENLABS_REALTIME_MODEL` | `eleven_realtime_v1_max` | ElevenLabs Realtime model |
-| `ELEVENLABS_REALTIME_VOICE` | `brian` | ElevenLabs Realtime voice |
-| `ELEVENLABS_LANGUAGE` | `fr` (optional) | Optional ISO 639-1 language hint |
-| `ELEVENLABS_API_BASE_URL` | `https://api.elevenlabs.io` | ElevenLabs API base URL (regional override) |
+| `ELEVENLABS_REALTIME_VOICE` | `brian` | ElevenLabs Realtime voice (`default`, preset name, or voice ID) |
+| `ELEVENLABS_LANGUAGE` | — (optional) | Optional ISO 639-1 language hint (e.g. `en`, `fr`) |
+| `ELEVENLABS_TURN_EAGERNESS` | `low` | ElevenLabs Realtime semantic VAD turn eagerness (`low`, `medium`, or `high`) |
+| `ELEVENLABS_API_BASE_URL` | `https://api.elevenlabs.io` | ElevenLabs API base URL (Global, US, EU, India, or Singapore regional endpoint) |
 | `OPENAI_API_KEY` | — | API key for OpenAI Realtime (and fallback key for Turn Summarizer) |
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime` | OpenAI Realtime model |
 | `OPENAI_REALTIME_VOICE` | `marin` | OpenAI Realtime voice |

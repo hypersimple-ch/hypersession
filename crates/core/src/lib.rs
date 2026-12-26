@@ -22,10 +22,11 @@ pub use browser::{
     DEFAULT_SPECIAL_WORKSPACE, NoopBrowserBackend, normalize_web_tabs, validate_web_url,
 };
 pub use config::{
-    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
-    DEFAULT_PROMPT_CLARIFICATION_MODE, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
-    default_chrome_socket_path, default_db_path, default_socket_path, expand_tilde,
-    legacy_dotenv_paths, log_path_for_db, parse_shortcut,
+    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_ELEVENLABS_TURN_EAGERNESS,
+    DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS, DEFAULT_PROMPT_CLARIFICATION_MODE,
+    DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec, default_chrome_socket_path, default_db_path,
+    default_socket_path, expand_tilde, legacy_dotenv_paths, log_path_for_db,
+    normalize_elevenlabs_turn_eagerness, parse_shortcut,
 };
 pub use frontend::{
     FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, RuntimeFrontend,
