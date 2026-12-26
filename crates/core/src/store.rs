@@ -593,10 +593,12 @@ impl Store {
     }
 
     /// Atomically clears a live Agent's pending question after the user answers it,
-    /// transitions `NeedsInput` back to `Running`, and increments `generation`.
-    pub fn record_question_answered(
+    /// transitions `NeedsInput` back to `Running`, optionally records a manual-answer
+    /// `last_summary` when transitioning out of `NeedsInput`, and increments `generation`.
+    pub fn record_question_answered_with_summary(
         &self,
         agent_id: &str,
+        last_summary: Option<&str>,
         now: &str,
     ) -> Result<Option<u64>, StoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -606,6 +608,7 @@ impl Store {
             UPDATE agents
             SET pending_question_json = NULL,
                 needs_from_user = NULL,
+                last_summary = CASE WHEN status = 'needs_input' AND ?3 IS NOT NULL THEN ?3 ELSE last_summary END,
                 status = CASE WHEN status = 'needs_input' THEN 'running' ELSE status END,
                 attention_since = CASE WHEN status = 'needs_input' THEN NULL ELSE attention_since END,
                 generation = generation + 1,
@@ -613,7 +616,7 @@ impl Store {
             WHERE id = ?1
               AND status NOT IN ('archived', 'interrupted')
             "#,
-            params![agent_id, now],
+            params![agent_id, now, last_summary],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -625,6 +628,16 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(generation.max(0) as u64))
+    }
+
+    /// Atomically clears a live Agent's pending question after the user answers it,
+    /// transitions `NeedsInput` back to `Running`, and increments `generation`.
+    pub fn record_question_answered(
+        &self,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        self.record_question_answered_with_summary(agent_id, None, now)
     }
 
     /// Atomically records turn completion on a live Agent, defaulting `last_turn_source` to
@@ -788,6 +801,39 @@ impl Store {
         let changed = tx.execute(
             &sql,
             params![agent_id, status.as_str(), pending_json, needs_from_user, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically updates a `NeedsInput` Agent's `pending_question` and `needs_from_user`
+    /// after manual terminal navigation, preserving `attention_since` and `last_turn_source`,
+    /// and incrementing `generation`.
+    pub fn sync_manual_question_progress(
+        &self,
+        agent_id: &str,
+        pending_question: &PendingQuestion,
+        needs_from_user: Option<&str>,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let pending_json = serde_json::to_string(pending_question)?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET pending_question_json = ?2,
+                needs_from_user = ?3,
+                generation = generation + 1,
+                updated_at = ?4
+            WHERE id = ?1
+              AND status = 'needs_input'
+            "#,
+            params![agent_id, pending_json, needs_from_user, now],
         )?;
         if changed == 0 {
             return Ok(None);

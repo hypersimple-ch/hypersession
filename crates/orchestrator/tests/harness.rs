@@ -7653,3 +7653,131 @@ async fn harness_supervisor_cross_agent_dispatch_and_call_skill_gate_without_pre
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn manual_question_advance_and_answer_refresh_orchestrator_instructions() {
+    use hypersession_core::{AgentEvent, PendingQuestion, QuestionItem, QuestionOption};
+    use hypersession_terminal::ScreenQuestionState;
+
+    let (runtime, store, backend, _model, state, handle) =
+        setup_dispatch_harness("http://127.0.0.1:9".into(), Some("sk-manual-q"));
+
+    let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    let mut agent = sample_agent("w-mq", "Alpha", AgentStatus::NeedsInput);
+    agent.cli = AgentCli::Agy;
+    agent.pid = 4444;
+    agent.pending_question = Some(PendingQuestion {
+        request_id: "req-h".into(),
+        question: "Which DB?".into(),
+        options: vec![
+            QuestionOption {
+                id: "1".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "2".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: None,
+                header: None,
+                question: "Which DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+            QuestionItem {
+                id: None,
+                header: None,
+                question: "Enable cache?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Yes".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "No".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: old_ts,
+    });
+    store.upsert_agent(&agent).unwrap();
+    store.set_focus(Some("w-mq")).unwrap();
+
+    wait_for("initial connect", || {
+        state.lock().unwrap().connect_calls.len() == 1
+    })
+    .await;
+
+    // 1. User manually advances to Q2 in terminal -> reconcile_agents triggers update_session with Q2 active.
+    backend
+        .screen_question_states
+        .lock()
+        .unwrap()
+        .insert("w-mq".into(), ScreenQuestionState::ShowingItem(1));
+    runtime.reconcile_agents().await.unwrap();
+
+    wait_for("update_session reflects Q2 active", || {
+        state
+            .lock()
+            .unwrap()
+            .update_calls
+            .iter()
+            .any(|cfg| cfg.instructions.contains("Q2/2 [active]: Enable cache?"))
+    })
+    .await;
+
+    // 2. User manually answers Q2 -> QuestionAnswered triggers update_session with status=running & manual answer.
+    runtime
+        .process_agent_event(AgentEvent::QuestionAnswered {
+            cli: AgentCli::Agy,
+            pid: 4444,
+            answer: Some("A1: Postgres A2: Yes".into()),
+        })
+        .await
+        .unwrap();
+
+    wait_for("update_session reflects manual answer and running status", || {
+        state.lock().unwrap().update_calls.iter().any(|cfg| {
+            cfg.instructions.contains("status=running")
+                && cfg
+                    .instructions
+                    .contains("User answered manually (A1: Postgres A2: Yes); Agent resumed.")
+        })
+    })
+    .await;
+
+    handle.shutdown().await;
+}

@@ -182,6 +182,7 @@ async fn keyboard_vs_voice_routing_enforces_adr_0003() {
         .process_agent_event(AgentEvent::QuestionAnswered {
             cli: AgentCli::Omp,
             pid: 1001,
+            answer: None,
         })
         .await
         .unwrap();
@@ -1238,6 +1239,7 @@ async fn needs_input_stale_summary_discarded_after_question_answered() {
         .process_agent_event(AgentEvent::QuestionAnswered {
             cli: AgentCli::Omp,
             pid: 6003,
+            answer: None,
         })
         .await
         .unwrap();

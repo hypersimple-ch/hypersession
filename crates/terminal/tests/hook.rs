@@ -673,3 +673,45 @@ fn hook_stop_not_fully_idle_and_pre_invocation_from_idle_emit_turn_started() {
         "expected TurnStarted from Stop(fullyIdle=false) and PreInvocation(1) from idle, got {events:?}"
     );
 }
+
+#[test]
+fn post_tool_use_extracts_manual_answer_text_from_tool_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents_dir = dir.path().join("agents");
+    let proc_root = dir.path().join("proc");
+    let sock_path = dir.path().join("ctl.sock");
+    write_proc(&proc_root, 1200, 1, "agy", 'S', 99);
+
+    let (received, _server) = spawn_fake_ctl_server(&sock_path);
+    let env = HookEnv {
+        agents_dir,
+        daemon_socket: sock_path,
+        proc_root,
+        kitty_socket: None,
+        kitty_window_id: None,
+        kitty_bin: "kitty".into(),
+        start_pid: 1200,
+        socket_timeout: Duration::from_millis(500),
+        kitty_timeout: Duration::from_millis(100),
+        agy_summaries_db_path: None,
+    };
+
+    let post_payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ans",
+        "cwd": "/tmp/repo",
+        "toolName": "ask_question",
+        "toolResponse": "Created At: 2026-12-25T10:00:00Z\nA1: Postgres\nA2: Yes"
+    })
+    .to_string();
+    assert_eq!(handle_agy_hook(&post_payload, &env), "{}");
+
+    let events = received.lock().unwrap();
+    let qa = events.iter().find_map(|e| match e {
+        AgentEvent::QuestionAnswered {
+            pid: 1200, answer, ..
+        } => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!(qa, Some(Some("A1: Postgres A2: Yes".to_string())));
+}

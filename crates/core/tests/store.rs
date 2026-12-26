@@ -1659,3 +1659,138 @@ fn effort_persists_and_migrates_idempotently() {
         Some("Gemini Neon")
     );
 }
+
+#[test]
+fn manual_question_sync_and_summary_update_store_correctly() {
+    use hypersession_core::{PendingQuestion, QuestionItem, QuestionOption};
+
+    let store = Store::open_in_memory().unwrap();
+    let mut agent = sample_agent("mq-agent", AgentCli::Agy, 4242, None);
+    agent.status = AgentStatus::Running;
+    agent.last_turn_source = Some(TurnSource::Keyboard);
+    agent.last_summary = Some("Initial summary".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let mut pq = PendingQuestion {
+        request_id: "req-mq".into(),
+        question: "Which DB?".into(),
+        options: vec![
+            QuestionOption {
+                id: "1".into(),
+                label: "Postgres".into(),
+                description: None,
+                selected: false,
+            },
+            QuestionOption {
+                id: "2".into(),
+                label: "SQLite".into(),
+                description: None,
+                selected: false,
+            },
+        ],
+        multi_select: false,
+        questions: vec![
+            QuestionItem {
+                id: None,
+                header: None,
+                question: "Which DB?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Postgres".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "SQLite".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+            QuestionItem {
+                id: None,
+                header: None,
+                question: "Enable cache?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Yes".into(),
+                        description: None,
+                        selected: false,
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "No".into(),
+                        description: None,
+                        selected: false,
+                    },
+                ],
+                multi_select: false,
+                recommended: None,
+            },
+        ],
+        current_index: 0,
+        answered: Vec::new(),
+        raw_html: None,
+        created_at: "2026-12-25T10:00:00Z".into(),
+    };
+
+    // sync_to_index forward
+    assert!(pq.sync_to_index(1));
+    assert_eq!(pq.current_index, 1);
+    assert_eq!(pq.question, "Enable cache?");
+    assert_eq!(pq.answered, vec!["(answered manually)"]);
+    assert!(!pq.sync_to_index(1));
+
+    // sync_to_index backward
+    assert!(pq.sync_to_index(0));
+    assert_eq!(pq.current_index, 0);
+    assert_eq!(pq.question, "Which DB?");
+    assert!(pq.answered.is_empty());
+
+    // Enter NeedsInput and sync manual progress (must preserve last_turn_source = Keyboard)
+    store
+        .record_needs_input("mq-agent", &pq, "2026-12-25T10:00:01Z")
+        .unwrap();
+    let attention_before = store.get_agent("mq-agent").unwrap().unwrap().attention_since;
+    pq.sync_to_index(1);
+    let synced = store
+        .sync_manual_question_progress(
+            "mq-agent",
+            &pq,
+            Some("Question 2/2: Enable cache?"),
+            "2026-12-25T10:00:02Z",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.status, AgentStatus::NeedsInput);
+    assert_eq!(synced.last_turn_source, Some(TurnSource::Keyboard));
+    assert_eq!(synced.attention_since, attention_before);
+    assert_eq!(synced.pending_question.unwrap().current_index, 1);
+    assert_eq!(
+        synced.needs_from_user.as_deref(),
+        Some("Question 2/2: Enable cache?")
+    );
+
+    // Final manual answer with summary clears pending question and sets Running + last_summary.
+    let generation = store
+        .record_question_answered_with_summary(
+            "mq-agent",
+            Some("User answered manually (A1: Postgres); Agent resumed."),
+            "2026-12-25T10:00:05Z",
+        )
+        .unwrap();
+    assert!(generation.is_some());
+    let done = store.get_agent("mq-agent").unwrap().unwrap();
+    assert_eq!(done.status, AgentStatus::Running);
+    assert!(done.pending_question.is_none());
+    assert!(done.needs_from_user.is_none());
+    assert_eq!(
+        done.last_summary.as_deref(),
+        Some("User answered manually (A1: Postgres); Agent resumed.")
+    );
+}

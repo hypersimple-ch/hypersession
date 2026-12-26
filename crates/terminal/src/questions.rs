@@ -197,6 +197,40 @@ pub fn match_item_multi_options(
     Vec::new()
 }
 
+/// Checks whether `item`'s selector-marked option lines appear on screen.
+fn screen_shows_item_options(screen_text: &str, item: &QuestionItem) -> bool {
+    if item.options.len() < 2 {
+        return false;
+    }
+    let screen_lower = screen_text.to_ascii_lowercase();
+    let matching_lines = item
+        .options
+        .iter()
+        .filter(|opt| {
+            let label = opt.label.trim().to_ascii_lowercase();
+            if label.is_empty() {
+                return false;
+            }
+            screen_lower.lines().any(|line| {
+                let trimmed = line.trim_start();
+                let has_selector = trimmed.starts_with('>')
+                    || trimmed.starts_with('›')
+                    || trimmed.starts_with('❯')
+                    || trimmed.starts_with('●')
+                    || trimmed.starts_with("(*)")
+                    || trimmed.starts_with("[ ]")
+                    || trimmed.starts_with("[x]")
+                    || trimmed.starts_with("1.")
+                    || trimmed.starts_with("2.")
+                    || trimmed.starts_with("3.")
+                    || trimmed.starts_with("4.");
+                has_selector && trimmed.contains(&label)
+            })
+        })
+        .count();
+    matching_lines >= 2
+}
+
 /// Checks whether the captured terminal screen text still appears to display `item`.
 pub fn screen_shows_item(screen_text: &str, item: &QuestionItem) -> bool {
     let screen_lower = screen_text.to_ascii_lowercase();
@@ -213,37 +247,74 @@ pub fn screen_shows_item(screen_text: &str, item: &QuestionItem) -> bool {
         }
     }
     // Check if multiple numbered option labels remain rendered together on screen.
-    if item.options.len() >= 2 {
-        let matching_lines = item
-            .options
-            .iter()
-            .filter(|opt| {
-                let label = opt.label.trim().to_ascii_lowercase();
-                if label.is_empty() {
-                    return false;
-                }
-                screen_lower.lines().any(|line| {
-                    let trimmed = line.trim_start();
-                    let has_selector = trimmed.starts_with('>')
-                        || trimmed.starts_with('›')
-                        || trimmed.starts_with('❯')
-                        || trimmed.starts_with('●')
-                        || trimmed.starts_with("(*)")
-                        || trimmed.starts_with("[ ]")
-                        || trimmed.starts_with("[x]")
-                        || trimmed.starts_with("1.")
-                        || trimmed.starts_with("2.")
-                        || trimmed.starts_with("3.")
-                        || trimmed.starts_with("4.");
-                    has_selector && trimmed.contains(&label)
-                })
-            })
-            .count();
-        if matching_lines >= 2 {
-            return true;
+    screen_shows_item_options(screen_text, item)
+}
+
+/// Observed state of a `PendingQuestion` on the Agent's terminal screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenQuestionState {
+    /// The terminal is currently displaying question item at 0-based index `usize`.
+    ShowingItem(usize),
+    /// The terminal is displaying the final multi-question Review / Submit screen.
+    ShowingSubmitConfirmation,
+    /// None of the question items or submit confirmation screen are visible.
+    Dismissed,
+}
+
+/// Detects which question item (or submit confirmation, or dismissed state) is currently
+/// rendered on the Agent's terminal screen. Prefers active selector-marked options over
+/// plain question text so scrollback lines from earlier questions do not shadow the active item.
+pub fn detect_screen_question_state(
+    screen_text: &str,
+    question: &PendingQuestion,
+) -> ScreenQuestionState {
+    if question.is_multi_question() && screen_shows_submit_confirmation(screen_text) {
+        return ScreenQuestionState::ShowingSubmitConfirmation;
+    }
+    let items = question.effective_questions();
+    // Pass 1: selector-marked options from current_index onward (latest match wins).
+    for idx in (question.current_index..items.len()).rev() {
+        if screen_shows_item_options(screen_text, &items[idx]) {
+            return ScreenQuestionState::ShowingItem(idx);
         }
     }
-    false
+    // Pass 2: full question text / prefix / options from current_index onward.
+    for idx in (question.current_index..items.len()).rev() {
+        if screen_shows_item(screen_text, &items[idx]) {
+            return ScreenQuestionState::ShowingItem(idx);
+        }
+    }
+    // Pass 3: check earlier items in case the user navigated backward manually.
+    for idx in (0..question.current_index).rev() {
+        let item = &items[idx];
+        let matched = if !item.options.is_empty() {
+            screen_shows_item_options(screen_text, item)
+        } else {
+            screen_shows_item(screen_text, item)
+        };
+        if matched {
+            return ScreenQuestionState::ShowingItem(idx);
+        }
+    }
+    ScreenQuestionState::Dismissed
+}
+
+/// Captures the Agent's Kitty screen and detects the current `PendingQuestion` state.
+/// Returns `None` if Kitty target info is missing, screen capture fails, or the screen is blank.
+pub async fn inspect_agent_question_screen(
+    transport: &dyn TerminalTransport,
+    target: AgentTarget<'_>,
+    question: &PendingQuestion,
+) -> Option<ScreenQuestionState> {
+    let (sock, wid) = target.require_kitty().ok()?;
+    let screen = transport
+        .get_text(sock, wid, QUESTION_SCREEN_LINES)
+        .await
+        .ok()?;
+    if screen.trim().is_empty() {
+        return None;
+    }
+    Some(detect_screen_question_state(&screen, question))
 }
 
 /// Checks whether the captured terminal screen text still appears to display the

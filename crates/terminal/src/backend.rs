@@ -15,8 +15,8 @@ use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
 use crate::questions::{
-    AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput,
-    answer_agent_questions_with_delay,
+    AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput, ScreenQuestionState,
+    answer_agent_questions_with_delay, inspect_agent_question_screen,
 };
 use crate::run_agent::consume_clean_exit_marker;
 use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
@@ -221,6 +221,16 @@ pub trait AgentBackend: Send + Sync {
     /// Optional check for whether the Agent's UI surface currently has user focus
     /// (used for ADR-0003 silent keyboard-completion routing).
     async fn is_agent_focused(&self, agent: &Agent) -> Option<bool>;
+
+    /// Optional inspection of the Agent's live terminal screen to detect whether a
+    /// `PendingQuestion` has been manually advanced, is at submit confirmation, or dismissed.
+    async fn inspect_pending_question_screen(
+        &self,
+        _agent: &Agent,
+        _question: &PendingQuestion,
+    ) -> Option<ScreenQuestionState> {
+        None
+    }
 }
 
 fn agent_target(agent: &Agent) -> AgentTarget<'_> {
@@ -760,6 +770,15 @@ impl AgentBackend for KittyAgentBackend {
             self.question_settle_delay,
         )
         .await
+    }
+
+    async fn inspect_pending_question_screen(
+        &self,
+        agent: &Agent,
+        question: &PendingQuestion,
+    ) -> Option<ScreenQuestionState> {
+        let target = agent_target(agent);
+        inspect_agent_question_screen(self.transport.as_ref(), target, question).await
     }
 
     async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {

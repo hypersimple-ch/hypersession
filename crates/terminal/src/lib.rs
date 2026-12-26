@@ -66,10 +66,10 @@ pub use kitty::{
 };
 pub use proc::{is_pid_alive_with_start_time, parse_proc_stat};
 pub use questions::{
-    AnswerDeliveryMethod, AnswerQuestionResult, QuestionAnswerInput,
+    AnswerDeliveryMethod, AnswerQuestionResult, QuestionAnswerInput, ScreenQuestionState,
     answer_agent_question_with_cli, answer_agent_questions_with_delay, answer_agy_question,
-    answer_omp_question, is_other_option, match_item_multi_options, match_item_option,
-    match_question_option,
+    answer_omp_question, detect_screen_question_state, inspect_agent_question_screen,
+    is_other_option, match_item_multi_options, match_item_option, match_question_option,
 };
 pub use run_agent::{
     RunAgentEnv, clean_exit_marker_path, consume_clean_exit_marker, run_agent,

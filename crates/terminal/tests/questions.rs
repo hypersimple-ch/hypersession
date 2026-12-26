@@ -577,3 +577,52 @@ async fn batch_answering_confirms_submit_review_screen_and_falls_back_with_all_a
     assert!(texts[0].2.contains("2. Which features?: Auth, Metrics"));
     assert!(texts[0].2.contains("3. Deploy now?: Yes"));
 }
+
+#[test]
+fn detect_screen_question_state_tracks_manual_navigation_submit_and_dismissed() {
+    use hypersession_terminal::{ScreenQuestionState, detect_screen_question_state};
+
+    let q = sample_multi_question();
+
+    // Q1 text visible in scrollback above Q2, but Q2 has active selector-marked options.
+    let screen_q2 = "\
+Which DB? Postgres
+Which features?
+> [ ] Auth
+  [ ] Metrics
+  [ ] Logging";
+    assert_eq!(
+        detect_screen_question_state(screen_q2, &q),
+        ScreenQuestionState::ShowingItem(1)
+    );
+
+    // Review / Submit confirmation screen.
+    let screen_submit = "\
+Review your answers:
+1. Which DB?: Postgres
+2. Which features?: Auth
+> Submit answers";
+    assert_eq!(
+        detect_screen_question_state(screen_submit, &q),
+        ScreenQuestionState::ShowingSubmitConfirmation
+    );
+
+    // Backward navigation from Q2 to Q1.
+    let mut q_at_2 = sample_multi_question();
+    assert!(q_at_2.advance("Postgres".into()));
+    let screen_q1 = "\
+Which DB?
+> 1. Postgres
+  2. SQLite";
+    assert_eq!(
+        detect_screen_question_state(screen_q1, &q_at_2),
+        ScreenQuestionState::ShowingItem(0)
+    );
+
+    // Dismissed / normal agent output.
+    let screen_dismissed = "Running cargo test...\nAll tests passed.";
+    assert_eq!(
+        detect_screen_question_state(screen_dismissed, &q),
+        ScreenQuestionState::Dismissed
+    );
+}
