@@ -3,7 +3,12 @@ use hypersession_core::config::{
     MAX_GEMINI_VAD_SILENCE_DURATION_MS, MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
     MIN_VOICE_SPEED, parse_custom_vocabulary, parse_project_roots, parse_shortcut,
 };
-use hypersession_core::{AppConfig, AgentCli};
+pub use hypersession_core::{
+    ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS, GEMINI_API_BASE_URL_OPTIONS,
+    GEMINI_LIVE_MODEL_FALLBACK_OPTIONS, OPENAI_REALTIME_MODEL_FALLBACK_OPTIONS, OptionChoice,
+    SettingsOptionCatalog,
+};
+use hypersession_core::{AgentCli, AppConfig, VoiceProvider};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -13,12 +18,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 /// Preset step increment used when adjusting `voice_speed` with arrows or `+/-`.
 pub const VOICE_SPEED_STEP: f32 = 0.05;
 
-/// A selectable option presented in inline cycling and the option picker modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OptionChoice {
-    pub value: &'static str,
-    pub label: &'static str,
-}
+/// Larger step increment used when adjusting `voice_speed` with `Shift+Left`/`Shift+Right`.
+pub const VOICE_SPEED_LARGE_STEP: f32 = 0.25;
+
+/// Number of items skipped by `Shift+Left`/`Shift+Right` and `PageUp`/`PageDown`.
+const OPTION_JUMP_STEP: isize = 10;
 
 /// Active state for the visual option picker modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,535 +31,191 @@ pub struct OptionPickerState {
     pub selected: usize,
 }
 
+pub const DEFAULT_AGENT_CLI_OPTIONS: &[OptionChoice] = &[
+    OptionChoice::static_choice("omp", "omp"),
+    OptionChoice::static_choice("agy", "agy"),
+];
+
+pub const VOICE_PROVIDER_OPTIONS: &[OptionChoice] = &[
+    OptionChoice::static_choice("elevenlabs", "elevenlabs"),
+    OptionChoice::static_choice("openai", "openai"),
+    OptionChoice::static_choice("gemini", "gemini"),
+];
+
 pub const DEFAULT_AGENT_MODEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "",
-        label: "(auto / CLI default)",
-    },
-    OptionChoice {
-        value: "gemini-pro-orchestrator-neon",
-        label: "gemini-pro-orchestrator-neon",
-    },
-    OptionChoice {
-        value: "gemini-pro-orchestrator",
-        label: "gemini-pro-orchestrator",
-    },
-    OptionChoice {
-        value: "gemini-4-neon-high",
-        label: "gemini-4-neon-high",
-    },
-    OptionChoice {
-        value: "gemini-4-neon-medium",
-        label: "gemini-4-neon-medium",
-    },
-    OptionChoice {
-        value: "gemini-helium-medium",
-        label: "gemini-helium-medium",
-    },
-    OptionChoice {
-        value: "gemini-4-carbon-high",
-        label: "gemini-4-carbon-high",
-    },
-    OptionChoice {
-        value: "anthropic/claude-sonnet-5-5",
-        label: "anthropic/claude-sonnet-5-5",
-    },
-    OptionChoice {
-        value: "anthropic/claude-opus-5-5",
-        label: "anthropic/claude-opus-5-5",
-    },
+    OptionChoice::static_choice("", "(auto / CLI default)"),
+    OptionChoice::static_choice(
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-neon",
+    ),
+    OptionChoice::static_choice("gemini-pro-orchestrator", "gemini-pro-orchestrator"),
+    OptionChoice::static_choice("gemini-4-neon-high", "gemini-4-neon-high"),
+    OptionChoice::static_choice("gemini-4-neon-medium", "gemini-4-neon-medium"),
+    OptionChoice::static_choice("gemini-helium-medium", "gemini-helium-medium"),
+    OptionChoice::static_choice("gemini-4-carbon-high", "gemini-4-carbon-high"),
+    OptionChoice::static_choice(
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-sonnet-5-5",
+    ),
+    OptionChoice::static_choice("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"),
 ];
 
 pub const TUI_FOCUS_SHORTCUT_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "super+section",
-        label: "super+section (Super+§)",
-    },
-    OptionChoice {
-        value: "super+home",
-        label: "super+home",
-    },
-    OptionChoice {
-        value: "alt+h",
-        label: "alt+h",
-    },
-    OptionChoice {
-        value: "ctrl+shift+h",
-        label: "ctrl+shift+h",
-    },
-    OptionChoice {
-        value: "home",
-        label: "home",
-    },
+    OptionChoice::static_choice("super+section", "super+section (Super+§)"),
+    OptionChoice::static_choice("super+home", "super+home"),
+    OptionChoice::static_choice("alt+h", "alt+h"),
+    OptionChoice::static_choice("ctrl+shift+h", "ctrl+shift+h"),
+    OptionChoice::static_choice("home", "home"),
 ];
 
 pub const VOICE_SPEED_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "0.75",
-        label: "0.75x",
-    },
-    OptionChoice {
-        value: "0.85",
-        label: "0.85x",
-    },
-    OptionChoice {
-        value: "0.9",
-        label: "0.90x",
-    },
-    OptionChoice {
-        value: "0.95",
-        label: "0.95x",
-    },
-    OptionChoice {
-        value: "1",
-        label: "1.00x",
-    },
-    OptionChoice {
-        value: "1.05",
-        label: "1.05x",
-    },
-    OptionChoice {
-        value: "1.1",
-        label: "1.10x",
-    },
-    OptionChoice {
-        value: "1.15",
-        label: "1.15x (default)",
-    },
-    OptionChoice {
-        value: "1.2",
-        label: "1.20x",
-    },
-    OptionChoice {
-        value: "1.25",
-        label: "1.25x",
-    },
-    OptionChoice {
-        value: "1.35",
-        label: "1.35x",
-    },
-    OptionChoice {
-        value: "1.5",
-        label: "1.50x",
-    },
+    OptionChoice::static_choice("0.75", "0.75x"),
+    OptionChoice::static_choice("0.85", "0.85x"),
+    OptionChoice::static_choice("0.9", "0.90x"),
+    OptionChoice::static_choice("0.95", "0.95x"),
+    OptionChoice::static_choice("1", "1.00x"),
+    OptionChoice::static_choice("1.05", "1.05x"),
+    OptionChoice::static_choice("1.1", "1.10x"),
+    OptionChoice::static_choice("1.15", "1.15x (default)"),
+    OptionChoice::static_choice("1.2", "1.20x"),
+    OptionChoice::static_choice("1.25", "1.25x"),
+    OptionChoice::static_choice("1.35", "1.35x"),
+    OptionChoice::static_choice("1.5", "1.50x"),
 ];
 
 pub const VOICE_IDLE_SLEEP_MS_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "0",
-        label: "0 (disabled)",
-    },
-    OptionChoice {
-        value: "5000",
-        label: "5000 (5s)",
-    },
-    OptionChoice {
-        value: "10000",
-        label: "10000 (10s)",
-    },
-    OptionChoice {
-        value: "15000",
-        label: "15000 (15s, default)",
-    },
-    OptionChoice {
-        value: "30000",
-        label: "30000 (30s)",
-    },
-    OptionChoice {
-        value: "60000",
-        label: "60000 (1m)",
-    },
-    OptionChoice {
-        value: "120000",
-        label: "120000 (2m)",
-    },
-    OptionChoice {
-        value: "300000",
-        label: "300000 (5m)",
-    },
+    OptionChoice::static_choice("0", "0 (disabled)"),
+    OptionChoice::static_choice("5000", "5000 (5s)"),
+    OptionChoice::static_choice("10000", "10000 (10s)"),
+    OptionChoice::static_choice("15000", "15000 (15s, default)"),
+    OptionChoice::static_choice("30000", "30000 (30s)"),
+    OptionChoice::static_choice("60000", "60000 (1m)"),
+    OptionChoice::static_choice("120000", "120000 (2m)"),
+    OptionChoice::static_choice("300000", "300000 (5m)"),
 ];
 
 pub const ELEVENLABS_REALTIME_MODEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "eleven_realtime_v1_max",
-        label: "eleven_realtime_v1_max (best tool calling)",
-    },
-    OptionChoice {
-        value: "eleven_realtime_v1_mini",
-        label: "eleven_realtime_v1_mini (faster)",
-    },
+    OptionChoice::static_choice(
+        "eleven_realtime_v1_max",
+        "eleven_realtime_v1_max (best tool calling)",
+    ),
+    OptionChoice::static_choice(
+        "eleven_realtime_v1_mini",
+        "eleven_realtime_v1_mini (faster)",
+    ),
 ];
 
-pub const ELEVENLABS_REALTIME_VOICE_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "brian",
-        label: "brian",
-    },
-    OptionChoice {
-        value: "rachel",
-        label: "rachel",
-    },
-    OptionChoice {
-        value: "aria",
-        label: "aria",
-    },
-    OptionChoice {
-        value: "sarah",
-        label: "sarah",
-    },
-    OptionChoice {
-        value: "adam",
-        label: "adam",
-    },
-    OptionChoice {
-        value: "roger",
-        label: "roger",
-    },
-    OptionChoice {
-        value: "charlie",
-        label: "charlie",
-    },
-    OptionChoice {
-        value: "george",
-        label: "george",
-    },
-    OptionChoice {
-        value: "alice",
-        label: "alice",
-    },
-    OptionChoice {
-        value: "lily",
-        label: "lily",
-    },
-    OptionChoice {
-        value: "daniel",
-        label: "daniel",
-    },
-    OptionChoice {
-        value: "jessica",
-        label: "jessica",
-    },
-];
+pub const ELEVENLABS_REALTIME_VOICE_OPTIONS: &[OptionChoice] =
+    ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS;
 
 pub const ELEVENLABS_LANGUAGE_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "",
-        label: "(auto-detect)",
-    },
-    OptionChoice {
-        value: "en",
-        label: "en (English)",
-    },
-    OptionChoice {
-        value: "fr",
-        label: "fr (French)",
-    },
-    OptionChoice {
-        value: "de",
-        label: "de (German)",
-    },
-    OptionChoice {
-        value: "es",
-        label: "es (Spanish)",
-    },
-    OptionChoice {
-        value: "it",
-        label: "it (Italian)",
-    },
-    OptionChoice {
-        value: "pt",
-        label: "pt (Portuguese)",
-    },
-    OptionChoice {
-        value: "nl",
-        label: "nl (Dutch)",
-    },
-    OptionChoice {
-        value: "ja",
-        label: "ja (Japanese)",
-    },
-    OptionChoice {
-        value: "ko",
-        label: "ko (Korean)",
-    },
-    OptionChoice {
-        value: "zh",
-        label: "zh (Chinese)",
-    },
+    OptionChoice::static_choice("", "(auto-detect)"),
+    OptionChoice::static_choice("en", "en (English)"),
+    OptionChoice::static_choice("fr", "fr (French)"),
+    OptionChoice::static_choice("de", "de (German)"),
+    OptionChoice::static_choice("es", "es (Spanish)"),
+    OptionChoice::static_choice("it", "it (Italian)"),
+    OptionChoice::static_choice("pt", "pt (Portuguese)"),
+    OptionChoice::static_choice("nl", "nl (Dutch)"),
+    OptionChoice::static_choice("ja", "ja (Japanese)"),
+    OptionChoice::static_choice("ko", "ko (Korean)"),
+    OptionChoice::static_choice("zh", "zh (Chinese)"),
 ];
 
 pub const ELEVENLABS_API_BASE_URL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "https://api.elevenlabs.io",
-        label: "https://api.elevenlabs.io (Global)",
-    },
-    OptionChoice {
-        value: "https://api.eu.residency.elevenlabs.io",
-        label: "https://api.eu.residency.elevenlabs.io (EU)",
-    },
-    OptionChoice {
-        value: "https://api.in.residency.elevenlabs.io",
-        label: "https://api.in.residency.elevenlabs.io (India)",
-    },
+    OptionChoice::static_choice(
+        "https://api.elevenlabs.io",
+        "https://api.elevenlabs.io (Global)",
+    ),
+    OptionChoice::static_choice(
+        "https://api.eu.residency.elevenlabs.io",
+        "https://api.eu.residency.elevenlabs.io (EU)",
+    ),
+    OptionChoice::static_choice(
+        "https://api.in.residency.elevenlabs.io",
+        "https://api.in.residency.elevenlabs.io (India)",
+    ),
 ];
 
-pub const OPENAI_REALTIME_MODEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "gpt-realtime",
-        label: "gpt-realtime (default)",
-    },
-    OptionChoice {
-        value: "gpt-realtime-mini",
-        label: "gpt-realtime-mini",
-    },
-    OptionChoice {
-        value: "gpt-4o-realtime-preview",
-        label: "gpt-4o-realtime-preview",
-    },
-    OptionChoice {
-        value: "gpt-4o-mini-realtime-preview",
-        label: "gpt-4o-mini-realtime-preview",
-    },
-];
+pub const OPENAI_REALTIME_MODEL_OPTIONS: &[OptionChoice] = OPENAI_REALTIME_MODEL_FALLBACK_OPTIONS;
 
 pub const OPENAI_REALTIME_VOICE_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "marin",
-        label: "marin",
-    },
-    OptionChoice {
-        value: "cedar",
-        label: "cedar",
-    },
-    OptionChoice {
-        value: "alloy",
-        label: "alloy",
-    },
-    OptionChoice {
-        value: "ash",
-        label: "ash",
-    },
-    OptionChoice {
-        value: "ballad",
-        label: "ballad",
-    },
-    OptionChoice {
-        value: "coral",
-        label: "coral",
-    },
-    OptionChoice {
-        value: "echo",
-        label: "echo",
-    },
-    OptionChoice {
-        value: "sage",
-        label: "sage",
-    },
-    OptionChoice {
-        value: "shimmer",
-        label: "shimmer",
-    },
-    OptionChoice {
-        value: "verse",
-        label: "verse",
-    },
+    OptionChoice::static_choice("marin", "marin"),
+    OptionChoice::static_choice("cedar", "cedar"),
+    OptionChoice::static_choice("alloy", "alloy"),
+    OptionChoice::static_choice("ash", "ash"),
+    OptionChoice::static_choice("ballad", "ballad"),
+    OptionChoice::static_choice("coral", "coral"),
+    OptionChoice::static_choice("echo", "echo"),
+    OptionChoice::static_choice("sage", "sage"),
+    OptionChoice::static_choice("shimmer", "shimmer"),
+    OptionChoice::static_choice("verse", "verse"),
 ];
 
-pub const GEMINI_LIVE_MODEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "gemini-live-1",
-        label: "gemini-live-1 (default)",
-    },
-    OptionChoice {
-        value: "gemini-2.5-flash-native-audio-preview-12-2025",
-        label: "gemini-2.5-flash-native-audio-preview-12-2025",
-    },
-    OptionChoice {
-        value: "gemini-2.5-flash-preview-native-audio-dialog",
-        label: "gemini-2.5-flash-preview-native-audio-dialog",
-    },
-    OptionChoice {
-        value: "gemini-2.0-flash-live-001",
-        label: "gemini-2.0-flash-live-001",
-    },
-];
+pub const GEMINI_LIVE_MODEL_OPTIONS: &[OptionChoice] = GEMINI_LIVE_MODEL_FALLBACK_OPTIONS;
 
 pub const GEMINI_LIVE_VOICE_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "Kore",
-        label: "Kore",
-    },
-    OptionChoice {
-        value: "Puck",
-        label: "Puck",
-    },
-    OptionChoice {
-        value: "Charon",
-        label: "Charon",
-    },
-    OptionChoice {
-        value: "Fenrir",
-        label: "Fenrir",
-    },
-    OptionChoice {
-        value: "Aoede",
-        label: "Aoede",
-    },
-    OptionChoice {
-        value: "Leda",
-        label: "Leda",
-    },
-    OptionChoice {
-        value: "Orus",
-        label: "Orus",
-    },
-    OptionChoice {
-        value: "Zephyr",
-        label: "Zephyr",
-    },
+    OptionChoice::static_choice("Kore", "Kore"),
+    OptionChoice::static_choice("Puck", "Puck"),
+    OptionChoice::static_choice("Charon", "Charon"),
+    OptionChoice::static_choice("Fenrir", "Fenrir"),
+    OptionChoice::static_choice("Aoede", "Aoede"),
+    OptionChoice::static_choice("Leda", "Leda"),
+    OptionChoice::static_choice("Orus", "Orus"),
+    OptionChoice::static_choice("Zephyr", "Zephyr"),
 ];
 
 pub const GEMINI_LANGUAGE_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "",
-        label: "(auto-detect)",
-    },
-    OptionChoice {
-        value: "en-US",
-        label: "en-US (English US)",
-    },
-    OptionChoice {
-        value: "en-GB",
-        label: "en-GB (English UK)",
-    },
-    OptionChoice {
-        value: "fr-FR",
-        label: "fr-FR (French)",
-    },
-    OptionChoice {
-        value: "de-DE",
-        label: "de-DE (German)",
-    },
-    OptionChoice {
-        value: "es-ES",
-        label: "es-ES (Spanish)",
-    },
-    OptionChoice {
-        value: "it-IT",
-        label: "it-IT (Italian)",
-    },
-    OptionChoice {
-        value: "pt-BR",
-        label: "pt-BR (Portuguese BR)",
-    },
-    OptionChoice {
-        value: "ja-JP",
-        label: "ja-JP (Japanese)",
-    },
-    OptionChoice {
-        value: "ko-KR",
-        label: "ko-KR (Korean)",
-    },
-    OptionChoice {
-        value: "zh-CN",
-        label: "zh-CN (Chinese)",
-    },
+    OptionChoice::static_choice("", "(auto-detect)"),
+    OptionChoice::static_choice("en-US", "en-US (English US)"),
+    OptionChoice::static_choice("en-GB", "en-GB (English UK)"),
+    OptionChoice::static_choice("fr-FR", "fr-FR (French)"),
+    OptionChoice::static_choice("de-DE", "de-DE (German)"),
+    OptionChoice::static_choice("es-ES", "es-ES (Spanish)"),
+    OptionChoice::static_choice("it-IT", "it-IT (Italian)"),
+    OptionChoice::static_choice("pt-BR", "pt-BR (Portuguese BR)"),
+    OptionChoice::static_choice("ja-JP", "ja-JP (Japanese)"),
+    OptionChoice::static_choice("ko-KR", "ko-KR (Korean)"),
+    OptionChoice::static_choice("zh-CN", "zh-CN (Chinese)"),
 ];
 
 pub const GEMINI_THINKING_LEVEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "",
-        label: "(unset / off)",
-    },
-    OptionChoice {
-        value: "minimal",
-        label: "minimal",
-    },
-    OptionChoice {
-        value: "low",
-        label: "low (default)",
-    },
-    OptionChoice {
-        value: "medium",
-        label: "medium",
-    },
-    OptionChoice {
-        value: "high",
-        label: "high",
-    },
+    OptionChoice::static_choice("", "(unset / off)"),
+    OptionChoice::static_choice("minimal", "minimal"),
+    OptionChoice::static_choice("low", "low (default)"),
+    OptionChoice::static_choice("medium", "medium"),
+    OptionChoice::static_choice("high", "high"),
 ];
 
 pub const GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "500",
-        label: "500 (0.5s)",
-    },
-    OptionChoice {
-        value: "700",
-        label: "700 (0.7s)",
-    },
-    OptionChoice {
-        value: "1000",
-        label: "1000 (1.0s, default)",
-    },
-    OptionChoice {
-        value: "1200",
-        label: "1200 (1.2s)",
-    },
-    OptionChoice {
-        value: "1500",
-        label: "1500 (1.5s)",
-    },
-    OptionChoice {
-        value: "1800",
-        label: "1800 (1.8s)",
-    },
-    OptionChoice {
-        value: "2500",
-        label: "2500 (2.5s)",
-    },
+    OptionChoice::static_choice("500", "500 (0.5s)"),
+    OptionChoice::static_choice("700", "700 (0.7s)"),
+    OptionChoice::static_choice("1000", "1000 (1.0s, default)"),
+    OptionChoice::static_choice("1200", "1200 (1.2s)"),
+    OptionChoice::static_choice("1500", "1500 (1.5s)"),
+    OptionChoice::static_choice("1800", "1800 (1.8s)"),
+    OptionChoice::static_choice("2500", "2500 (2.5s)"),
 ];
 
 pub const SUMMARIZER_API_URL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        label: "Gemini (OpenAI-compat)",
-    },
-    OptionChoice {
-        value: "https://api.openai.com/v1/chat/completions",
-        label: "OpenAI",
-    },
-    OptionChoice {
-        value: "http://localhost:11434/v1/chat/completions",
-        label: "Ollama (local)",
-    },
+    OptionChoice::static_choice(
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "Gemini (OpenAI-compat)",
+    ),
+    OptionChoice::static_choice("https://api.openai.com/v1/chat/completions", "OpenAI"),
+    OptionChoice::static_choice(
+        "http://localhost:11434/v1/chat/completions",
+        "Ollama (local)",
+    ),
 ];
 
 pub const SUMMARIZER_MODEL_OPTIONS: &[OptionChoice] = &[
-    OptionChoice {
-        value: "gemini-3.5-flash-lite",
-        label: "gemini-3.5-flash-lite (default)",
-    },
-    OptionChoice {
-        value: "gemini-2.5-flash-lite",
-        label: "gemini-2.5-flash-lite",
-    },
-    OptionChoice {
-        value: "gemini-2.5-flash",
-        label: "gemini-2.5-flash",
-    },
-    OptionChoice {
-        value: "gpt-4.1-mini",
-        label: "gpt-4.1-mini",
-    },
-    OptionChoice {
-        value: "gpt-4.1-nano",
-        label: "gpt-4.1-nano",
-    },
-    OptionChoice {
-        value: "gpt-4o-mini",
-        label: "gpt-4o-mini",
-    },
+    OptionChoice::static_choice("gemini-3.5-flash-lite", "gemini-3.5-flash-lite (default)"),
+    OptionChoice::static_choice("gemini-2.5-flash-lite", "gemini-2.5-flash-lite"),
+    OptionChoice::static_choice("gemini-2.5-flash", "gemini-2.5-flash"),
+    OptionChoice::static_choice("gpt-4.1-mini", "gpt-4.1-mini"),
+    OptionChoice::static_choice("gpt-4.1-nano", "gpt-4.1-nano"),
+    OptionChoice::static_choice("gpt-4o-mini", "gpt-4o-mini"),
 ];
 
 /// Preset values cycled with `Left`/`Right` on `SettingsField::DefaultAgentModel`.
@@ -728,6 +388,13 @@ impl SettingsField {
         matches!(self, Self::DefaultAgentCli | Self::VoiceProvider)
     }
 
+    pub fn is_strict_option(self) -> bool {
+        matches!(
+            self,
+            Self::DefaultAgentCli | Self::VoiceProvider | Self::GeminiThinkingLevel
+        )
+    }
+
     pub fn is_list(self) -> bool {
         matches!(self, Self::GeminiCustomVocabulary)
     }
@@ -749,13 +416,13 @@ impl SettingsField {
             Self::GeminiLanguage => Some(GEMINI_LANGUAGE_OPTIONS),
             Self::GeminiThinkingLevel => Some(GEMINI_THINKING_LEVEL_OPTIONS),
             Self::GeminiVadSilenceDurationMs => Some(GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS),
+            Self::GeminiApiBaseUrl => Some(GEMINI_API_BASE_URL_OPTIONS),
             Self::SummarizerApiUrl => Some(SUMMARIZER_API_URL_OPTIONS),
             Self::SummarizerModel => Some(SUMMARIZER_MODEL_OPTIONS),
             Self::DefaultAgentCli
             | Self::VoiceProvider
             | Self::GeminiCustomVocabulary
             | Self::ProjectRoots
-            | Self::GeminiApiBaseUrl
             | Self::ElevenlabsApiKey
             | Self::OpenaiApiKey
             | Self::GeminiApiKey
@@ -912,6 +579,9 @@ pub struct SettingsState {
     pub editing: Option<String>,
     pub vocab_editor: Option<VocabEditorState>,
     pub option_picker: Option<OptionPickerState>,
+    pub catalog: SettingsOptionCatalog,
+    pub discovering: bool,
+    pub discovery_generation: u64,
     pub scroll_offset: usize,
     pub error: Option<String>,
 }
@@ -925,14 +595,158 @@ impl SettingsState {
             editing: None,
             vocab_editor: None,
             option_picker: None,
+            catalog: SettingsOptionCatalog::default(),
+            discovering: false,
+            discovery_generation: 0,
             scroll_offset: 0,
             error: None,
         }
     }
 
+    pub fn visible_fields(&self) -> Vec<SettingsField> {
+        let mut fields = vec![
+            SettingsField::DefaultAgentCli,
+            SettingsField::DefaultAgentModel,
+            SettingsField::TuiFocusShortcut,
+            SettingsField::ProjectRoots,
+            SettingsField::VoiceProvider,
+            SettingsField::VoiceSpeed,
+            SettingsField::VoiceIdleSleepMs,
+        ];
+        match self.config.voice_provider {
+            VoiceProvider::Elevenlabs => fields.extend_from_slice(&[
+                SettingsField::ElevenlabsRealtimeModel,
+                SettingsField::ElevenlabsRealtimeVoice,
+                SettingsField::ElevenlabsLanguage,
+                SettingsField::ElevenlabsApiBaseUrl,
+            ]),
+            VoiceProvider::Openai => fields.extend_from_slice(&[
+                SettingsField::OpenaiRealtimeModel,
+                SettingsField::OpenaiRealtimeVoice,
+            ]),
+            VoiceProvider::Gemini => fields.extend_from_slice(&[
+                SettingsField::GeminiLiveModel,
+                SettingsField::GeminiLiveVoice,
+                SettingsField::GeminiLanguage,
+                SettingsField::GeminiThinkingLevel,
+                SettingsField::GeminiVadSilenceDurationMs,
+                SettingsField::GeminiCustomVocabulary,
+                SettingsField::GeminiApiBaseUrl,
+            ]),
+        }
+        fields.extend_from_slice(&[
+            SettingsField::SummarizerApiUrl,
+            SettingsField::SummarizerModel,
+            SettingsField::ElevenlabsApiKey,
+            SettingsField::OpenaiApiKey,
+            SettingsField::GeminiApiKey,
+            SettingsField::SummarizerApiKey,
+        ]);
+        fields
+    }
+
     pub fn selected_field(&self) -> SettingsField {
-        let idx = self.selected_index.min(SettingsField::ALL.len() - 1);
-        SettingsField::ALL[idx]
+        let visible = self.visible_fields();
+        let idx = self.selected_index.min(visible.len().saturating_sub(1));
+        visible[idx]
+    }
+
+    pub fn begin_discovery(&mut self) -> u64 {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        self.discovering = true;
+        self.discovery_generation
+    }
+
+    pub fn apply_discovered_catalog(
+        &mut self,
+        generation: u64,
+        catalog: SettingsOptionCatalog,
+    ) -> bool {
+        if generation != self.discovery_generation {
+            return false;
+        }
+        self.catalog = catalog;
+        self.discovering = false;
+        if let Some(field) = self.option_picker.as_ref().map(|p| p.field) {
+            let max_idx = self
+                .options_for(field)
+                .map(|opts| {
+                    if field.is_strict_option() {
+                        opts.len().saturating_sub(1)
+                    } else {
+                        opts.len()
+                    }
+                })
+                .unwrap_or(0);
+            if let Some(picker) = self.option_picker.as_mut()
+                && picker.selected > max_idx
+            {
+                picker.selected = max_idx;
+            }
+        }
+        true
+    }
+
+    pub fn finish_discovery_error(&mut self, generation: u64) {
+        if generation == self.discovery_generation {
+            self.discovering = false;
+        }
+    }
+
+    pub fn options_for(&self, field: SettingsField) -> Option<Vec<OptionChoice>> {
+        match field {
+            SettingsField::DefaultAgentCli => Some(DEFAULT_AGENT_CLI_OPTIONS.to_vec()),
+            SettingsField::VoiceProvider => Some(VOICE_PROVIDER_OPTIONS.to_vec()),
+            SettingsField::DefaultAgentModel => Some(
+                self.catalog
+                    .agent_models_for(self.config.default_agent_cli)
+                    .to_vec(),
+            ),
+            SettingsField::TuiFocusShortcut => Some(TUI_FOCUS_SHORTCUT_OPTIONS.to_vec()),
+            SettingsField::VoiceSpeed => Some(VOICE_SPEED_OPTIONS.to_vec()),
+            SettingsField::VoiceIdleSleepMs => Some(VOICE_IDLE_SLEEP_MS_OPTIONS.to_vec()),
+            SettingsField::ElevenlabsRealtimeModel => {
+                Some(ELEVENLABS_REALTIME_MODEL_OPTIONS.to_vec())
+            }
+            SettingsField::ElevenlabsRealtimeVoice => Some(self.catalog.elevenlabs_voices.clone()),
+            SettingsField::ElevenlabsLanguage => Some(ELEVENLABS_LANGUAGE_OPTIONS.to_vec()),
+            SettingsField::ElevenlabsApiBaseUrl => Some(ELEVENLABS_API_BASE_URL_OPTIONS.to_vec()),
+            SettingsField::OpenaiRealtimeModel => Some(self.catalog.openai_realtime_models.clone()),
+            SettingsField::OpenaiRealtimeVoice => Some(OPENAI_REALTIME_VOICE_OPTIONS.to_vec()),
+            SettingsField::GeminiLiveModel => Some(self.catalog.gemini_live_models.clone()),
+            SettingsField::GeminiLiveVoice => Some(GEMINI_LIVE_VOICE_OPTIONS.to_vec()),
+            SettingsField::GeminiLanguage => Some(GEMINI_LANGUAGE_OPTIONS.to_vec()),
+            SettingsField::GeminiThinkingLevel => Some(GEMINI_THINKING_LEVEL_OPTIONS.to_vec()),
+            SettingsField::GeminiVadSilenceDurationMs => {
+                Some(GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS.to_vec())
+            }
+            SettingsField::GeminiApiBaseUrl => Some(GEMINI_API_BASE_URL_OPTIONS.to_vec()),
+            SettingsField::SummarizerApiUrl => Some(SUMMARIZER_API_URL_OPTIONS.to_vec()),
+            SettingsField::SummarizerModel => Some(
+                self.catalog
+                    .summarizer_models_for(&self.config.summarizer_api_url),
+            ),
+            SettingsField::GeminiCustomVocabulary
+            | SettingsField::ProjectRoots
+            | SettingsField::ElevenlabsApiKey
+            | SettingsField::OpenaiApiKey
+            | SettingsField::GeminiApiKey
+            | SettingsField::SummarizerApiKey => None,
+        }
+    }
+
+    pub fn option_position_label(&self, field: SettingsField) -> Option<String> {
+        let opts = self.options_for(field)?;
+        if opts.is_empty() {
+            return None;
+        }
+        match opts
+            .iter()
+            .position(|choice| self.matches_option(field, choice.value.as_ref()))
+        {
+            Some(idx) => Some(format!("({}/{})", idx + 1, opts.len())),
+            None => Some("(custom)".to_string()),
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -941,6 +755,12 @@ impl SettingsState {
 
     pub fn is_option_picker_open(&self) -> bool {
         self.option_picker.is_some()
+    }
+
+    pub fn is_option_picker_strict(&self) -> bool {
+        self.option_picker
+            .as_ref()
+            .is_some_and(|p| p.field.is_strict_option())
     }
 
     pub fn is_vocab_editor_open(&self) -> bool {
@@ -971,13 +791,18 @@ impl SettingsState {
     }
 
     pub fn open_option_picker(&mut self, field: SettingsField) {
-        let Some(opts) = field.options() else {
+        let Some(opts) = self.options_for(field) else {
             return;
+        };
+        let fallback = if field.is_strict_option() {
+            0
+        } else {
+            opts.len()
         };
         let selected = opts
             .iter()
-            .position(|choice| self.matches_option(field, choice.value))
-            .unwrap_or(opts.len());
+            .position(|choice| self.matches_option(field, choice.value.as_ref()))
+            .unwrap_or(fallback);
         self.error = None;
         self.option_picker = Some(OptionPickerState { field, selected });
     }
@@ -989,28 +814,31 @@ impl SettingsState {
     }
 
     pub fn move_down(&mut self) {
-        if self.selected_index + 1 < SettingsField::ALL.len() {
+        let visible_len = self.visible_fields().len();
+        if self.selected_index + 1 < visible_len {
             self.selected_index += 1;
         }
     }
 
     pub fn jump_next_section(&mut self) {
+        let visible = self.visible_fields();
         let current = self.selected_field().section();
-        let starts: Vec<usize> = section_start_indices();
+        let starts = section_start_indices(&visible);
         let current_pos = starts
             .iter()
-            .position(|&idx| SettingsField::ALL[idx].section() == current)
+            .position(|&idx| visible[idx].section() == current)
             .unwrap_or(0);
         let next_pos = (current_pos + 1) % starts.len();
         self.selected_index = starts[next_pos];
     }
 
     pub fn jump_prev_section(&mut self) {
+        let visible = self.visible_fields();
         let current = self.selected_field().section();
-        let starts: Vec<usize> = section_start_indices();
+        let starts = section_start_indices(&visible);
         let current_pos = starts
             .iter()
-            .position(|&idx| SettingsField::ALL[idx].section() == current)
+            .position(|&idx| visible[idx].section() == current)
             .unwrap_or(0);
         let prev_pos = (current_pos + starts.len() - 1) % starts.len();
         self.selected_index = starts[prev_pos];
@@ -1099,6 +927,10 @@ impl SettingsState {
                 } else {
                     self.config.voice_provider = self.config.voice_provider.other().other();
                 }
+                let max_idx = self.visible_fields().len().saturating_sub(1);
+                if self.selected_index > max_idx {
+                    self.selected_index = max_idx;
+                }
             }
             _ => {}
         }
@@ -1113,30 +945,39 @@ impl SettingsState {
         self.config.voice_speed = (next * 100.0).round() / 100.0;
     }
 
-    pub fn cycle_option_preset(&mut self, field: SettingsField, forward: bool) {
-        let Some(opts) = field.options() else {
+    pub fn cycle_option_by(&mut self, field: SettingsField, delta: isize) {
+        let Some(opts) = self.options_for(field) else {
             return;
         };
         let len = opts.len();
         if len == 0 {
             return;
         }
+        let len_i = len as isize;
         let next_idx = match opts
             .iter()
-            .position(|choice| self.matches_option(field, choice.value))
+            .position(|choice| self.matches_option(field, choice.value.as_ref()))
         {
-            Some(idx) if forward => (idx + 1) % len,
-            Some(idx) => (idx + len - 1) % len,
-            None if forward => {
-                if len > 1 && opts[0].value.is_empty() {
+            Some(idx) => (idx as isize + delta).rem_euclid(len_i) as usize,
+            None if delta >= 0 => {
+                let start = if len > 1 && opts[0].value.is_empty() {
                     1
                 } else {
                     0
+                };
+                if delta <= 1 {
+                    start
+                } else {
+                    (start as isize + delta - 1).rem_euclid(len_i) as usize
                 }
             }
-            None => len - 1,
+            None => (len_i + delta).rem_euclid(len_i) as usize,
         };
-        let _ = self.apply_field_value(field, opts[next_idx].value);
+        let _ = self.apply_field_value(field, opts[next_idx].value.as_ref());
+    }
+
+    pub fn cycle_option_preset(&mut self, field: SettingsField, forward: bool) {
+        self.cycle_option_by(field, if forward { 1 } else { -1 });
     }
 
     pub fn cycle_model_preset(&mut self, forward: bool) {
@@ -1317,13 +1158,14 @@ impl SettingsState {
 pub enum SettingsKeyOutcome {
     Continue,
     Cancel,
+    RefreshOptions,
     Save(AppConfig, String),
 }
 
-fn section_start_indices() -> Vec<usize> {
+fn section_start_indices(fields: &[SettingsField]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut prev: Option<SettingsSection> = None;
-    for (idx, &field) in SettingsField::ALL.iter().enumerate() {
+    for (idx, &field) in fields.iter().enumerate() {
         let section = field.section();
         if prev != Some(section) {
             starts.push(idx);
@@ -1334,10 +1176,15 @@ fn section_start_indices() -> Vec<usize> {
 }
 
 pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> SettingsKeyOutcome {
-    if let Some(picker) = state.option_picker.as_mut() {
+    if let Some(picker) = state.option_picker.clone() {
         let field = picker.field;
-        let opts = field.options().unwrap_or(&[]);
-        let custom_idx = opts.len();
+        let opts = state.options_for(field).unwrap_or_default();
+        let is_strict = field.is_strict_option();
+        let max_idx = if is_strict {
+            opts.len().saturating_sub(1)
+        } else {
+            opts.len()
+        };
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 state.option_picker = None;
@@ -1345,21 +1192,42 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 return SettingsKeyOutcome::Continue;
             }
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                if picker.selected > 0 {
-                    picker.selected -= 1;
+                if let Some(p) = state.option_picker.as_mut()
+                    && p.selected > 0
+                {
+                    p.selected -= 1;
                 }
                 return SettingsKeyOutcome::Continue;
             }
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
-                if picker.selected < custom_idx {
-                    picker.selected += 1;
+                if let Some(p) = state.option_picker.as_mut()
+                    && p.selected < max_idx
+                {
+                    p.selected += 1;
+                }
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::PageUp, _) => {
+                if let Some(p) = state.option_picker.as_mut() {
+                    p.selected = p.selected.saturating_sub(OPTION_JUMP_STEP as usize);
+                }
+                return SettingsKeyOutcome::Continue;
+            }
+            (KeyCode::PageDown, _) => {
+                if let Some(p) = state.option_picker.as_mut() {
+                    p.selected = p
+                        .selected
+                        .saturating_add(OPTION_JUMP_STEP as usize)
+                        .min(max_idx);
                 }
                 return SettingsKeyOutcome::Continue;
             }
             (KeyCode::Char('e'), KeyModifiers::NONE) | (KeyCode::Char('i'), KeyModifiers::NONE) => {
-                state.option_picker = None;
-                state.error = None;
-                state.editing = Some(state.field_raw_value(field));
+                if !is_strict {
+                    state.option_picker = None;
+                    state.error = None;
+                    state.editing = Some(state.field_raw_value(field));
+                }
                 return SettingsKeyOutcome::Continue;
             }
             (KeyCode::Enter, KeyModifiers::NONE) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
@@ -1367,10 +1235,10 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 state.option_picker = None;
                 state.error = None;
                 if let Some(choice) = opts.get(selected) {
-                    if let Err(err) = state.apply_field_value(field, choice.value) {
+                    if let Err(err) = state.apply_field_value(field, choice.value.as_ref()) {
                         state.error = Some(err);
                     }
-                } else {
+                } else if !is_strict {
                     state.editing = Some(state.field_raw_value(field));
                 }
                 return SettingsKeyOutcome::Continue;
@@ -1380,7 +1248,7 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 state.option_picker = None;
                 state.error = None;
                 if let Some(choice) = opts.get(selected)
-                    && let Err(err) = state.apply_field_value(field, choice.value)
+                    && let Err(err) = state.apply_field_value(field, choice.value.as_ref())
                 {
                     state.error = Some(err);
                     return SettingsKeyOutcome::Continue;
@@ -1566,6 +1434,32 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
             state.jump_prev_section();
             SettingsKeyOutcome::Continue
         }
+        (KeyCode::Left, KeyModifiers::SHIFT)
+        | (KeyCode::Right, KeyModifiers::SHIFT)
+        | (KeyCode::Char('H'), _)
+        | (KeyCode::Char('L'), _) => {
+            let field = state.selected_field();
+            let forward = matches!(key.code, KeyCode::Right | KeyCode::Char('L'));
+            state.error = None;
+            if field.is_enum() {
+                state.cycle_enum(field, forward);
+            } else if field == SettingsField::VoiceSpeed {
+                let delta = if forward {
+                    VOICE_SPEED_LARGE_STEP
+                } else {
+                    -VOICE_SPEED_LARGE_STEP
+                };
+                state.step_voice_speed(delta);
+            } else if field.has_options() {
+                let delta = if forward {
+                    OPTION_JUMP_STEP
+                } else {
+                    -OPTION_JUMP_STEP
+                };
+                state.cycle_option_by(field, delta);
+            }
+            SettingsKeyOutcome::Continue
+        }
         (KeyCode::Left, _)
         | (KeyCode::Right, _)
         | (KeyCode::Char('h'), KeyModifiers::NONE)
@@ -1586,6 +1480,10 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
                 state.cycle_option_preset(field, forward);
             }
             SettingsKeyOutcome::Continue
+        }
+        (KeyCode::Char('r'), KeyModifiers::NONE) => {
+            state.error = None;
+            SettingsKeyOutcome::RefreshOptions
         }
         (KeyCode::Char('-'), KeyModifiers::NONE) => {
             if state.selected_field() == SettingsField::VoiceSpeed {
@@ -1620,6 +1518,8 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
             state.error = None;
             if field.is_enum() {
                 state.cycle_enum(field, true);
+            } else if field.is_strict_option() {
+                state.cycle_option_preset(field, true);
             } else if field.is_list() {
                 state.open_vocab_editor();
             } else {
@@ -1635,8 +1535,10 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut current_section: Option<SettingsSection> = None;
     let mut selected_line_idx: usize = 0;
+    let visible = state.visible_fields();
+    let clamped_selected = state.selected_index.min(visible.len().saturating_sub(1));
 
-    for (idx, &field) in SettingsField::ALL.iter().enumerate() {
+    for (idx, &field) in visible.iter().enumerate() {
         let section = field.section();
         if current_section != Some(section) {
             if current_section.is_some() {
@@ -1651,7 +1553,7 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
             )));
         }
 
-        let is_selected = idx == state.selected_index;
+        let is_selected = idx == clamped_selected;
         let is_editing = is_selected && state.editing.is_some();
         if is_selected {
             selected_line_idx = lines.len();
@@ -1690,6 +1592,12 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
             spans.push(Span::styled("◀ ", Style::default().fg(Color::Cyan)));
             spans.push(Span::styled(raw_display, value_style));
             spans.push(Span::styled(" ▶", Style::default().fg(Color::Cyan)));
+            if let Some(pos_label) = state.option_position_label(field) {
+                spans.push(Span::styled(
+                    format!(" {pos_label}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
         } else if !is_editing && is_option_field {
             spans.push(Span::styled(raw_display, value_style));
             spans.push(Span::styled(" ▾", Style::default().fg(Color::DarkGray)));
@@ -1701,6 +1609,11 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
         } else if is_selected && field.is_enum() {
             spans.push(Span::styled(
                 "  (←/→/Space: cycle)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else if is_selected && field.is_strict_option() {
+            spans.push(Span::styled(
+                "  (←/→: cycle, Space: list)",
                 Style::default().fg(Color::DarkGray),
             ));
         } else if is_selected && field == SettingsField::VoiceSpeed {
@@ -1752,13 +1665,18 @@ pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, state: &Setting
     }
     .min(max_scroll) as u16;
 
+    let title = if state.discovering {
+        " Settings ↻ "
+    } else {
+        " Settings "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .padding(Padding::horizontal(1))
         .title(Span::styled(
-            " Settings ",
+            title,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1781,8 +1699,13 @@ fn render_option_picker(
     state: &SettingsState,
     picker: &OptionPickerState,
 ) {
-    let opts = picker.field.options().unwrap_or(&[]);
-    let total_items = opts.len() + 1;
+    let opts = state.options_for(picker.field).unwrap_or_default();
+    let is_strict = picker.field.is_strict_option();
+    let total_items = if is_strict {
+        opts.len()
+    } else {
+        opts.len() + 1
+    };
     let modal_w = area.width.saturating_sub(8).clamp(36, 72);
     let desired_h = (total_items as u16).saturating_add(4);
     let modal_h = area.height.saturating_sub(2).clamp(6, desired_h.max(6));
@@ -1793,7 +1716,7 @@ fn render_option_picker(
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(total_items);
     for (idx, choice) in opts.iter().enumerate() {
         let is_selected = idx == picker.selected;
-        let is_active = state.matches_option(picker.field, choice.value);
+        let is_active = state.matches_option(picker.field, choice.value.as_ref());
         let prefix = if is_selected { "▸ " } else { "  " };
         let marker = if is_active { "● " } else { "  " };
         let marker_style = if is_active {
@@ -1815,25 +1738,27 @@ fn render_option_picker(
         lines.push(Line::from(vec![
             Span::styled(prefix, label_style),
             Span::styled(marker, marker_style),
-            Span::styled(choice.label, label_style),
+            Span::styled(choice.label.as_ref().to_string(), label_style),
         ]));
     }
 
-    let custom_selected = picker.selected == opts.len();
-    let custom_prefix = if custom_selected { "▸ " } else { "  " };
-    let custom_style = if custom_selected {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC)
-    };
-    lines.push(Line::from(Span::styled(
-        format!("{custom_prefix}  ✎ Custom value..."),
-        custom_style,
-    )));
+    if !is_strict {
+        let custom_selected = picker.selected == opts.len();
+        let custom_prefix = if custom_selected { "▸ " } else { "  " };
+        let custom_style = if custom_selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{custom_prefix}  ✎ Custom value..."),
+            custom_style,
+        )));
+    }
 
     let inner_height = modal.height.saturating_sub(2) as usize;
     let total_lines = lines.len();

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hypersession_core::{
     AppConfig, CtlResponse, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot,
-    RuntimeFrontend, default_db_path, default_socket_path,
+    RuntimeFrontend, SettingsDiscoveryOptions, default_db_path, default_socket_path,
+    discover_settings_options_with,
 };
 use hypersession_daemon::{CreateAgentParams, DaemonRuntime, RestoreAgentParams};
 use hypersession_tools::ToolRegistry;
@@ -18,6 +19,7 @@ pub struct OrchestratorController {
     registry: Arc<ToolRegistry>,
     db_path: PathBuf,
     socket_path: PathBuf,
+    settings_discovery_options: SettingsDiscoveryOptions,
     revision_tx: watch::Sender<u64>,
     forwarder: Option<JoinHandle<()>>,
 }
@@ -45,9 +47,15 @@ impl OrchestratorController {
             registry,
             db_path,
             socket_path,
+            settings_discovery_options: SettingsDiscoveryOptions::default(),
             revision_tx,
             forwarder,
         }
+    }
+
+    pub fn with_settings_discovery_options(mut self, options: SettingsDiscoveryOptions) -> Self {
+        self.settings_discovery_options = options;
+        self
     }
 
     pub fn runtime(&self) -> &Arc<DaemonRuntime> {
@@ -201,6 +209,11 @@ impl RuntimeFrontend for OrchestratorController {
                         .map_err(FrontendError::new)?;
                 }
                 Ok(FrontendOutcome::Ack)
+            }
+            FrontendCommand::DiscoverSettingsOptions { config } => {
+                let options =
+                    discover_settings_options_with(&config, &self.settings_discovery_options).await;
+                Ok(FrontendOutcome::SettingsOptionsDiscovered { options })
             }
             FrontendCommand::RestoreAgent {
                 agent_id,

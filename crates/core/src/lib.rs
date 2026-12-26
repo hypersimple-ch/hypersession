@@ -4,6 +4,7 @@ pub mod config;
 pub mod frontend;
 pub mod logging;
 pub mod projects;
+pub mod settings_options;
 pub mod store;
 pub mod summarizer;
 #[cfg(feature = "test-support")]
@@ -33,6 +34,14 @@ pub use logging::{MAX_LOG_FILE_BYTES, RotatingLogFile};
 pub use projects::{
     DEFAULT_PROJECT_SCAN_DEPTH, DiscoveredProject, ProjectResolveError, discover_projects,
     project_name, resolve_project, resolve_recent_project_names,
+};
+pub use settings_options::{
+    AGY_AGENT_MODEL_FALLBACK_OPTIONS, ELEVENLABS_REALTIME_VOICE_FALLBACK_OPTIONS,
+    GEMINI_API_BASE_URL_OPTIONS, GEMINI_LIVE_MODEL_FALLBACK_OPTIONS,
+    GEMINI_SUMMARIZER_MODEL_FALLBACK_OPTIONS, OMP_AGENT_MODEL_FALLBACK_OPTIONS,
+    OPENAI_REALTIME_MODEL_FALLBACK_OPTIONS, OPENAI_SUMMARIZER_MODEL_FALLBACK_OPTIONS,
+    OptionChoice, SettingsDiscoveryOptions, SettingsOptionCatalog, discover_settings_options,
+    discover_settings_options_with,
 };
 pub use store::{
     ArchiveOutcome, LiveHandle, ResolveMode, RestoreHandle, Store, StoreError, StoreSnapshot,

@@ -4,8 +4,8 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::{
-    AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus, OrchestratorMessage,
-    OrchestratorRole, RestoreFailureInfo, Agent, AgentCli,
+    Agent, AgentCli, AppConfig, AttentionItem, CtlRequest, CtlResponse, DaemonStatus,
+    OrchestratorMessage, OrchestratorRole, RestoreFailureInfo, SettingsOptionCatalog,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,9 @@ pub enum FrontendCommand {
     SaveSettings {
         config: AppConfig,
     },
+    DiscoverSettingsOptions {
+        config: AppConfig,
+    },
     RestoreAgent {
         agent_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +119,7 @@ pub enum FrontendOutcome {
     },
     AgentArchived { agent: Agent },
     SettingsLoaded { config: AppConfig },
+    SettingsOptionsDiscovered { options: SettingsOptionCatalog },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
