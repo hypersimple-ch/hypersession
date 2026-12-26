@@ -611,3 +611,54 @@ async fn controller_dispatches_all_async_ctl_request_variants() {
     };
     assert_eq!(message.as_deref(), Some("agent_event_processed"));
 }
+
+#[tokio::test]
+async fn controller_dispatches_discover_settings_options() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let agy_path = tmp.path().join("agy");
+    std::fs::write(
+        &agy_path,
+        "#!/bin/sh\nprintf 'Fetching...\\ngemini-ctrl-test\\tCtrl Test\\n'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&agy_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&agy_path, perms).unwrap();
+
+    let (runtime, _store) = test_runtime();
+    let registry = Arc::new(builtin_tool_registry(runtime.clone()));
+    let controller = OrchestratorController::new(runtime, registry).with_settings_discovery_options(
+        hypersession_core::SettingsDiscoveryOptions {
+            timeout: Duration::from_secs(2),
+            agy_bin: agy_path.to_string_lossy().to_string(),
+            omp_bin: tmp.path().join("missing-omp").to_string_lossy().to_string(),
+            openai_api_base_url: "http://127.0.0.1:1".to_string(),
+            elevenlabs_api_base_url_override: Some("http://127.0.0.1:1".to_string()),
+            gemini_api_base_url_override: Some("http://127.0.0.1:1".to_string()),
+        },
+    );
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/d.db"), PathBuf::from("/tmp/d.sock"));
+    cfg.elevenlabs_api_key = None;
+    cfg.openai_api_key = None;
+    cfg.gemini_api_key = None;
+    cfg.summarizer_api_key = None;
+
+    let outcome = controller
+        .execute(FrontendCommand::DiscoverSettingsOptions { config: cfg })
+        .await
+        .unwrap();
+    let FrontendOutcome::SettingsOptionsDiscovered { options } = outcome else {
+        panic!("expected SettingsOptionsDiscovered, got {outcome:?}");
+    };
+    assert!(options
+        .agy_models
+        .iter()
+        .any(|c| c.value == "gemini-ctrl-test"));
+    assert_eq!(
+        options.omp_models,
+        hypersession_core::OMP_AGENT_MODEL_FALLBACK_OPTIONS
+    );
+}

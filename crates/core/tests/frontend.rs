@@ -3,10 +3,11 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use hypersession_core::{
-    AppConfig, AttentionItem, AttentionReason, CtlRequest, CtlResponse, DaemonStatus,
-    FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot, OrchestratorMessage,
-    OrchestratorRole, RestoreFailureInfo, RuntimeFrontend, StreamingMessage, SummarizerState,
-    ToolSummary, VoiceProvider, VoiceState, Agent, AgentCli, AgentStatus,
+    Agent, AgentCli, AgentStatus, AppConfig, AttentionItem, AttentionReason, CtlRequest,
+    CtlResponse, DaemonStatus, FrontendCommand, FrontendError, FrontendOutcome, FrontendSnapshot,
+    OrchestratorMessage, OrchestratorRole, RestoreFailureInfo, RuntimeFrontend,
+    SettingsOptionCatalog, StreamingMessage, SummarizerState, ToolSummary, VoiceProvider,
+    VoiceState,
 };
 use tokio::sync::watch;
 
@@ -186,6 +187,9 @@ fn frontend_types_roundtrip_json() {
         FrontendCommand::SaveSettings {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
         },
+        FrontendCommand::DiscoverSettingsOptions {
+            config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
+        },
         FrontendCommand::RestoreAgent {
             agent_id: "w-1".into(),
             resume_turn: Some(true),
@@ -269,6 +273,9 @@ fn frontend_types_roundtrip_json() {
         },
         FrontendOutcome::SettingsLoaded {
             config: AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock")),
+        },
+        FrontendOutcome::SettingsOptionsDiscovered {
+            options: SettingsOptionCatalog::default(),
         },
     ];
     for outcome in outcomes {

@@ -1,7 +1,7 @@
 pub mod settings;
 pub use crate::settings::{
-    OptionChoice, OptionPickerState, SettingsField, SettingsKeyOutcome, SettingsSection,
-    SettingsState, VocabEditMode, VocabEditorState, handle_settings_key_event,
+    OptionChoice, OptionPickerState, SettingsField, SettingsKeyOutcome, SettingsOptionCatalog,
+    SettingsSection, SettingsState, VocabEditMode, VocabEditorState, handle_settings_key_event,
     render_settings_screen,
 };
 
@@ -32,6 +32,7 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tracing::error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +425,97 @@ pub async fn handle_terminal_event(
     Ok(())
 }
 
+/// Result sent back from background settings option discovery tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsDiscoveryEvent {
+    pub generation: u64,
+    pub result: Result<SettingsOptionCatalog, String>,
+}
+
+/// Starts a non-blocking background `FrontendCommand::DiscoverSettingsOptions` call
+/// for the currently open Settings screen, returning the monotonic generation ID if started.
+pub fn start_settings_discovery(
+    tui_state: &mut TuiState,
+    frontend: Arc<dyn RuntimeFrontend>,
+    tx: &mpsc::UnboundedSender<SettingsDiscoveryEvent>,
+) -> Option<u64> {
+    let settings = tui_state.settings.as_mut()?;
+    let generation = settings.begin_discovery();
+    let config = settings.config.clone();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result = match frontend
+            .execute(FrontendCommand::DiscoverSettingsOptions { config })
+            .await
+        {
+            Ok(FrontendOutcome::SettingsOptionsDiscovered { options }) => Ok(options),
+            Ok(_) => Err("unexpected outcome for settings option discovery".to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        let _ = tx.send(SettingsDiscoveryEvent { generation, result });
+    });
+    Some(generation)
+}
+
+/// Applies a completed background discovery result to the open Settings screen,
+/// ignoring stale generations or results arriving after Settings was closed.
+pub fn apply_settings_discovery_event(
+    tui_state: &mut TuiState,
+    event: SettingsDiscoveryEvent,
+) -> bool {
+    let Some(settings) = tui_state.settings.as_mut() else {
+        return false;
+    };
+    match event.result {
+        Ok(catalog) => settings.apply_discovered_catalog(event.generation, catalog),
+        Err(_) => {
+            settings.finish_discovery_error(event.generation);
+            false
+        }
+    }
+}
+
+/// Handles a key event while the Settings screen is open, dispatching save and
+/// background discovery refresh actions through `frontend`.
+pub async fn handle_settings_screen_key(
+    tui_state: &mut TuiState,
+    key: KeyEvent,
+    frontend: &Arc<dyn RuntimeFrontend>,
+    discovery_tx: &mpsc::UnboundedSender<SettingsDiscoveryEvent>,
+) {
+    let outcome = match tui_state.settings.as_mut() {
+        Some(settings) => handle_settings_key_event(settings, key),
+        None => return,
+    };
+    match outcome {
+        SettingsKeyOutcome::Continue => {}
+        SettingsKeyOutcome::Cancel => {
+            tui_state.settings = None;
+            tui_state.status_notice = None;
+        }
+        SettingsKeyOutcome::RefreshOptions => {
+            let _ = start_settings_discovery(tui_state, frontend.clone(), discovery_tx);
+        }
+        SettingsKeyOutcome::Save(updated, notice) => {
+            match frontend
+                .execute(FrontendCommand::SaveSettings { config: updated })
+                .await
+            {
+                Ok(_) => {
+                    tui_state.settings = None;
+                    tui_state.status_notice = Some(notice);
+                }
+                Err(err) => {
+                    error!(%err, "failed to save settings from TUI");
+                    if let Some(settings) = tui_state.settings.as_mut() {
+                        settings.error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -437,6 +529,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut tui_state = TuiState::default();
+    let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<SettingsDiscoveryEvent>();
 
     let res: io::Result<()> = async {
         loop {
@@ -449,34 +542,20 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                 _ = sigterm.recv() => break,
                 _ = tick.tick() => {}
                 _ = rev_rx.changed() => {}
+                Some(ev) = discovery_rx.recv() => {
+                    let _ = apply_settings_discovery_event(&mut tui_state, ev);
+                }
                 maybe_ev = events.next() => {
                     match maybe_ev {
                         Some(Ok(Event::Key(key))) => {
-                            if let Some(settings) = tui_state.settings.as_mut() {
-                                match handle_settings_key_event(settings, key) {
-                                    SettingsKeyOutcome::Continue => {}
-                                    SettingsKeyOutcome::Cancel => {
-                                        tui_state.settings = None;
-                                        tui_state.status_notice = None;
-                                    }
-                                    SettingsKeyOutcome::Save(updated, notice) => {
-                                        match frontend
-                                            .execute(FrontendCommand::SaveSettings {
-                                                config: updated,
-                                            })
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                tui_state.settings = None;
-                                                tui_state.status_notice = Some(notice);
-                                            }
-                                            Err(err) => {
-                                                error!(%err, "failed to save settings from TUI");
-                                                settings.error = Some(err.to_string());
-                                            }
-                                        }
-                                    }
-                                }
+                            if tui_state.settings.is_some() {
+                                handle_settings_screen_key(
+                                    &mut tui_state,
+                                    key,
+                                    &frontend,
+                                    &discovery_tx,
+                                )
+                                .await;
                                 continue;
                             }
 
@@ -543,6 +622,7 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                                     log_h.saturating_sub(2).max(4)
                                 })
                                 .unwrap_or(16);
+                            let was_settings_open = tui_state.settings.is_some();
                             if dispatch_main_key_event(
                                 key,
                                 &snapshot,
@@ -553,6 +633,13 @@ pub async fn run_tui(frontend: Arc<dyn RuntimeFrontend>) -> io::Result<()> {
                             .await
                             {
                                 break;
+                            }
+                            if !was_settings_open && tui_state.settings.is_some() {
+                                let _ = start_settings_discovery(
+                                    &mut tui_state,
+                                    frontend.clone(),
+                                    &discovery_tx,
+                                );
                             }
                         }
                         Some(Ok(ev)) => {
@@ -812,18 +899,23 @@ fn render_footer(
                 hint_desc(":cancel"),
             ])
         } else if settings.is_option_picker_open() {
-            Line::from(vec![
+            let mut spans = vec![
                 hint_key(" j/k"),
                 hint_desc(":nav "),
                 hint_key("Enter"),
                 hint_desc(":select "),
-                hint_key("e"),
-                hint_desc(":custom "),
+            ];
+            if !settings.is_option_picker_strict() {
+                spans.push(hint_key("e"));
+                spans.push(hint_desc(":custom "));
+            }
+            spans.extend([
                 hint_key("Ctrl+S"),
                 hint_desc(":save "),
                 hint_key("Esc"),
                 hint_desc(":cancel"),
-            ])
+            ]);
+            Line::from(spans)
         } else if settings.is_editing() {
             Line::from(vec![
                 hint_key(" Enter"),
@@ -845,6 +937,8 @@ fn render_footer(
                 hint_desc(":choose/edit "),
                 hint_key("e"),
                 hint_desc(":type "),
+                hint_key("r"),
+                hint_desc(":refresh "),
                 hint_key("Tab"),
                 hint_desc(":section "),
                 hint_key("Enter/Ctrl+S"),
