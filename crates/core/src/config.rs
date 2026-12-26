@@ -923,7 +923,7 @@ fn parse_u64(key: &'static str, raw: String) -> Result<u64, ConfigError> {
         .map_err(|_| ConfigError::InvalidNumber { key, value: raw })
 }
 
-fn endpoint_host(url: &str) -> Option<&str> {
+pub(crate) fn endpoint_host(url: &str) -> Option<&str> {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority

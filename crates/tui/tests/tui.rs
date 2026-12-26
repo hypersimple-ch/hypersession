@@ -826,13 +826,14 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         PathBuf::from("/tmp/tui_settings_render.db"),
         PathBuf::from("/tmp/tui_settings_render.sock"),
     );
+    cfg.voice_provider = VoiceProvider::Elevenlabs;
     cfg.elevenlabs_api_key = Some("sk-el-secret-123".into());
     cfg.openai_api_key = Some("sk-oa-secret-456".into());
     cfg.gemini_api_key = Some("sk-gem-secret-789".into());
     cfg.summarizer_api_key = Some("sk-sum-secret-000".into());
 
     let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Openai));
-    let state = TuiState {
+    let mut state = TuiState {
         settings: Some(SettingsState::new(cfg)),
         ..TuiState::default()
     };
@@ -857,6 +858,7 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         );
     }
 
+    // Active provider (ElevenLabs) fields and all 4 API keys are visible.
     for key in [
         "default_agent_cli",
         "default_agent_model",
@@ -869,15 +871,6 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "elevenlabs_realtime_voice",
         "elevenlabs_language",
         "elevenlabs_api_base_url",
-        "openai_realtime_model",
-        "openai_realtime_voice",
-        "gemini_live_model",
-        "gemini_live_voice",
-        "gemini_language",
-        "gemini_thinking_level",
-        "gemini_vad_silence_duration_ms",
-        "gemini_custom_vocabulary",
-        "gemini_api_base_url",
         "summarizer_api_url",
         "summarizer_model",
         "elevenlabs_api_key",
@@ -886,6 +879,20 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         "summarizer_api_key",
     ] {
         assert!(rendered.contains(key), "missing field '{key}':\n{rendered}");
+    }
+    // Inactive provider fields are hidden.
+    for hidden in [
+        "openai_realtime_model",
+        "openai_realtime_voice",
+        "gemini_live_model",
+        "gemini_live_voice",
+        "gemini_thinking_level",
+        "gemini_vad_silence_duration_ms",
+    ] {
+        assert!(
+            !rendered.contains(hidden),
+            "inactive provider field '{hidden}' should be hidden:\n{rendered}"
+        );
     }
 
     for secret in [
@@ -903,6 +910,38 @@ fn settings_screen_renders_all_sections_and_masks_api_keys() {
         rendered.contains("••••"),
         "expected masked secret indicator '••••':\n{rendered}"
     );
+
+    // Switching to OpenAI reveals OpenAI fields and hides ElevenLabs fields.
+    state.settings.as_mut().unwrap().config.voice_provider = VoiceProvider::Openai;
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
+        .unwrap();
+    let oa_rendered = buffer_text(&terminal);
+    assert!(oa_rendered.contains("openai_realtime_model"));
+    assert!(oa_rendered.contains("openai_realtime_voice"));
+    assert!(!oa_rendered.contains("elevenlabs_realtime_model"));
+    assert!(!oa_rendered.contains("gemini_live_model"));
+
+    // Switching to Gemini reveals Gemini fields and hides OpenAI/ElevenLabs fields.
+    state.settings.as_mut().unwrap().config.voice_provider = VoiceProvider::Gemini;
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &state))
+        .unwrap();
+    let gem_rendered = buffer_text(&terminal);
+    assert!(gem_rendered.contains("gemini_live_model"));
+    assert!(gem_rendered.contains("gemini_vad_silence_duration_ms"));
+    assert!(gem_rendered.contains("gemini_api_base_url"));
+    assert!(!gem_rendered.contains("openai_realtime_model"));
+    assert!(!gem_rendered.contains("elevenlabs_realtime_model"));
+    // All 4 API keys stay visible across provider switches.
+    for key in [
+        "elevenlabs_api_key",
+        "openai_api_key",
+        "gemini_api_key",
+        "summarizer_api_key",
+    ] {
+        assert!(gem_rendered.contains(key), "missing key '{key}' under Gemini");
+    }
 }
 
 #[tokio::test]
@@ -932,7 +971,14 @@ async fn settings_navigation_enum_toggling_editing_save_and_cancel_via_frontend(
         }
     };
     let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
         while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
             handle_settings_key_event(s, key(KeyCode::Down));
         }
     };
@@ -1075,12 +1121,20 @@ fn settings_custom_vocabulary_editor_supports_add_edit_delete_and_validation() {
         }
     };
     let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
         while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
             handle_settings_key_event(s, key(KeyCode::Down));
         }
     };
 
     let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/t.db"), PathBuf::from("/tmp/t.sock"));
+    cfg.voice_provider = VoiceProvider::Gemini;
     cfg.gemini_custom_vocabulary = vec!["Kubernetes".into(), "FastAPI".into()];
     let mut state = SettingsState::new(cfg);
 
@@ -1188,6 +1242,7 @@ fn settings_model_field_cycles_orchestrator_presets_with_arrows() {
         PathBuf::from("/tmp/hs.db"),
         PathBuf::from("/tmp/hs.sock"),
     );
+    cfg.default_agent_cli = AgentCli::Agy;
     cfg.default_agent_model = None;
     let mut state = SettingsState::new(cfg);
 
@@ -2160,7 +2215,14 @@ async fn tui_priority_reordered_actions_enter_r_shift_r_and_x_target_selected_ag
 fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
         while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
             handle_settings_key_event(s, key(KeyCode::Down));
         }
     };
@@ -2200,23 +2262,19 @@ fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
     handle_settings_key_event(&mut state, key(KeyCode::Left));
     assert!((state.config.voice_speed - 0.25).abs() < 0.001);
 
-    // Every remaining option-based field cycles forward to a different value and back.
-    let option_fields = [
+    // Shared and ElevenLabs option-based fields cycle forward to a different value and back.
+    state.config.voice_provider = VoiceProvider::Elevenlabs;
+    state.selected_index = 0;
+    let shared_and_el = [
         SettingsField::VoiceIdleSleepMs,
         SettingsField::ElevenlabsRealtimeModel,
         SettingsField::ElevenlabsRealtimeVoice,
         SettingsField::ElevenlabsLanguage,
         SettingsField::ElevenlabsApiBaseUrl,
-        SettingsField::OpenaiRealtimeModel,
-        SettingsField::OpenaiRealtimeVoice,
-        SettingsField::GeminiLiveModel,
-        SettingsField::GeminiLiveVoice,
-        SettingsField::GeminiLanguage,
-        SettingsField::GeminiThinkingLevel,
         SettingsField::SummarizerApiUrl,
         SettingsField::SummarizerModel,
     ];
-    for field in option_fields {
+    for field in shared_and_el {
         assert!(field.has_options(), "expected options on {field:?}");
         jump_to(&mut state, field);
         let initial = state.field_raw_value(field);
@@ -2226,6 +2284,45 @@ fn settings_inline_cycling_covers_enums_speed_and_all_option_fields() {
         handle_settings_key_event(&mut state, key(KeyCode::Left));
         assert_eq!(state.field_raw_value(field), initial, "Left did not restore {field:?}");
     }
+
+    // OpenAI option-based fields.
+    state.config.voice_provider = VoiceProvider::Openai;
+    state.selected_index = 0;
+    for field in [
+        SettingsField::OpenaiRealtimeModel,
+        SettingsField::OpenaiRealtimeVoice,
+    ] {
+        assert!(field.has_options(), "expected options on {field:?}");
+        jump_to(&mut state, field);
+        let initial = state.field_raw_value(field);
+        handle_settings_key_event(&mut state, key(KeyCode::Right));
+        let next = state.field_raw_value(field);
+        assert_ne!(next, initial, "Right did not change {field:?}");
+        handle_settings_key_event(&mut state, key(KeyCode::Left));
+        assert_eq!(state.field_raw_value(field), initial, "Left did not restore {field:?}");
+    }
+
+    // Gemini option-based fields (including GeminiVadSilenceDurationMs).
+    state.config.voice_provider = VoiceProvider::Gemini;
+    state.selected_index = 0;
+    for field in [
+        SettingsField::GeminiLiveModel,
+        SettingsField::GeminiLiveVoice,
+        SettingsField::GeminiLanguage,
+        SettingsField::GeminiThinkingLevel,
+        SettingsField::GeminiVadSilenceDurationMs,
+    ] {
+        assert!(field.has_options(), "expected options on {field:?}");
+        jump_to(&mut state, field);
+        let initial = state.field_raw_value(field);
+        handle_settings_key_event(&mut state, key(KeyCode::Right));
+        let next = state.field_raw_value(field);
+        assert_ne!(next, initial, "Right did not change {field:?}");
+        handle_settings_key_event(&mut state, key(KeyCode::Left));
+        assert_eq!(state.field_raw_value(field), initial, "Left did not restore {field:?}");
+    }
+    // GeminiApiBaseUrl has a single default preset and stays open for custom override.
+    assert!(SettingsField::GeminiApiBaseUrl.has_options());
 }
 
 #[test]
@@ -2233,23 +2330,31 @@ fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
     let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
         while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
             handle_settings_key_event(s, key(KeyCode::Down));
         }
     };
 
-    let cfg = AppConfig::defaults(PathBuf::from("/tmp/pick.db"), PathBuf::from("/tmp/pick.sock"));
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/pick.db"), PathBuf::from("/tmp/pick.sock"));
+    cfg.voice_provider = VoiceProvider::Gemini;
     let mut state = SettingsState::new(cfg);
-    jump_to(&mut state, SettingsField::GeminiThinkingLevel);
-    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("low"));
+    jump_to(&mut state, SettingsField::GeminiLiveModel);
+    assert_eq!(state.config.gemini_live_model, "gemini-live-1");
 
     // Space opens the option picker with the current option pre-selected.
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
     assert!(state.is_option_picker_open());
     assert!(state.is_editing());
     let picker = state.option_picker.as_ref().unwrap();
-    assert_eq!(picker.field, SettingsField::GeminiThinkingLevel);
-    assert_eq!(picker.selected, 2); // "", "minimal", "low", "medium", "high"
+    assert_eq!(picker.field, SettingsField::GeminiLiveModel);
+    assert_eq!(picker.selected, 0);
 
     // Render settings screen + picker modal + footer hints.
     let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Gemini));
@@ -2262,8 +2367,8 @@ fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
         .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
         .unwrap();
     let rendered = buffer_text(&terminal);
-    assert!(rendered.contains("Select gemini_thinking_level"), "{rendered}");
-    assert!(rendered.contains("low (default)"), "{rendered}");
+    assert!(rendered.contains("Select gemini_live_model"), "{rendered}");
+    assert!(rendered.contains("gemini-live-1 (default)"), "{rendered}");
     assert!(rendered.contains("Custom value..."), "{rendered}");
     assert!(rendered.contains("Enter:select"), "{rendered}");
     assert!(rendered.contains("e:custom"), "{rendered}");
@@ -2272,18 +2377,21 @@ fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
     handle_settings_key_event(&mut state, key(KeyCode::Char('j')));
     handle_settings_key_event(&mut state, key(KeyCode::Esc));
     assert!(!state.is_option_picker_open());
-    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("low"));
+    assert_eq!(state.config.gemini_live_model, "gemini-live-1");
 
-    // Reopen, move down to "medium", press Enter to apply.
+    // Reopen, move down to second option, press Enter to apply.
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
     handle_settings_key_event(&mut state, key(KeyCode::Char('j')));
     handle_settings_key_event(&mut state, key(KeyCode::Enter));
     assert!(!state.is_option_picker_open());
-    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("medium"));
+    assert_eq!(
+        state.config.gemini_live_model,
+        "gemini-2.5-flash-native-audio-preview-12-2025"
+    );
 
     // Reopen and navigate to "Custom value..." to enter free-text editing.
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
-    for _ in 0..5 {
+    for _ in 0..4 {
         handle_settings_key_event(&mut state, key(KeyCode::Down));
     }
     handle_settings_key_event(&mut state, key(KeyCode::Enter));
@@ -2298,12 +2406,15 @@ fn settings_option_picker_modal_selects_cancels_customizes_and_saves() {
     assert!(state.editing.is_some());
     handle_settings_key_event(&mut state, key(KeyCode::Esc));
 
-    // Reopen, move down to "high", press Ctrl+S to apply and save directly.
+    // Reopen, move down to third option, press Ctrl+S to apply and save directly.
     handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
     handle_settings_key_event(&mut state, key(KeyCode::Down));
     match handle_settings_key_event(&mut state, ctrl('s')) {
         SettingsKeyOutcome::Save(saved, notice) => {
-            assert_eq!(saved.gemini_thinking_level.as_deref(), Some("high"));
+            assert_eq!(
+                saved.gemini_live_model,
+                "gemini-2.5-flash-preview-native-audio-dialog"
+            );
             assert!(notice.contains("reconnect"), "unexpected notice: {notice}");
         }
         other => panic!("expected Save, got {other:?}"),
@@ -2315,11 +2426,19 @@ fn settings_gemini_vad_silence_duration_option_picker_and_save() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
     let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
         while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
             handle_settings_key_event(s, key(KeyCode::Down));
         }
     };
-    let cfg = AppConfig::defaults(PathBuf::from("/tmp/vad.db"), PathBuf::from("/tmp/vad.sock"));
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/vad.db"), PathBuf::from("/tmp/vad.sock"));
+    cfg.voice_provider = VoiceProvider::Gemini;
     let mut state = SettingsState::new(cfg);
     jump_to(&mut state, SettingsField::GeminiVadSilenceDurationMs);
     assert_eq!(state.config.gemini_vad_silence_duration_ms, 1_000);
@@ -2381,5 +2500,372 @@ fn settings_tab_and_backtab_jump_across_all_sections_and_footer_updates() {
     let rendered = buffer_text(&terminal);
     assert!(rendered.contains("←/→:cycle"), "{rendered}");
     assert!(rendered.contains("Space:choose/edit"), "{rendered}");
+    assert!(rendered.contains("r:refresh"), "{rendered}");
     assert!(rendered.contains("Tab:section"), "{rendered}");
+}
+
+#[test]
+fn settings_hidden_provider_values_preserved_and_contextual_options_keep_existing_values() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let jump_to = |s: &mut SettingsState, target: SettingsField| {
+        let mut steps = 0usize;
+        while s.selected_field() != target {
+            steps += 1;
+            assert!(
+                steps <= SettingsField::ALL.len(),
+                "target field {target:?} not visible under voice_provider {:?}",
+                s.config.voice_provider
+            );
+            handle_settings_key_event(s, key(KeyCode::Down));
+        }
+    };
+
+    let mut cfg = AppConfig::defaults(PathBuf::from("/tmp/ctx.db"), PathBuf::from("/tmp/ctx.sock"));
+    cfg.voice_provider = VoiceProvider::Elevenlabs;
+    cfg.elevenlabs_realtime_voice = "custom-el-voice".into();
+    cfg.openai_realtime_voice = "sage".into();
+    cfg.gemini_live_voice = "Charon".into();
+    cfg.default_agent_cli = AgentCli::Omp;
+    cfg.default_agent_model = Some("my/custom-model".into());
+    cfg.summarizer_api_url =
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into();
+    cfg.summarizer_model = "custom-summarizer".into();
+
+    let mut state = SettingsState::new(cfg);
+
+    // Switching voice_provider never wipes hidden providers' stored values.
+    jump_to(&mut state, SettingsField::VoiceProvider);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Openai);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(state.config.voice_provider, VoiceProvider::Gemini);
+    assert_eq!(state.config.elevenlabs_realtime_voice, "custom-el-voice");
+    assert_eq!(state.config.openai_realtime_voice, "sage");
+    assert_eq!(state.config.gemini_live_voice, "Charon");
+
+    // Switching default_agent_cli filters options without clearing default_agent_model.
+    state.selected_index = 0;
+    assert_eq!(state.selected_field(), SettingsField::DefaultAgentCli);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert_eq!(state.config.default_agent_cli, AgentCli::Agy);
+    assert_eq!(
+        state.config.default_agent_model.as_deref(),
+        Some("my/custom-model")
+    );
+    let agy_opts = state.options_for(SettingsField::DefaultAgentModel).unwrap();
+    assert!(agy_opts.iter().any(|c| c.value == "gemini-pro-orchestrator-neon"));
+    assert!(!agy_opts.iter().any(|c| c.value == "anthropic/claude-sonnet-5-5"));
+
+    // Switching back to Omp exposes only omp models.
+    handle_settings_key_event(&mut state, key(KeyCode::Left));
+    assert_eq!(state.config.default_agent_cli, AgentCli::Omp);
+    let omp_opts = state.options_for(SettingsField::DefaultAgentModel).unwrap();
+    assert!(omp_opts.iter().any(|c| c.value == "anthropic/claude-sonnet-5-5"));
+    assert!(!omp_opts.iter().any(|c| c.value == "gemini-pro-orchestrator-neon"));
+
+    // Switching summarizer_api_url filters summarizer_model without clearing existing value.
+    jump_to(&mut state, SettingsField::SummarizerApiUrl);
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert!(state.config.summarizer_api_url.contains("api.openai.com"));
+    assert_eq!(state.config.summarizer_model, "custom-summarizer");
+    let oa_opts = state.options_for(SettingsField::SummarizerModel).unwrap();
+    assert!(oa_opts.iter().any(|c| c.value == "gpt-4.1-mini"));
+    assert!(!oa_opts.iter().any(|c| c.value == "gemini-3.5-flash-lite"));
+
+    // Ollama URL returns combined fallback list.
+    handle_settings_key_event(&mut state, key(KeyCode::Right));
+    assert!(state.config.summarizer_api_url.contains("localhost:11434"));
+    let ollama_opts = state.options_for(SettingsField::SummarizerModel).unwrap();
+    assert!(ollama_opts.iter().any(|c| c.value == "gemini-3.5-flash-lite"));
+    assert!(ollama_opts.iter().any(|c| c.value == "gpt-4.1-mini"));
+}
+
+#[test]
+fn settings_gemini_thinking_level_is_strict_and_omits_custom_entry() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/strict.db"), PathBuf::from("/tmp/strict.sock"));
+    cfg.voice_provider = VoiceProvider::Gemini;
+    cfg.gemini_thinking_level = Some("low".into());
+    let mut state = SettingsState::new(cfg);
+
+    while state.selected_field() != SettingsField::GeminiThinkingLevel {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    assert!(SettingsField::GeminiThinkingLevel.is_strict_option());
+
+    // Pressing 'e' cycles instead of opening freeform text edit.
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    assert!(state.editing.is_none());
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("medium"));
+
+    // Pressing Space opens picker without custom row.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert!(state.is_option_picker_open());
+    assert!(state.is_option_picker_strict());
+
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Gemini));
+    let tui_state = TuiState {
+        settings: Some(state.clone()),
+        ..TuiState::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(!rendered.contains("Custom value..."), "{rendered}");
+    assert!(!rendered.contains("e:custom"), "{rendered}");
+
+    // 'e' inside strict picker is ignored; Down clamps at last valid option ("high").
+    handle_settings_key_event(&mut state, key(KeyCode::Char('e')));
+    assert!(state.editing.is_none());
+    assert!(state.is_option_picker_open());
+    for _ in 0..10 {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 4);
+    handle_settings_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("high"));
+}
+
+#[test]
+fn settings_position_counters_shift_jumping_and_picker_paging() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+
+    let mut cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/ergo.db"), PathBuf::from("/tmp/ergo.sock"));
+    cfg.default_agent_cli = AgentCli::Omp;
+    cfg.default_agent_model = Some("custom-model-xyz".into());
+    let mut state = SettingsState::new(cfg);
+
+    // Build a 15-item discovered omp model catalog.
+    let catalog = hypersession_tui::SettingsOptionCatalog {
+        omp_models: (0..15)
+            .map(|i| hypersession_tui::OptionChoice::owned(format!("m-{i}"), format!("Model {i}")))
+            .collect(),
+        ..Default::default()
+    };
+    state.catalog = catalog;
+
+    while state.selected_field() != SettingsField::DefaultAgentModel {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+
+    // Custom value displays "(custom)".
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Elevenlabs));
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    let tui_state = TuiState {
+        settings: Some(state.clone()),
+        ..TuiState::default()
+    };
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    assert!(buffer_text(&terminal).contains("(custom)"));
+
+    // Select m-0, verify (1/15), Shift+Right jumps +10 to m-10 (11/15), Shift+Right wraps to m-5 (6/15).
+    state.config.default_agent_model = Some("m-0".into());
+    let tui_state = TuiState {
+        settings: Some(state.clone()),
+        ..TuiState::default()
+    };
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    assert!(buffer_text(&terminal).contains("(1/15)"));
+
+    handle_settings_key_event(&mut state, shift(KeyCode::Right));
+    assert_eq!(state.config.default_agent_model.as_deref(), Some("m-10"));
+    handle_settings_key_event(&mut state, shift(KeyCode::Right));
+    assert_eq!(state.config.default_agent_model.as_deref(), Some("m-5"));
+    handle_settings_key_event(&mut state, shift(KeyCode::Left));
+    assert_eq!(state.config.default_agent_model.as_deref(), Some("m-10"));
+
+    // Picker PageDown/PageUp jumps by 10 clamped to valid bounds.
+    handle_settings_key_event(&mut state, key(KeyCode::Char(' ')));
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 10);
+    handle_settings_key_event(&mut state, key(KeyCode::PageUp));
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 0);
+    handle_settings_key_event(&mut state, key(KeyCode::PageDown));
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 10);
+    handle_settings_key_event(&mut state, key(KeyCode::PageDown));
+    assert_eq!(state.option_picker.as_ref().unwrap().selected, 15); // custom row
+
+    // VoiceSpeed Shift+Right / Shift+Left jumps ±0.25.
+    handle_settings_key_event(&mut state, key(KeyCode::Esc));
+    while state.selected_field() != SettingsField::VoiceSpeed {
+        handle_settings_key_event(&mut state, key(KeyCode::Down));
+    }
+    state.config.voice_speed = 1.0;
+    handle_settings_key_event(&mut state, shift(KeyCode::Right));
+    assert!((state.config.voice_speed - 1.25).abs() < 0.001);
+    handle_settings_key_event(&mut state, shift(KeyCode::Left));
+    assert!((state.config.voice_speed - 1.0).abs() < 0.001);
+}
+
+#[tokio::test]
+async fn settings_non_blocking_discovery_indicator_refresh_and_stale_handling() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/disc.db"), PathBuf::from("/tmp/disc.sock"));
+    cfg.default_agent_cli = AgentCli::Agy;
+    cfg.default_agent_model = Some("unsaved-edit".into());
+
+    let frontend: std::sync::Arc<dyn RuntimeFrontend> =
+        std::sync::Arc::new(FakeFrontend::new(empty_snapshot(VoiceProvider::Elevenlabs)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut tui_state = TuiState {
+        settings: Some(SettingsState::new(cfg)),
+        ..TuiState::default()
+    };
+
+    // Start background discovery -> discovering indicator "↻" renders immediately.
+    let gen1 = hypersession_tui::start_settings_discovery(&mut tui_state, frontend.clone(), &tx)
+        .expect("generation 1");
+    assert!(tui_state.settings.as_ref().unwrap().discovering);
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    assert!(buffer_text(&terminal).contains("Settings ↻"));
+
+    // Receive gen1 event.
+    let _ev1 = rx.recv().await.unwrap();
+
+    // Press 'r' to trigger manual refresh (gen2) before applying gen1.
+    hypersession_tui::handle_settings_screen_key(
+        &mut tui_state,
+        key(KeyCode::Char('r')),
+        &frontend,
+        &tx,
+    )
+    .await;
+    let gen2 = tui_state.settings.as_ref().unwrap().discovery_generation;
+    assert!(gen2 > gen1);
+
+    // Stale gen1 catalog must be ignored.
+    let stale_cat = hypersession_tui::SettingsOptionCatalog {
+        agy_models: vec![hypersession_tui::OptionChoice::owned("stale-model", "Stale")],
+        ..Default::default()
+    };
+    assert!(!hypersession_tui::apply_settings_discovery_event(
+        &mut tui_state,
+        hypersession_tui::SettingsDiscoveryEvent {
+            generation: gen1,
+            result: Ok(stale_cat),
+        },
+    ));
+    assert!(tui_state.settings.as_ref().unwrap().discovering);
+
+    // Fresh gen2 catalog applies in place without clobbering unsaved edits, and clamps open picker.
+    tui_state
+        .settings
+        .as_mut()
+        .unwrap()
+        .option_picker = Some(hypersession_tui::OptionPickerState {
+        field: SettingsField::DefaultAgentModel,
+        selected: 99,
+    });
+    let fresh_cat = hypersession_tui::SettingsOptionCatalog {
+        agy_models: vec![
+            hypersession_tui::OptionChoice::static_choice("", "(auto / CLI default)"),
+            hypersession_tui::OptionChoice::owned("fresh-model", "Fresh"),
+        ],
+        ..Default::default()
+    };
+    assert!(hypersession_tui::apply_settings_discovery_event(
+        &mut tui_state,
+        hypersession_tui::SettingsDiscoveryEvent {
+            generation: gen2,
+            result: Ok(fresh_cat),
+        },
+    ));
+    let s = tui_state.settings.as_ref().unwrap();
+    assert!(!s.discovering);
+    assert_eq!(s.config.default_agent_model.as_deref(), Some("unsaved-edit"));
+    assert_eq!(s.option_picker.as_ref().unwrap().selected, 2); // clamped to custom row
+
+    // Post-close discovery event is safely ignored.
+    tui_state.settings = None;
+    assert!(!hypersession_tui::apply_settings_discovery_event(
+        &mut tui_state,
+        hypersession_tui::SettingsDiscoveryEvent {
+            generation: gen2,
+            result: Ok(hypersession_tui::SettingsOptionCatalog::default()),
+        },
+    ));
+}
+
+#[tokio::test]
+async fn settings_cross_session_discovery_generation_does_not_collide() {
+    let cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/disc2.db"), PathBuf::from("/tmp/disc2.sock"));
+    let frontend: std::sync::Arc<dyn RuntimeFrontend> =
+        std::sync::Arc::new(FakeFrontend::new(empty_snapshot(VoiceProvider::Elevenlabs)));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Session 1: open Settings and start discovery.
+    let mut tui_state = TuiState {
+        settings: Some(SettingsState::new(cfg.clone())),
+        ..TuiState::default()
+    };
+    let gen_session1 =
+        hypersession_tui::start_settings_discovery(&mut tui_state, frontend.clone(), &tx)
+            .expect("session 1 generation");
+
+    // Close Settings and reopen a fresh SettingsState (Session 2).
+    tui_state.settings = None;
+    tui_state.settings = Some(SettingsState::new(cfg));
+    let gen_session2 =
+        hypersession_tui::start_settings_discovery(&mut tui_state, frontend, &tx)
+            .expect("session 2 generation");
+    assert!(gen_session2 > gen_session1);
+
+    // Late response from session 1 must NOT overwrite session 2's catalog or clear discovering.
+    let late_cat = hypersession_tui::SettingsOptionCatalog {
+        agy_models: vec![hypersession_tui::OptionChoice::owned("late-model", "Late")],
+        ..Default::default()
+    };
+    assert!(!hypersession_tui::apply_settings_discovery_event(
+        &mut tui_state,
+        hypersession_tui::SettingsDiscoveryEvent {
+            generation: gen_session1,
+            result: Ok(late_cat),
+        },
+    ));
+    let reopened = tui_state.settings.as_ref().unwrap();
+    assert!(reopened.discovering);
+    assert_ne!(
+        reopened.catalog.agy_models.first().map(|c| c.value.as_ref()),
+        Some("late-model")
+    );
+}
+
+#[test]
+fn settings_gemini_thinking_level_rejects_invalid_values() {
+    let cfg =
+        AppConfig::defaults(PathBuf::from("/tmp/think.db"), PathBuf::from("/tmp/think.sock"));
+    let mut state = SettingsState::new(cfg);
+
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "turbo")
+            .is_err()
+    );
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "high")
+            .is_ok()
+    );
+    assert_eq!(state.config.gemini_thinking_level.as_deref(), Some("high"));
+    assert!(
+        state
+            .apply_field_value(SettingsField::GeminiThinkingLevel, "")
+            .is_ok()
+    );
+    assert_eq!(state.config.gemini_thinking_level, None);
 }
