@@ -209,3 +209,47 @@ fn parses_multi_question_agy_and_modern_omp_ask_transcripts() {
     assert!(omp_entries[0].text.contains("Q1/2"));
     assert!(omp_entries[0].text.contains("Q2/2"));
 }
+
+#[test]
+fn reads_omp_and_agy_model_and_effort() {
+    use hypersession_terminal::{read_agy_settings_model_and_effort, read_omp_model_and_effort};
+
+    let dir = tempfile::tempdir().unwrap();
+    let omp_path = dir.path().join("session.jsonl");
+    let lines = [
+        r#"{"type":"session","version":3,"id":"s1","cwd":"/tmp/repo"}"#,
+        r#"{"type":"model_change","model":"anthropic/claude-sonnet-5-5"}"#,
+        r#"{"type":"thinking_level_change","thinkingLevel":"low"}"#,
+        r#"{"type":"model_change","model":"anthropic/claude-opus-5-5"}"#,
+        r#"{"type":"thinking_level_change","thinkingLevel":"HIGH"}"#,
+    ]
+    .join("\n");
+    std::fs::write(&omp_path, lines).unwrap();
+    assert_eq!(
+        read_omp_model_and_effort(&omp_path),
+        Some((
+            Some("anthropic/claude-opus-5-5".to_string()),
+            Some("high".to_string()),
+        ))
+    );
+
+    let settings_path = dir.path().join("settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{"model":"Orchestrator (Neon)","orchestrator":{"planner":"Gemini Neon (Medium)","executor":"Gemini Helium (Low)"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_agy_settings_model_and_effort(&settings_path),
+        Some((
+            "Orchestrator (Neon)".to_string(),
+            Some("planner=medium, executor=low".to_string()),
+        ))
+    );
+
+    std::fs::write(&settings_path, r#"{"model":"Gemini Neon (High)"}"#).unwrap();
+    assert_eq!(
+        read_agy_settings_model_and_effort(&settings_path),
+        Some(("Gemini Neon (High)".to_string(), Some("high".to_string())))
+    );
+}

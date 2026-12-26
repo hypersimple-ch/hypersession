@@ -178,6 +178,38 @@ async fn runtime_apply_settings_config_updates_summarizer_live_and_notifies() {
     assert!(raw_req.contains("\"model\":\"gemini-live-test\""));
 }
 
+#[test]
+fn runtime_tracks_and_updates_prompt_clarification_mode_live() {
+    use hypersession_core::PromptClarificationMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut cfg = AppConfig::defaults(db.clone(), sock);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let runtime = DaemonRuntime::with_backend(&cfg, store, Arc::new(FakeAgentBackend::default()));
+    let rev_rx = runtime.subscribe();
+
+    assert_eq!(
+        runtime.prompt_clarification_mode(),
+        PromptClarificationMode::Live
+    );
+
+    cfg.prompt_clarification_mode = PromptClarificationMode::Supervisor;
+    runtime.apply_settings_config(&cfg);
+    assert_eq!(
+        runtime.prompt_clarification_mode(),
+        PromptClarificationMode::Supervisor
+    );
+    assert!(rev_rx.has_changed().unwrap());
+
+    runtime.set_prompt_clarification_mode(PromptClarificationMode::Live);
+    assert_eq!(
+        runtime.prompt_clarification_mode(),
+        PromptClarificationMode::Live
+    );
+}
+
 #[tokio::test]
 async fn runtime_status_exposes_live_summarizer_state_and_notifies() {
     use hypersession_core::{

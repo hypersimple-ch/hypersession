@@ -611,6 +611,58 @@ fn parse_shortcut_normalizes_and_validates() {
 }
 
 #[test]
+fn prompt_clarification_mode_defaults_to_live_and_parses_env_and_settings() {
+    use hypersession_core::PromptClarificationMode;
+
+    let empty = HashMap::new();
+    let default_cfg = AppConfig::from_map(&empty).unwrap();
+    assert_eq!(default_cfg.prompt_clarification_mode, PromptClarificationMode::Live);
+    assert_eq!(PromptClarificationMode::default(), PromptClarificationMode::Live);
+    assert_eq!(PromptClarificationMode::Live.as_str(), "live");
+    assert_eq!(PromptClarificationMode::Supervisor.as_str(), "supervisor");
+    assert_eq!(
+        PromptClarificationMode::Live.other(),
+        PromptClarificationMode::Supervisor
+    );
+    assert_eq!(
+        PromptClarificationMode::Supervisor.other(),
+        PromptClarificationMode::Live
+    );
+
+    let mut env = HashMap::new();
+    env.insert("PROMPT_CLARIFICATION_MODE".into(), "SUPERVISOR".into());
+    let sup_cfg = AppConfig::from_map(&env).unwrap();
+    assert_eq!(
+        sup_cfg.prompt_clarification_mode,
+        PromptClarificationMode::Supervisor
+    );
+
+    let mut bad_env = HashMap::new();
+    bad_env.insert("PROMPT_CLARIFICATION_MODE".into(), "hybrid".into());
+    assert!(AppConfig::from_map(&bad_env).is_err());
+
+    let entries: HashMap<String, Option<String>> = sup_cfg
+        .settings_entries()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    assert_eq!(
+        entries.get("prompt_clarification_mode"),
+        Some(&Some("supervisor".to_string()))
+    );
+    let roundtrip = AppConfig::from_settings_entries(
+        default_cfg.db_path.clone(),
+        default_cfg.socket_path.clone(),
+        &entries,
+    )
+    .unwrap();
+    assert_eq!(
+        roundtrip.prompt_clarification_mode,
+        PromptClarificationMode::Supervisor
+    );
+}
+
+#[test]
 fn chrome_config_defaults_and_env_overrides() {
     use hypersession_core::default_chrome_socket_path;
 

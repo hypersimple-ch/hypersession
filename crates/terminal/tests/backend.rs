@@ -176,6 +176,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, socket: Option<&str>, wid: Op
         worktree_path: None,
         branch_name: None,
         model: None,
+        effort: None,
         status: AgentStatus::Idle,
         previous_status: None,
         attention_since: None,
@@ -276,6 +277,14 @@ async fn dispatch_cancel_and_control_route_by_cli() {
     ));
     assert_eq!(
         calls[7],
+        Call::GetText {
+            socket: "unix:/tmp/k".into(),
+            window_id: 2,
+            lines: 8,
+        }
+    );
+    assert_eq!(
+        calls[8],
         Call::SendText {
             socket: "unix:/tmp/k".into(),
             window_id: 2,

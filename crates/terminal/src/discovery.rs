@@ -27,6 +27,8 @@ pub struct DiscoveredAgent {
     pub kitty_focused: Option<bool>,
     pub session_id: Option<String>,
     pub session_name: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub status: AgentStatus,
     pub ipc_socket: Option<PathBuf>,
 }
@@ -308,6 +310,8 @@ pub fn discover_agents(
                 kitty_focused: win.map(|w| w.is_focused),
                 session_id: raw.session_id,
                 session_name,
+                model: None,
+                effort: None,
                 status: map_descriptor_state(raw.state.as_deref()),
                 ipc_socket: raw.ipc_socket,
             });
@@ -414,6 +418,8 @@ pub fn discover_agents(
                 kitty_focused: win.map(|w| w.is_focused),
                 session_id,
                 session_name,
+                model: None,
+                effort: None,
                 status: sb_status,
                 ipc_socket: None,
             });

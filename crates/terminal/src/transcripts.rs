@@ -191,7 +191,7 @@ fn extract_xml_tag<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
-fn extract_agy_recorded_answer(content: &str) -> Option<String> {
+pub(crate) fn extract_agy_recorded_answer(content: &str) -> Option<String> {
     let mut answers = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -638,4 +638,78 @@ fn read_omp_session_header(path: &Path) -> Option<OmpSessionHeader> {
         }
     }
     None
+}
+
+/// Extracts the latest `model_change` (`model`) and `thinking_level_change` (`thinkingLevel`)
+/// from the tail of an `omp` session JSONL file.
+pub fn read_omp_model_and_effort(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    let lines = read_tail_lines(path, DEFAULT_TAIL_BYTES).ok()?;
+    let mut model = None;
+    let mut effort = None;
+    for line in lines.iter().rev() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match val.get("type").and_then(Value::as_str) {
+            Some("model_change") if model.is_none() => {
+                model = val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            Some("thinking_level_change") if effort.is_none() => {
+                effort = val
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+        if model.is_some() && effort.is_some() {
+            break;
+        }
+    }
+    if model.is_none() && effort.is_none() {
+        None
+    } else {
+        Some((model, effort))
+    }
+}
+
+/// Reads the configured model and effort/thinking level from AGY's `settings.json`.
+pub fn read_agy_settings_model_and_effort(settings_path: &Path) -> Option<(String, Option<String>)> {
+    let raw = std::fs::read_to_string(settings_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let effort = if model.to_ascii_lowercase().contains("orchestrator") {
+        let orch = val.get("orchestrator");
+        let planner_effort = orch
+            .and_then(|o| o.get("planner"))
+            .and_then(Value::as_str)
+            .and_then(crate::adapters::infer_effort_from_model_name);
+        let executor_effort = orch
+            .and_then(|o| o.get("executor"))
+            .and_then(Value::as_str)
+            .and_then(crate::adapters::infer_effort_from_model_name);
+        match (planner_effort, executor_effort) {
+            (Some(p), Some(e)) => Some(format!("planner={p}, executor={e}")),
+            (Some(p), None) => Some(format!("planner={p}")),
+            (None, Some(e)) => Some(format!("executor={e}")),
+            (None, None) => None,
+        }
+    } else {
+        crate::adapters::infer_effort_from_model_name(&model)
+    };
+
+    Some((model, effort))
 }

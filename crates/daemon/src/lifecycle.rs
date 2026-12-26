@@ -467,6 +467,9 @@ impl DaemonRuntime {
             repo_path,
             worktree_path,
             branch_name,
+            effort: model
+                .as_deref()
+                .and_then(hypersession_terminal::infer_effort_from_model_name),
             model,
             status,
             previous_status: None,

@@ -22,7 +22,8 @@ pub use browser::{
     DEFAULT_SPECIAL_WORKSPACE, NoopBrowserBackend, normalize_web_tabs, validate_web_url,
 };
 pub use config::{
-    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
+    AppConfig, ConfigError, DEFAULT_AGENT_CLI, DEFAULT_GEMINI_VAD_SILENCE_DURATION_MS,
+    DEFAULT_PROMPT_CLARIFICATION_MODE, DEFAULT_TUI_FOCUS_SHORTCUT, ShortcutSpec,
     default_chrome_socket_path, default_db_path, default_socket_path, expand_tilde,
     legacy_dotenv_paths, log_path_for_db, parse_shortcut,
 };
@@ -47,11 +48,12 @@ pub use store::{
     ArchiveOutcome, LiveHandle, ResolveMode, RestoreHandle, Store, StoreError, StoreSnapshot,
 };
 pub use summarizer::{
-    HISTORY_COMPACTION_SYSTEM_PROMPT, MAX_COMPACTED_HISTORY_CHARS,
-    PROMPT_REFINEMENT_SYSTEM_PROMPT, PromptDialogueRole, PromptDialogueTurn,
-    PromptRefinementInput, PromptRefinementMode, SUMMARIZER_SYSTEM_PROMPT, SummaryInput,
-    SummaryResult, TranscriptExcerpt, TurnSummarizer, build_user_prompt, compact_text,
-    deterministic_compact_history, deterministic_fallback_refined_prompt,
-    deterministic_fallback_summary,
+    DEFAULT_MAX_CLARIFICATION_ROUNDS, HISTORY_COMPACTION_SYSTEM_PROMPT,
+    MAX_COMPACTED_HISTORY_CHARS, PROMPT_GATE_SYSTEM_PROMPT, PROMPT_REFINEMENT_SYSTEM_PROMPT,
+    PromptAgentContext, PromptDialogueRole, PromptDialogueTurn, PromptGateInput,
+    PromptGateOutcome, PromptRefinementInput, PromptRefinementMode, SUMMARIZER_SYSTEM_PROMPT,
+    SummaryInput, SummaryResult, TranscriptExcerpt, TurnSummarizer, build_user_prompt,
+    compact_text, deterministic_compact_history, deterministic_fallback_gate_prompt,
+    deterministic_fallback_refined_prompt, deterministic_fallback_summary,
 };
 pub use types::*;

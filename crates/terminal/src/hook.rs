@@ -137,6 +137,18 @@ struct AgyHookPayload {
     tool_input: Option<Value>,
     #[serde(default, rename = "toolInput")]
     tool_input_camel: Option<Value>,
+    #[serde(default, rename = "tool_response")]
+    tool_response: Option<Value>,
+    #[serde(default, rename = "toolResponse")]
+    tool_response_camel: Option<Value>,
+    #[serde(default, rename = "tool_result")]
+    tool_result: Option<Value>,
+    #[serde(default, rename = "toolResult")]
+    tool_result_camel: Option<Value>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    output: Option<Value>,
     #[serde(default, rename = "tool_use_id")]
     tool_use_id: Option<String>,
     #[serde(default, rename = "toolUseId")]
@@ -181,6 +193,16 @@ impl AgyHookPayload {
             .or(self.tool_use_id_camel.as_deref())
     }
 
+    fn tool_output(&self) -> Option<&Value> {
+        self.tool_response
+            .as_ref()
+            .or(self.tool_response_camel.as_ref())
+            .or(self.tool_result.as_ref())
+            .or(self.tool_result_camel.as_ref())
+            .or(self.result.as_ref())
+            .or(self.output.as_ref())
+    }
+
     fn transcript_path(&self) -> Option<PathBuf> {
         self.transcript_path
             .as_deref()
@@ -188,6 +210,59 @@ impl AgyHookPayload {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     }
+}
+
+fn compact_answer_text(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    const MAX_ANSWER_CHARS: usize = 500;
+    if collapsed.chars().count() <= MAX_ANSWER_CHARS {
+        Some(collapsed)
+    } else {
+        let mut out: String = collapsed.chars().take(MAX_ANSWER_CHARS - 1).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn extract_answer_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            if let Some(parsed) = crate::transcripts::extract_agy_recorded_answer(s) {
+                compact_answer_text(&parsed)
+            } else {
+                compact_answer_text(s)
+            }
+        }
+        Value::Object(map) => {
+            for key in ["answer", "answers", "output", "content", "text"] {
+                if let Some(val) = map.get(key)
+                    && let Some(extracted) = extract_answer_from_value(val)
+                {
+                    return Some(extracted);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(extract_answer_from_value)
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                compact_answer_text(&parts.join("; "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_post_tool_use_answer(payload: &AgyHookPayload) -> Option<String> {
+    payload.tool_output().and_then(extract_answer_from_value)
 }
 
 fn is_ask_question_tool(name: Option<&str>) -> bool {
@@ -672,9 +747,11 @@ pub fn handle_agy_hook(stdin_json: &str, env: &HookEnv) -> &'static str {
         "PostToolUse" => {
             if is_ask_question_tool(payload.tool_name()) {
                 state = "working".to_string();
+                let answer = extract_post_tool_use_answer(&payload);
                 events_to_send.push(AgentEvent::QuestionAnswered {
                     cli: AgentCli::Agy,
                     pid,
+                    answer,
                 });
             }
         }

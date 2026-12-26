@@ -26,6 +26,7 @@ pub fn sample_agent(id: &str, cli: AgentCli, pid: u32) -> Agent {
         worktree_path: None,
         branch_name: None,
         model: None,
+        effort: None,
         status: AgentStatus::Idle,
         previous_status: None,
         attention_since: None,

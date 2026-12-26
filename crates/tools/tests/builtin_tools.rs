@@ -413,6 +413,7 @@ async fn all_14_builtin_tools_match_schemas_groups_and_execute_against_daemon_ru
             worktree_path: None,
             branch_name: None,
             model: None,
+            effort: None,
             status: AgentStatus::Completed,
             previous_status: None,
             attention_since: None,
@@ -724,6 +725,7 @@ async fn call_skill_tool_handles_dispatch_ambiguity_and_not_found() {
             worktree_path: None,
             branch_name: None,
             model: None,
+            effort: None,
             status: AgentStatus::Idle,
             previous_status: None,
             attention_since: None,
@@ -911,6 +913,7 @@ async fn agent_tools_return_compact_agent_json_including_call_skill() {
             worktree_path: Some(dir.path().join("wt")),
             branch_name: Some("agent/compact".into()),
             model: Some("anthropic/claude-sonnet-5-5".into()),
+            effort: None,
             status: AgentStatus::Running,
             previous_status: None,
             attention_since: None,
@@ -1094,6 +1097,7 @@ async fn read_agent_context_enforces_budgets_and_omits_transcript_path() {
             worktree_path: None,
             branch_name: Some("agent/ctx".into()),
             model: None,
+            effort: None,
             status: AgentStatus::Running,
             previous_status: None,
             attention_since: None,
@@ -1211,6 +1215,7 @@ async fn dispatch_to_agent_exposes_remaining_questions_and_supports_multi_select
         worktree_path: None,
         branch_name: Some("main".into()),
         model: None,
+        effort: None,
         status: AgentStatus::NeedsInput,
         previous_status: None,
         attention_since: None,
@@ -1397,6 +1402,7 @@ async fn single_agent_tools_auto_focus_and_present_explicit_target() {
         worktree_path: Some(repo.clone()),
         branch_name: Some("main".into()),
         model: Some("anthropic/claude-sonnet-live".into()),
+        effort: None,
         status: AgentStatus::Completed,
         previous_status: None,
         attention_since: None,
@@ -1611,6 +1617,7 @@ async fn list_agents_includes_previous_status_for_interrupted_agents() {
         worktree_path: None,
         branch_name: Some("agent/stopped".into()),
         model: None,
+        effort: None,
         status: AgentStatus::Interrupted,
         previous_status: Some(AgentStatus::Running),
         attention_since: None,
@@ -1638,6 +1645,7 @@ async fn list_agents_includes_previous_status_for_interrupted_agents() {
         worktree_path: None,
         branch_name: None,
         model: None,
+        effort: None,
         status: AgentStatus::Idle,
         previous_status: None,
         attention_since: None,
@@ -1711,6 +1719,7 @@ async fn restore_agent_tool_supports_single_batch_overrides_and_validation() {
             worktree_path: None,
             branch_name: None,
             model: None,
+            effort: None,
             status: AgentStatus::Interrupted,
             previous_status: Some(prev),
             attention_since: None,
@@ -1855,6 +1864,7 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
         worktree_path: None,
         branch_name: None,
         model: Some("gemini-pro-orchestrator-neon".into()),
+        effort: None,
         status: AgentStatus::Idle,
         previous_status: None,
         attention_since: None,
@@ -1882,6 +1892,7 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
         )
         .await;
     assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["agent"]["effort"], "executor:low".replace("executor:", "executor="));
     assert_eq!(
         *backend.controls.lock().unwrap(),
         vec![ControlCall {
@@ -1889,6 +1900,18 @@ async fn control_agent_cli_set_effort_encodes_role_and_rejects_invalid_role() {
             action: CliControlAction::SetEffort("executor:low".to_string()),
         }]
     );
+
+    let listed = registry
+        .execute("list_agents", json!({}), ToolContext::default())
+        .await;
+    assert_eq!(listed["ok"], true, "{listed}");
+    let listed_agent = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "a-eff")
+        .unwrap();
+    assert_eq!(listed_agent["effort"], "executor=low");
 
     let bad = registry
         .execute(
@@ -1947,6 +1970,28 @@ fn builtin_tool_policies_match_contract() {
     assert!(!registry.waits_for_focus_changes("list_agents"));
     assert!(registry.deduplicates_dispatch("dispatch_to_agent"));
     assert!(!registry.deduplicates_dispatch("call_skill"));
+
+    // Optional skip_clarification boolean exposed on dispatch_to_agent, call_skill, create_agent.
+    let specs: std::collections::HashMap<_, _> = registry
+        .active_specs()
+        .into_iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    for tool_name in ["dispatch_to_agent", "call_skill", "create_agent"] {
+        let spec = &specs[tool_name];
+        assert_eq!(
+            spec.parameters["properties"]["skip_clarification"]["type"],
+            "boolean",
+            "{tool_name} must expose optional skip_clarification: boolean"
+        );
+        let required = spec.parameters["required"]
+            .as_array()
+            .expect("required must be an array");
+        assert!(
+            !required.iter().any(|v| v == "skip_clarification"),
+            "{tool_name}.skip_clarification must be optional"
+        );
+    }
 
     // Argument normalization: call_skill removes empty or whitespace-only prompt.
     let mut skill_args = json!({ "skill": "code-review", "prompt": "   " });

@@ -187,6 +187,7 @@ fn ctl_list_stopped_and_restore_flags_roundtrip() {
             worktree_path: Some(dir.path().join("missing-wt")),
             branch_name: Some("agent/milou".into()),
             model: None,
+            effort: None,
             status: hypersession_core::AgentStatus::Interrupted,
             previous_status: Some(hypersession_core::AgentStatus::Running),
             attention_since: None,

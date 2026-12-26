@@ -119,6 +119,10 @@ impl Tool for DispatchToAgentTool {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
                         "description": "Delivery mode: default 'steer' (steers omp immediately; delivers mid-turn to agy after the current step without waiting for turn end or cancelling). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
+                    },
+                    "skip_clarification": {
+                        "type": "boolean",
+                        "description": "Set true only when the user explicitly asks to send directly or skip clarification questions."
                     }
                 },
                 "required": []
@@ -244,6 +248,10 @@ impl Tool for CallSkillTool {
                         "type": "string",
                         "enum": ["steer", "queue", "interrupt"],
                         "description": "Delivery mode: default 'steer' (delivers mid-turn without cancelling on both omp and agy). Use 'queue' to defer delivery until the Agent stops its current turn on both omp and agy, and 'interrupt' only on explicit user stop/override request."
+                    },
+                    "skip_clarification": {
+                        "type": "boolean",
+                        "description": "Set true only when the user explicitly asks to send directly or skip clarification questions."
                     }
                 },
                 "required": ["skill"]
@@ -392,11 +400,11 @@ impl Tool for ControlAgentCliTool {
                         "enum": ["set_model", "set_effort", "set_plan_mode", "compact", "clear"],
                         "description": "CLI control action to execute."
                     },
-                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode." },
+                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode. For set_effort, pass a single level: minimal, low, medium, high, xhigh, or max (never combined values like 'high-medium')." },
                     "role": {
                         "type": "string",
                         "enum": ["planner", "executor", "both"],
-                        "description": "Optional Orchestrator role for set_effort on AGY (defaults to planner when Orchestrator is active)."
+                        "description": "Optional Orchestrator role for set_effort on AGY (defaults to planner when Orchestrator is active). Call set_effort separately for planner and executor when they need different levels."
                     }
                 },
                 "required": ["action"]

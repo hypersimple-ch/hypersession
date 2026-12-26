@@ -18,7 +18,8 @@ use hypersession_core::{
     Agent, AgentStatus, AppConfig, AttentionItem, BrowserBackend, BrowserCloseResult,
     BrowserError, BrowserFocusResult, BrowserHideResult, BrowserListResult, BrowserOpenRequest,
     BrowserOpenResult, ContextUsage, CtlRequest, CtlResponse, DaemonStatus, NoopBrowserBackend,
-    OrchestratorMessage, OrchestratorRole, ProjectResolveError, Store, TurnSummarizer, VoiceState,
+    OrchestratorMessage, OrchestratorRole, ProjectResolveError, PromptClarificationMode, Store,
+    TurnSummarizer, VoiceState,
 };
 use hypersession_terminal::{
     AgentBackend, DiscoveredAgent, FocusTuiOutcome, GitError, TransportError, TuiFocusController,
@@ -116,6 +117,7 @@ pub struct DaemonRuntime {
     events: EventProcessor,
     event_tx: broadcast::Sender<RuntimeEvent>,
     voice_ui: Mutex<VoiceUiState>,
+    prompt_clarification_mode: Mutex<PromptClarificationMode>,
     tui_window: Mutex<Option<TuiWindowTarget>>,
     tui_focus: Mutex<Option<Arc<TuiFocusController>>>,
     shortcut_sync: Mutex<Option<ShortcutSyncHook>>,
@@ -168,6 +170,7 @@ impl DaemonRuntime {
             events: EventProcessor::new(summarizer),
             event_tx,
             voice_ui: Mutex::new(VoiceUiState::new(config.voice_provider)),
+            prompt_clarification_mode: Mutex::new(config.prompt_clarification_mode),
             tui_window: Mutex::new(None),
             tui_focus: Mutex::new(None),
             shortcut_sync: Mutex::new(None),
@@ -309,9 +312,26 @@ impl DaemonRuntime {
         self.events.summarizer()
     }
 
+    pub fn prompt_clarification_mode(&self) -> PromptClarificationMode {
+        *self
+            .prompt_clarification_mode
+            .lock()
+            .expect("prompt_clarification_mode mutex poisoned")
+    }
+
+    /// Updates the live prompt clarification mode without emitting a revision notification.
+    pub fn set_prompt_clarification_mode(&self, mode: PromptClarificationMode) {
+        *self
+            .prompt_clarification_mode
+            .lock()
+            .expect("prompt_clarification_mode mutex poisoned") = mode;
+    }
+
     /// Applies updated configuration values to the live `TurnSummarizer` and
-    /// notifies subscribers so attached orchestrators refresh settings immediately.
+    /// prompt clarification mode, then notifies subscribers so attached
+    /// orchestrators refresh settings immediately.
     pub fn apply_settings_config(&self, config: &AppConfig) {
+        self.set_prompt_clarification_mode(config.prompt_clarification_mode);
         self.events.summarizer().apply_config(config);
         self.notify_changed();
     }
@@ -615,6 +635,14 @@ impl DaemonRuntime {
                     next.session_name = item.session_name.clone();
                     dirty = true;
                 }
+                if item.model.is_some() && next.model != item.model {
+                    next.model = item.model.clone();
+                    dirty = true;
+                }
+                if item.effort.is_some() && next.effort != item.effort {
+                    next.effort = item.effort.clone();
+                    dirty = true;
+                }
                 if next.name != item.name && next.adopted {
                     next.name = item.name.clone();
                     dirty = true;
@@ -653,6 +681,12 @@ impl DaemonRuntime {
                 if item.session_name.is_some() {
                     next.session_name = item.session_name.clone();
                 }
+                if item.model.is_some() {
+                    next.model = item.model.clone();
+                }
+                if item.effort.is_some() {
+                    next.effort = item.effort.clone();
+                }
                 if next.adopted {
                     next.name = item.name.clone();
                 }
@@ -689,7 +723,8 @@ impl DaemonRuntime {
                     repo_path,
                     worktree_path,
                     branch_name,
-                    model: None,
+                    model: item.model.clone(),
+                    effort: item.effort.clone(),
                     status: item.status,
                     previous_status: None,
                     attention_since: None,
@@ -705,6 +740,78 @@ impl DaemonRuntime {
                 matched_live_ids.insert(id.clone());
                 fresh_existing.push(agent);
                 report.adopted.push(id);
+            }
+        }
+
+        // Sync manually navigated or dismissed pending questions for live NeedsInput agents.
+        for agent in fresh_existing.iter().cloned() {
+            if agent.status != AgentStatus::NeedsInput {
+                continue;
+            }
+            let Some(mut pq) = agent.pending_question.clone() else {
+                continue;
+            };
+            match self
+                .backend
+                .inspect_pending_question_screen(&agent, &pq)
+                .await
+            {
+                Some(hypersession_terminal::ScreenQuestionState::ShowingItem(idx))
+                    if idx != pq.current_index =>
+                {
+                    pq.sync_to_index(idx);
+                    let needs = pq.current_item().map(|it| {
+                        format!(
+                            "Question {}/{}: {}",
+                            pq.current_index + 1,
+                            pq.total_questions(),
+                            it.question
+                        )
+                    });
+                    if self
+                        .store
+                        .sync_manual_question_progress(&agent.id, &pq, needs.as_deref(), &now)?
+                        .is_some()
+                    {
+                        report.updated.push(agent.id);
+                    }
+                }
+                Some(hypersession_terminal::ScreenQuestionState::ShowingSubmitConfirmation) => {
+                    let needs =
+                        Some("Review and submit answers (confirm in terminal or reply to submit)");
+                    if agent.needs_from_user.as_deref() != needs
+                        && self
+                            .store
+                            .sync_manual_question_progress(&agent.id, &pq, needs, &now)?
+                            .is_some()
+                    {
+                        report.updated.push(agent.id);
+                    }
+                }
+                Some(hypersession_terminal::ScreenQuestionState::Dismissed) => {
+                    let past_grace = chrono::DateTime::parse_from_rfc3339(&pq.created_at)
+                        .map(|ts| {
+                            Utc::now().signed_duration_since(ts.with_timezone(&Utc))
+                                >= chrono::Duration::seconds(3)
+                        })
+                        .unwrap_or(false);
+                    if past_grace {
+                        let manual_summary =
+                            self.format_manual_question_answer_summary(&agent, None).await;
+                        if self
+                            .store
+                            .record_question_answered_with_summary(
+                                &agent.id,
+                                manual_summary.as_deref(),
+                                &now,
+                            )?
+                            .is_some()
+                        {
+                            report.updated.push(agent.id);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 

@@ -10,7 +10,7 @@ pub use hypersession_core::{
     GEMINI_LIVE_MODEL_FALLBACK_OPTIONS, OPENAI_REALTIME_MODEL_FALLBACK_OPTIONS, OptionChoice,
     SettingsOptionCatalog,
 };
-use hypersession_core::{AgentCli, AppConfig, VoiceProvider};
+use hypersession_core::{AgentCli, AppConfig, PromptClarificationMode, VoiceProvider};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -54,6 +54,11 @@ pub const VOICE_PROVIDER_OPTIONS: &[OptionChoice] = &[
     OptionChoice::static_choice("elevenlabs", "elevenlabs"),
     OptionChoice::static_choice("openai", "openai"),
     OptionChoice::static_choice("gemini", "gemini"),
+];
+
+pub const PROMPT_CLARIFICATION_MODE_OPTIONS: &[OptionChoice] = &[
+    OptionChoice::static_choice("live", "live"),
+    OptionChoice::static_choice("supervisor", "supervisor"),
 ];
 
 pub const DEFAULT_AGENT_MODEL_OPTIONS: &[OptionChoice] = &[
@@ -302,6 +307,7 @@ pub enum SettingsField {
     GeminiApiBaseUrl,
     SummarizerApiUrl,
     SummarizerModel,
+    PromptClarificationMode,
     ElevenlabsApiKey,
     OpenaiApiKey,
     GeminiApiKey,
@@ -332,6 +338,7 @@ impl SettingsField {
         Self::GeminiApiBaseUrl,
         Self::SummarizerApiUrl,
         Self::SummarizerModel,
+        Self::PromptClarificationMode,
         Self::ElevenlabsApiKey,
         Self::OpenaiApiKey,
         Self::GeminiApiKey,
@@ -359,7 +366,9 @@ impl SettingsField {
             | Self::GeminiVadSilenceDurationMs
             | Self::GeminiCustomVocabulary
             | Self::GeminiApiBaseUrl => SettingsSection::Voice,
-            Self::SummarizerApiUrl | Self::SummarizerModel => SettingsSection::Summarizer,
+            Self::SummarizerApiUrl
+            | Self::SummarizerModel
+            | Self::PromptClarificationMode => SettingsSection::Summarizer,
             Self::ElevenlabsApiKey
             | Self::OpenaiApiKey
             | Self::GeminiApiKey
@@ -391,6 +400,7 @@ impl SettingsField {
             Self::GeminiApiBaseUrl => "gemini_api_base_url",
             Self::SummarizerApiUrl => "summarizer_api_url",
             Self::SummarizerModel => "summarizer_model",
+            Self::PromptClarificationMode => "prompt_clarification_mode",
             Self::ElevenlabsApiKey => "elevenlabs_api_key",
             Self::OpenaiApiKey => "openai_api_key",
             Self::GeminiApiKey => "gemini_api_key",
@@ -399,13 +409,19 @@ impl SettingsField {
     }
 
     pub fn is_enum(self) -> bool {
-        matches!(self, Self::DefaultAgentCli | Self::VoiceProvider)
+        matches!(
+            self,
+            Self::DefaultAgentCli | Self::VoiceProvider | Self::PromptClarificationMode
+        )
     }
 
     pub fn is_strict_option(self) -> bool {
         matches!(
             self,
-            Self::DefaultAgentCli | Self::VoiceProvider | Self::GeminiThinkingLevel
+            Self::DefaultAgentCli
+                | Self::VoiceProvider
+                | Self::PromptClarificationMode
+                | Self::GeminiThinkingLevel
         )
     }
 
@@ -435,6 +451,7 @@ impl SettingsField {
             Self::SummarizerModel => Some(SUMMARIZER_MODEL_OPTIONS),
             Self::DefaultAgentCli
             | Self::VoiceProvider
+            | Self::PromptClarificationMode
             | Self::GeminiCustomVocabulary
             | Self::ProjectRoots
             | Self::ElevenlabsApiKey
@@ -651,6 +668,7 @@ impl SettingsState {
         fields.extend_from_slice(&[
             SettingsField::SummarizerApiUrl,
             SettingsField::SummarizerModel,
+            SettingsField::PromptClarificationMode,
             SettingsField::ElevenlabsApiKey,
             SettingsField::OpenaiApiKey,
             SettingsField::GeminiApiKey,
@@ -706,6 +724,9 @@ impl SettingsState {
         match field {
             SettingsField::DefaultAgentCli => Some(DEFAULT_AGENT_CLI_OPTIONS.to_vec()),
             SettingsField::VoiceProvider => Some(VOICE_PROVIDER_OPTIONS.to_vec()),
+            SettingsField::PromptClarificationMode => {
+                Some(PROMPT_CLARIFICATION_MODE_OPTIONS.to_vec())
+            }
             SettingsField::DefaultAgentModel => Some(
                 self.catalog
                     .agent_models_for(self.config.default_agent_cli)
@@ -869,6 +890,9 @@ impl SettingsState {
             SettingsField::GeminiApiBaseUrl => self.config.gemini_api_base_url.clone(),
             SettingsField::SummarizerApiUrl => self.config.summarizer_api_url.clone(),
             SettingsField::SummarizerModel => self.config.summarizer_model.clone(),
+            SettingsField::PromptClarificationMode => {
+                self.config.prompt_clarification_mode.as_str().to_string()
+            }
             SettingsField::ElevenlabsApiKey => {
                 self.config.elevenlabs_api_key.clone().unwrap_or_default()
             }
@@ -918,6 +942,10 @@ impl SettingsState {
                 if self.selected_index > max_idx {
                     self.selected_index = max_idx;
                 }
+            }
+            SettingsField::PromptClarificationMode => {
+                self.config.prompt_clarification_mode =
+                    self.config.prompt_clarification_mode.other();
             }
             _ => {}
         }
@@ -1084,6 +1112,16 @@ impl SettingsState {
                     self.config.summarizer_model = v;
                 }
             }
+            SettingsField::PromptClarificationMode => {
+                if let Some(v) = opt {
+                    self.config.prompt_clarification_mode = PromptClarificationMode::parse(&v)
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid prompt_clarification_mode '{v}' (expected 'live' or 'supervisor')"
+                            )
+                        })?;
+                }
+            }
             SettingsField::ElevenlabsApiKey => {
                 self.config.elevenlabs_api_key = opt;
             }
@@ -1110,7 +1148,8 @@ impl SettingsState {
             || self.config.project_roots != self.original.project_roots
             || self.config.summarizer_api_url != self.original.summarizer_api_url
             || self.config.summarizer_api_key != self.original.summarizer_api_key
-            || self.config.summarizer_model != self.original.summarizer_model;
+            || self.config.summarizer_model != self.original.summarizer_model
+            || self.config.prompt_clarification_mode != self.original.prompt_clarification_mode;
 
         let reconnect_changed = self.config.voice_provider != self.original.voice_provider
             || (self.config.voice_speed - self.original.voice_speed).abs() > f32::EPSILON

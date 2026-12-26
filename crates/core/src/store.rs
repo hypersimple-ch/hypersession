@@ -142,6 +142,7 @@ impl Store {
                 worktree_path TEXT,
                 branch_name TEXT,
                 model TEXT,
+                effort TEXT,
                 status TEXT NOT NULL,
                 previous_status TEXT,
                 attention_since TEXT,
@@ -182,20 +183,22 @@ impl Store {
             "#,
         )?;
         // Idempotent migration for existing databases created before `session_name`,
-        // `previous_status`, `attention_since`, or `generation` existed.
-        let (has_session_name, has_previous_status, has_attention_since, has_generation) = {
+        // `previous_status`, `attention_since`, `generation`, or `effort` existed.
+        let (has_session_name, has_previous_status, has_attention_since, has_generation, has_effort) = {
             let mut stmt = conn.prepare("PRAGMA table_info(agents)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
             let mut found_session_name = false;
             let mut found_previous_status = false;
             let mut found_attention_since = false;
             let mut found_generation = false;
+            let mut found_effort = false;
             for col in cols {
                 match col?.as_str() {
                     "session_name" => found_session_name = true,
                     "previous_status" => found_previous_status = true,
                     "attention_since" => found_attention_since = true,
                     "generation" => found_generation = true,
+                    "effort" => found_effort = true,
                     _ => {}
                 }
             }
@@ -204,6 +207,7 @@ impl Store {
                 found_previous_status,
                 found_attention_since,
                 found_generation,
+                found_effort,
             )
         };
         if !has_session_name {
@@ -220,6 +224,9 @@ impl Store {
                 "ALTER TABLE agents ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !has_effort {
+            conn.execute("ALTER TABLE agents ADD COLUMN effort TEXT", [])?;
         }
 
         // Idempotent migration: backfill `attention_since` from legacy `attention_queue`
@@ -308,15 +315,15 @@ impl Store {
             INSERT INTO agents (
                 id, cli, name, adopted, pid, proc_start_time,
                 kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-                repo_path, worktree_path, branch_name, model, status, previous_status,
+                repo_path, worktree_path, branch_name, model, effort, status, previous_status,
                 attention_since, last_summary, needs_from_user, pending_question_json,
                 last_turn_source, last_cursor, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26
             )
             ON CONFLICT(id) DO UPDATE SET
                 cli = excluded.cli,
@@ -333,6 +340,7 @@ impl Store {
                 worktree_path = excluded.worktree_path,
                 branch_name = excluded.branch_name,
                 model = excluded.model,
+                effort = excluded.effort,
                 status = excluded.status,
                 previous_status = excluded.previous_status,
                 attention_since = {attention_since_case},
@@ -362,6 +370,7 @@ impl Store {
                 encoded.worktree_path,
                 agent.branch_name,
                 agent.model,
+                agent.effort,
                 agent.status.as_str(),
                 agent.previous_status.map(|s| s.as_str()),
                 encoded.initial_attention_since,
@@ -401,7 +410,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let encoded = EncodedAgent::from_agent(agent)?;
-        let attention_since_case = attention_since_case_sql("?16", "", "?23");
+        let attention_since_case = attention_since_case_sql("?17", "", "?24");
         let generation_expr = if bump_generation {
             "generation = generation + 1,"
         } else {
@@ -424,16 +433,17 @@ impl Store {
                 worktree_path = ?13,
                 branch_name = ?14,
                 model = ?15,
-                status = ?16,
-                previous_status = ?17,
+                effort = ?16,
+                status = ?17,
+                previous_status = ?18,
                 attention_since = {attention_since_case},
-                last_summary = ?18,
-                needs_from_user = ?19,
-                pending_question_json = ?20,
-                last_turn_source = ?21,
-                last_cursor = ?22,
+                last_summary = ?19,
+                needs_from_user = ?20,
+                pending_question_json = ?21,
+                last_turn_source = ?22,
+                last_cursor = ?23,
                 {generation_expr}
-                updated_at = ?23
+                updated_at = ?24
             WHERE id = ?1
               AND {status_predicate}
             "#
@@ -456,6 +466,7 @@ impl Store {
                 encoded.worktree_path,
                 agent.branch_name,
                 agent.model,
+                agent.effort,
                 agent.status.as_str(),
                 agent.previous_status.map(|s| s.as_str()),
                 agent.last_summary,
@@ -582,10 +593,12 @@ impl Store {
     }
 
     /// Atomically clears a live Agent's pending question after the user answers it,
-    /// transitions `NeedsInput` back to `Running`, and increments `generation`.
-    pub fn record_question_answered(
+    /// transitions `NeedsInput` back to `Running`, optionally records a manual-answer
+    /// `last_summary` when transitioning out of `NeedsInput`, and increments `generation`.
+    pub fn record_question_answered_with_summary(
         &self,
         agent_id: &str,
+        last_summary: Option<&str>,
         now: &str,
     ) -> Result<Option<u64>, StoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -595,6 +608,7 @@ impl Store {
             UPDATE agents
             SET pending_question_json = NULL,
                 needs_from_user = NULL,
+                last_summary = CASE WHEN status = 'needs_input' AND ?3 IS NOT NULL THEN ?3 ELSE last_summary END,
                 status = CASE WHEN status = 'needs_input' THEN 'running' ELSE status END,
                 attention_since = CASE WHEN status = 'needs_input' THEN NULL ELSE attention_since END,
                 generation = generation + 1,
@@ -602,7 +616,7 @@ impl Store {
             WHERE id = ?1
               AND status NOT IN ('archived', 'interrupted')
             "#,
-            params![agent_id, now],
+            params![agent_id, now, last_summary],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -614,6 +628,16 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(generation.max(0) as u64))
+    }
+
+    /// Atomically clears a live Agent's pending question after the user answers it,
+    /// transitions `NeedsInput` back to `Running`, and increments `generation`.
+    pub fn record_question_answered(
+        &self,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        self.record_question_answered_with_summary(agent_id, None, now)
     }
 
     /// Atomically records turn completion on a live Agent, defaulting `last_turn_source` to
@@ -786,6 +810,39 @@ impl Store {
         Ok(updated)
     }
 
+    /// Atomically updates a `NeedsInput` Agent's `pending_question` and `needs_from_user`
+    /// after manual terminal navigation, preserving `attention_since` and `last_turn_source`,
+    /// and incrementing `generation`.
+    pub fn sync_manual_question_progress(
+        &self,
+        agent_id: &str,
+        pending_question: &PendingQuestion,
+        needs_from_user: Option<&str>,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        let pending_json = serde_json::to_string(pending_question)?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            r#"
+            UPDATE agents
+            SET pending_question_json = ?2,
+                needs_from_user = ?3,
+                generation = generation + 1,
+                updated_at = ?4
+            WHERE id = ?1
+              AND status = 'needs_input'
+            "#,
+            params![agent_id, pending_json, needs_from_user, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let updated = get_agent_with_conn(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Atomically updates an Agent's `branch_name` without overwriting concurrent lifecycle fields.
     pub fn update_agent_branch(
         &self,
@@ -819,17 +876,48 @@ impl Store {
         model: &str,
         now: &str,
     ) -> Result<Option<Agent>, StoreError> {
+        self.update_agent_model_and_effort(agent_id, Some(model), None, false, now)
+    }
+
+    /// Atomically updates an Agent's `model` and/or `effort` without overwriting concurrent
+    /// lifecycle fields. When `clear_effort` is true and `effort` is `None`, clears `effort`
+    /// to `NULL`.
+    pub fn update_agent_model_and_effort(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        clear_effort: bool,
+        now: &str,
+    ) -> Result<Option<Agent>, StoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            r#"
-            UPDATE agents
-            SET model = ?2,
-                updated_at = ?3
-            WHERE id = ?1
-            "#,
-            params![agent_id, model, now],
-        )?;
+        let changed = match (model, effort, clear_effort) {
+            (Some(m), Some(e), _) => tx.execute(
+                "UPDATE agents SET model = ?2, effort = ?3, updated_at = ?4 WHERE id = ?1",
+                params![agent_id, m, e, now],
+            )?,
+            (Some(m), None, true) => tx.execute(
+                "UPDATE agents SET model = ?2, effort = NULL, updated_at = ?3 WHERE id = ?1",
+                params![agent_id, m, now],
+            )?,
+            (Some(m), None, false) => tx.execute(
+                "UPDATE agents SET model = ?2, updated_at = ?3 WHERE id = ?1",
+                params![agent_id, m, now],
+            )?,
+            (None, Some(e), _) => tx.execute(
+                "UPDATE agents SET effort = ?2, updated_at = ?3 WHERE id = ?1",
+                params![agent_id, e, now],
+            )?,
+            (None, None, true) => tx.execute(
+                "UPDATE agents SET effort = NULL, updated_at = ?2 WHERE id = ?1",
+                params![agent_id, now],
+            )?,
+            (None, None, false) => tx.execute(
+                "UPDATE agents SET updated_at = ?2 WHERE id = ?1",
+                params![agent_id, now],
+            )?,
+        };
         if changed == 0 {
             return Ok(None);
         }
@@ -1526,7 +1614,7 @@ fn get_agent_with_conn(conn: &Connection, id: &str) -> Result<Option<Agent>, Sto
         SELECT
             id, cli, name, adopted, pid, proc_start_time,
             kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-            repo_path, worktree_path, branch_name, model, status, previous_status,
+            repo_path, worktree_path, branch_name, model, effort, status, previous_status,
             attention_since, last_summary, needs_from_user, pending_question_json,
             last_turn_source, last_cursor, created_at, updated_at
         FROM agents
@@ -1574,7 +1662,7 @@ fn list_agents_with_conn(
         SELECT
             id, cli, name, adopted, pid, proc_start_time,
             kitty_socket, kitty_window_id, session_id, session_name, transcript_path,
-            repo_path, worktree_path, branch_name, model, status, previous_status,
+            repo_path, worktree_path, branch_name, model, effort, status, previous_status,
             attention_since, last_summary, needs_from_user, pending_question_json,
             last_turn_source, last_cursor, created_at, updated_at
         FROM agents
@@ -1627,16 +1715,17 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
     let worktree_path: Option<String> = row.get(12)?;
     let branch_name: Option<String> = row.get(13)?;
     let model: Option<String> = row.get(14)?;
-    let status_raw: String = row.get(15)?;
-    let previous_status_raw: Option<String> = row.get(16)?;
-    let attention_since: Option<String> = row.get(17)?;
-    let last_summary: Option<String> = row.get(18)?;
-    let needs_from_user: Option<String> = row.get(19)?;
-    let pending_json: Option<String> = row.get(20)?;
-    let last_turn_source_raw: Option<String> = row.get(21)?;
-    let last_cursor: Option<String> = row.get(22)?;
-    let created_at: String = row.get(23)?;
-    let updated_at: String = row.get(24)?;
+    let effort: Option<String> = row.get(15)?;
+    let status_raw: String = row.get(16)?;
+    let previous_status_raw: Option<String> = row.get(17)?;
+    let attention_since: Option<String> = row.get(18)?;
+    let last_summary: Option<String> = row.get(19)?;
+    let needs_from_user: Option<String> = row.get(20)?;
+    let pending_json: Option<String> = row.get(21)?;
+    let last_turn_source_raw: Option<String> = row.get(22)?;
+    let last_cursor: Option<String> = row.get(23)?;
+    let created_at: String = row.get(24)?;
+    let updated_at: String = row.get(25)?;
 
     let parse = || -> Result<Agent, StoreError> {
         let cli = AgentCli::parse(&cli_raw).ok_or(StoreError::InvalidEnum {
@@ -1681,6 +1770,7 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Agent, Store
             worktree_path: worktree_path.map(PathBuf::from),
             branch_name,
             model,
+            effort,
             status,
             previous_status,
             attention_since,

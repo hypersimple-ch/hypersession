@@ -15,8 +15,8 @@ use crate::discovery::{DiscoveredAgent, DiscoveryPaths, discover_agents};
 use crate::installer::{default_agy_settings_path, ensure_agy_workspace_trusted};
 use crate::proc::is_pid_alive_with_start_time;
 use crate::questions::{
-    AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput,
-    answer_agent_questions_with_delay,
+    AnswerQuestionResult, DEFAULT_QUESTION_SETTLE_DELAY, QuestionAnswerInput, ScreenQuestionState,
+    answer_agent_questions_with_delay, inspect_agent_question_screen,
 };
 use crate::run_agent::consume_clean_exit_marker;
 use crate::skills::{SkillEntry, SkillSearchPaths, discover_skills};
@@ -199,6 +199,11 @@ pub trait AgentBackend: Send + Sync {
 
     async fn list_models(&self, agents: &[Agent]) -> Result<Vec<String>, TransportError>;
 
+    /// Best-effort live probe of an Agent's current `(model, effort)` after controls or sync.
+    async fn probe_model_info(&self, _agent: &Agent) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
     async fn read_context(
         &self,
         agent: &Agent,
@@ -216,6 +221,16 @@ pub trait AgentBackend: Send + Sync {
     /// Optional check for whether the Agent's UI surface currently has user focus
     /// (used for ADR-0003 silent keyboard-completion routing).
     async fn is_agent_focused(&self, agent: &Agent) -> Option<bool>;
+
+    /// Optional inspection of the Agent's live terminal screen to detect whether a
+    /// `PendingQuestion` has been manually advanced, is at submit confirmation, or dismissed.
+    async fn inspect_pending_question_screen(
+        &self,
+        _agent: &Agent,
+        _question: &PendingQuestion,
+    ) -> Option<ScreenQuestionState> {
+        None
+    }
 }
 
 fn agent_target(agent: &Agent) -> AgentTarget<'_> {
@@ -529,10 +544,56 @@ impl AgentBackend for KittyAgentBackend {
             _ => false,
         };
 
-        let discovered = discover_agents(&self.discovery_paths, &kitty_windows)
-            .into_iter()
-            .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
-            .collect();
+        let mut discovered: Vec<DiscoveredAgent> =
+            discover_agents(&self.discovery_paths, &kitty_windows)
+                .into_iter()
+                .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
+                .collect();
+
+        for item in &mut discovered {
+            match item.cli {
+                AgentCli::Agy => {
+                    let live = if let (Some(sock), Some(wid)) =
+                        (item.kitty_socket.as_deref(), item.kitty_window_id)
+                        && reachable_sockets.contains(sock)
+                    {
+                        self.transport
+                            .get_text(sock, wid, 8)
+                            .await
+                            .ok()
+                            .and_then(|screen| {
+                                crate::adapters::parse_agy_statusline_model_and_effort(&screen)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((model, effort)) = live.or_else(|| {
+                        self.agy_settings_path
+                            .as_deref()
+                            .and_then(crate::transcripts::read_agy_settings_model_and_effort)
+                    }) {
+                        item.model = Some(model);
+                        item.effort = effort;
+                    }
+                }
+                AgentCli::Omp => {
+                    if let Some(sessions_dir) = default_omp_sessions_dir() {
+                        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                        if let Some(path) = resolve_omp_transcript_path(
+                            &sessions_dir,
+                            &item.cwd,
+                            item.session_id.as_deref(),
+                            home_dir.as_deref(),
+                        ) && let Some((model, effort)) =
+                            crate::transcripts::read_omp_model_and_effort(&path)
+                        {
+                            item.model = model;
+                            item.effort = effort;
+                        }
+                    }
+                }
+            }
+        }
 
         let is_window_open_reachable = |socket: &Option<String>, window_id: Option<u64>| match (
             socket,
@@ -711,6 +772,15 @@ impl AgentBackend for KittyAgentBackend {
         .await
     }
 
+    async fn inspect_pending_question_screen(
+        &self,
+        agent: &Agent,
+        question: &PendingQuestion,
+    ) -> Option<ScreenQuestionState> {
+        let target = agent_target(agent);
+        inspect_agent_question_screen(self.transport.as_ref(), target, question).await
+    }
+
     async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {
         let target = agent_target(agent);
         match agent.cli {
@@ -761,6 +831,46 @@ impl AgentBackend for KittyAgentBackend {
             }
         }
         Ok(models)
+    }
+
+    async fn probe_model_info(&self, agent: &Agent) -> Option<(Option<String>, Option<String>)> {
+        match agent.cli {
+            AgentCli::Agy => {
+                let live = if let (Some(sock), Some(wid)) =
+                    (agent.kitty_socket.as_deref(), agent.kitty_window_id)
+                {
+                    self.transport
+                        .get_text(sock, wid, 8)
+                        .await
+                        .ok()
+                        .and_then(|screen| {
+                            crate::adapters::parse_agy_statusline_model_and_effort(&screen)
+                        })
+                } else {
+                    None
+                };
+                live.or_else(|| {
+                    self.agy_settings_path
+                        .as_deref()
+                        .and_then(crate::transcripts::read_agy_settings_model_and_effort)
+                })
+                .map(|(m, e)| (Some(m), e))
+            }
+            AgentCli::Omp => {
+                let path = agent.transcript_path.clone().or_else(|| {
+                    let sessions_dir = default_omp_sessions_dir()?;
+                    let cwd = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
+                    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                    resolve_omp_transcript_path(
+                        &sessions_dir,
+                        cwd,
+                        agent.session_id.as_deref(),
+                        home_dir.as_deref(),
+                    )
+                })?;
+                crate::transcripts::read_omp_model_and_effort(&path)
+            }
+        }
     }
 
     async fn read_context(

@@ -26,7 +26,8 @@ pub use adapters::{
     AgyDispatchConfig, AgyQueuedMessagesMode, AgentTarget, CliControlAction,
     DEFAULT_AGY_ALTERNATE_SUBMIT_KEY, cancel_agy, cancel_omp, control_agy,
     control_agy_with_delay, control_omp, dispatch_agy, dispatch_agy_slash_command_with_config,
-    dispatch_agy_with_config, dispatch_omp, dispatch_slash_command, list_omp_models,
+    dispatch_agy_with_config, dispatch_omp, dispatch_slash_command, format_updated_effort,
+    infer_effort_from_model_name, list_omp_models, parse_agy_statusline_model_and_effort,
 };
 pub use backend::{
     AgentBackend, AgentContext, AgentLivenessReport, DEFAULT_RESTORE_PROMPT, KittyAgentBackend,
@@ -65,10 +66,10 @@ pub use kitty::{
 };
 pub use proc::{is_pid_alive_with_start_time, parse_proc_stat};
 pub use questions::{
-    AnswerDeliveryMethod, AnswerQuestionResult, QuestionAnswerInput,
+    AnswerDeliveryMethod, AnswerQuestionResult, QuestionAnswerInput, ScreenQuestionState,
     answer_agent_question_with_cli, answer_agent_questions_with_delay, answer_agy_question,
-    answer_omp_question, is_other_option, match_item_multi_options, match_item_option,
-    match_question_option,
+    answer_omp_question, detect_screen_question_state, inspect_agent_question_screen,
+    is_other_option, match_item_multi_options, match_item_option, match_question_option,
 };
 pub use run_agent::{
     RunAgentEnv, clean_exit_marker_path, consume_clean_exit_marker, run_agent,
@@ -82,8 +83,8 @@ pub use skills::{
 };
 pub use transcripts::{
     TranscriptEntry, TranscriptRole, lookup_agy_conversation_title, omp_cwd_slug,
-    read_agy_transcript_tail, read_omp_transcript_tail, read_transcript_tail,
-    resolve_omp_transcript_path,
+    read_agy_settings_model_and_effort, read_agy_transcript_tail, read_omp_model_and_effort,
+    read_omp_transcript_tail, read_transcript_tail, resolve_omp_transcript_path,
 };
 pub use transport::{
     KittyForegroundProcess, KittyWindowInfo, OmpIpcRequest, OmpIpcResponse, TerminalTransport,

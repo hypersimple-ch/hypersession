@@ -196,6 +196,7 @@ async fn tui_renders_all_panes_and_handles_m_p_q_ctrl_c() {
         worktree_path: None,
         branch_name: Some("feat/auth".into()),
         model: None,
+        effort: None,
         status: AgentStatus::Running,
         previous_status: None,
         attention_since: None,
@@ -571,6 +572,7 @@ async fn tui_agents_pane_selection_and_enter_switches_focus_preserving_attention
             worktree_path: None,
             branch_name: Some(branch.into()),
             model: None,
+            effort: None,
             status: AgentStatus::Running,
             previous_status: None,
             attention_since: None,
@@ -1406,6 +1408,68 @@ fn settings_save_notice_reports_summarizer_changes_apply_immediately() {
 }
 
 #[test]
+fn settings_renders_and_cycles_prompt_clarification_mode_with_immediate_notice() {
+    use hypersession_core::PromptClarificationMode;
+
+    let base = AppConfig::defaults(PathBuf::from("/tmp/hs.db"), PathBuf::from("/tmp/hs.sock"));
+    let mut state = SettingsState::new(base.clone());
+    assert!(SettingsField::PromptClarificationMode.is_enum());
+    assert_eq!(
+        SettingsField::PromptClarificationMode.key(),
+        "prompt_clarification_mode"
+    );
+    assert_eq!(
+        state.field_raw_value(SettingsField::PromptClarificationMode),
+        "live"
+    );
+
+    state.toggle_enum(SettingsField::PromptClarificationMode);
+    assert_eq!(
+        state.config.prompt_clarification_mode,
+        PromptClarificationMode::Supervisor
+    );
+    let notice = state.save_notice();
+    assert!(
+        notice.contains("immediately") && !notice.contains("reconnect"),
+        "expected immediate live save notice, got: {notice}"
+    );
+
+    state.toggle_enum(SettingsField::PromptClarificationMode);
+    assert_eq!(
+        state.config.prompt_clarification_mode,
+        PromptClarificationMode::Live
+    );
+
+    assert!(
+        state
+            .apply_field_value(SettingsField::PromptClarificationMode, "supervisor")
+            .is_ok()
+    );
+    assert_eq!(
+        state.config.prompt_clarification_mode,
+        PromptClarificationMode::Supervisor
+    );
+    assert!(
+        state
+            .apply_field_value(SettingsField::PromptClarificationMode, "invalid")
+            .is_err()
+    );
+
+    let frontend = FakeFrontend::new(empty_snapshot(VoiceProvider::Gemini));
+    let tui_state = TuiState {
+        settings: Some(state),
+        ..TuiState::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(110, 46)).unwrap();
+    terminal
+        .draw(|frame| render_snapshot_with_state(frame, &frontend.snapshot(), &tui_state))
+        .unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("prompt_clarification_mode"), "{text}");
+    assert!(text.contains("supervisor"), "{text}");
+}
+
+#[test]
 fn tui_renders_summarizer_state_badges() {
     use hypersession_core::ContextUsage;
 
@@ -1475,6 +1539,7 @@ fn tui_agents_pane_shows_session_name_hides_cli_and_dims_branch() {
         worktree_path: None,
         branch_name: Some("feat/auth".into()),
         model: None,
+        effort: None,
         status: AgentStatus::Running,
         previous_status: None,
         attention_since: None,
@@ -1503,6 +1568,7 @@ fn tui_agents_pane_shows_session_name_hides_cli_and_dims_branch() {
         worktree_path: None,
         branch_name: None,
         model: None,
+        effort: None,
         status: AgentStatus::Idle,
         previous_status: None,
         attention_since: None,
@@ -1613,6 +1679,7 @@ fn tui_renders_interrupted_badge_and_prior_status_when_space_permits() {
         worktree_path: None,
         branch_name: Some("fix/crash".into()),
         model: None,
+        effort: None,
         status: AgentStatus::Interrupted,
         previous_status: Some(AgentStatus::Running),
         attention_since: None,
@@ -1805,6 +1872,7 @@ fn make_agent(
         worktree_path: None,
         branch_name: Some("main".into()),
         model: None,
+        effort: None,
         status,
         previous_status: None,
         attention_since: attention_since.map(str::to_string),

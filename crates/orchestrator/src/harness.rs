@@ -21,10 +21,13 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::tool_runner::{CompletedToolOutcome, ToolCompletion, ToolRunner};
+use crate::prompt::prompt_clarification_mode_from_entries;
+use crate::tool_runner::{
+    CompletedToolOutcome, ToolCompletion, ToolRunner, is_active_focus_switch,
+};
 use crate::transcript_buffer::TranscriptBuffer;
 use crate::visual_focus::{AgentRef, VisualFocusFollower};
-use crate::{PromptProfile, build_session_config, compact_orchestrator_history};
+use crate::{PromptProfile, build_session_config_with_mode, compact_orchestrator_history};
 
 const AUDIO_RING_CAPACITY: usize = 48_000 * 30;
 const TOOL_PROGRESS_CAPACITY: usize = 128;
@@ -126,6 +129,7 @@ pub struct OrchestratorHarness {
     last_voice_enabled: bool,
     last_runtime_provider: VoiceProvider,
     last_ptt: bool,
+    last_focused_agent_id: Option<String>,
     pending_tools_sync: bool,
     last_synced_tools: Vec<ToolSpec>,
     pending_instructions_sync: bool,
@@ -147,6 +151,7 @@ impl OrchestratorHarness {
         config: HarnessConfig,
     ) -> Self {
         let initial_status = runtime.status();
+        let last_focused_agent_id = runtime.store().get_focus().ok().flatten();
         let gates = Arc::new(AudioGates::new(initial_status.muted));
         gates.set_ptt_active(initial_status.ptt_active);
         let playback_ring = Arc::new(PlaybackRingBuffer::new(AUDIO_RING_CAPACITY));
@@ -173,6 +178,7 @@ impl OrchestratorHarness {
             last_voice_enabled: initial_status.voice_enabled,
             last_runtime_provider: initial_status.provider,
             last_ptt: initial_status.ptt_active,
+            last_focused_agent_id,
             pending_tools_sync: false,
             last_synced_tools: Vec::new(),
             pending_instructions_sync: false,
@@ -319,6 +325,9 @@ impl OrchestratorHarness {
         {
             self.config.idle_sleep_ms = ms;
         }
+        if let Some(raw) = prompt_clarification_mode_from_entries(&entries) {
+            self.runtime.set_prompt_clarification_mode(raw);
+        }
         for model in self.models.values() {
             model.apply_settings_entries(&entries);
         }
@@ -331,11 +340,12 @@ impl OrchestratorHarness {
         let model = self
             .active_model()
             .ok_or_else(|| format!("no RealtimeModel configured for {}", self.provider.as_str()))?;
-        let cfg = build_session_config(
+        let cfg = build_session_config_with_mode(
             &*self.profile,
             self.runtime.store(),
             self.registry.active_specs(),
             resumed,
+            self.runtime.prompt_clarification_mode(),
         );
         let session = model
             .connect(&cfg, resumed)
@@ -461,7 +471,7 @@ impl OrchestratorHarness {
         self.session_resumed = false;
         self.standby.clear_audio();
         self.awaiting_tool_response_since = None;
-        self.tool_runner.clear_last_dispatch();
+        self.tool_runner.reset_dispatch_state();
         self.transcript_buffer.clear();
         self.runtime.clear_all_streaming_messages();
         self.spawn_history_compaction();
@@ -521,11 +531,12 @@ impl OrchestratorHarness {
         }
         self.pending_instructions_sync = false;
         let tools = self.registry.active_specs();
-        let cfg = build_session_config(
+        let cfg = build_session_config_with_mode(
             &*self.profile,
             self.runtime.store(),
             tools.clone(),
             self.session_resumed,
+            self.runtime.prompt_clarification_mode(),
         );
         if cfg.instructions == self.last_synced_instructions {
             return;
@@ -563,7 +574,13 @@ impl OrchestratorHarness {
         }
 
         self.refresh_voice_config_from_store();
-        let reconnect_cfg = build_session_config(&*self.profile, self.runtime.store(), tools, true);
+        let reconnect_cfg = build_session_config_with_mode(
+            &*self.profile,
+            self.runtime.store(),
+            tools,
+            true,
+            self.runtime.prompt_clarification_mode(),
+        );
         self.cancel_all_in_flight_tools();
         if let Some(mut old) = self.session.take() {
             let _ = old.close().await;
@@ -631,7 +648,13 @@ impl OrchestratorHarness {
         }
 
         self.refresh_voice_config_from_store();
-        let cfg = build_session_config(&*self.profile, self.runtime.store(), tools.clone(), true);
+        let cfg = build_session_config_with_mode(
+            &*self.profile,
+            self.runtime.store(),
+            tools.clone(),
+            true,
+            self.runtime.prompt_clarification_mode(),
+        );
         self.cancel_all_in_flight_tools();
         if let Some(mut old) = self.session.take() {
             let _ = old.close().await;
@@ -682,8 +705,34 @@ impl OrchestratorHarness {
         }
     }
 
+    fn sync_focus_transition(&mut self) {
+        let current_focus = self.runtime.store().get_focus().ok().flatten();
+        if is_active_focus_switch(
+            self.last_focused_agent_id.as_deref(),
+            current_focus.as_deref(),
+        ) {
+            if self.tool_runner.has_pending_inline_create_clarification() {
+                debug!(
+                    previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
+                    next_focus = current_focus.as_deref().unwrap_or(""),
+                    "preserving spoken transcript buffer across inline create_agent clarification spawn"
+                );
+            } else {
+                debug!(
+                    previous_focus = self.last_focused_agent_id.as_deref().unwrap_or(""),
+                    next_focus = current_focus.as_deref().unwrap_or(""),
+                    "clearing spoken transcript buffer on active Agent Focus switch"
+                );
+                self.transcript_buffer.clear();
+                self.tool_runner.reset_dispatch_state();
+            }
+        }
+        self.last_focused_agent_id = current_focus;
+    }
+
     async fn sync_from_runtime(&mut self) {
         self.refresh_voice_config_from_store();
+        self.sync_focus_transition();
         let st = self.runtime.status();
         self.gates.set_muted(st.muted);
         self.gates.set_ptt_active(st.ptt_active);
@@ -708,7 +757,7 @@ impl OrchestratorHarness {
             let next = st.provider;
             self.provider = next;
             self.awaiting_tool_response_since = None;
-            self.tool_runner.clear_last_dispatch();
+            self.tool_runner.reset_dispatch_state();
             self.transcript_buffer.clear();
             self.runtime.clear_all_streaming_messages();
             let was_connected = self.session.is_some();
@@ -847,6 +896,7 @@ impl OrchestratorHarness {
                         Ok(None) => {
                             self.session = None;
                             self.cancel_pending_visual_switches();
+                            self.tool_runner.clear_clarification_rounds();
                             self.transcript_buffer.clear();
                             self.runtime.clear_all_streaming_messages();
                             self.sync_voice_state_to_runtime();
@@ -904,6 +954,7 @@ impl OrchestratorHarness {
     }
 
     async fn handle_tool_completion(&mut self, done: ToolCompletion) {
+        self.sync_focus_transition();
         let outcome =
             self.tool_runner
                 .finish_tool_call(done, &self.registry, &mut self.transcript_buffer);
@@ -978,7 +1029,7 @@ impl OrchestratorHarness {
                 self.session = None;
                 self.pending_tools_sync = false;
                 self.awaiting_tool_response_since = None;
-                self.tool_runner.clear_last_dispatch();
+                self.tool_runner.reset_dispatch_state();
                 self.cancel_all_in_flight_tools();
                 self.cancel_pending_visual_switches();
                 self.transcript_buffer.clear();
@@ -1095,6 +1146,7 @@ impl OrchestratorHarness {
                 info!(call_id = %call_id, tool = %name, "orchestrator tool call requested");
                 debug!(call_id = %call_id, tool = %name, args = %arguments, "orchestrator tool call arguments");
                 self.mark_active();
+                self.sync_focus_transition();
                 self.runtime
                     .clear_streaming_message(OrchestratorRole::Assistant);
                 if let Some((agent_id, dedup_output)) = self.tool_runner.match_duplicate_dispatch(
@@ -1136,7 +1188,7 @@ impl OrchestratorHarness {
                     arguments,
                     self.registry.clone(),
                     self.runtime.clone(),
-                    &self.transcript_buffer,
+                    &mut self.transcript_buffer,
                     tool_done_tx.clone(),
                     progress_tx.clone(),
                 );
