@@ -300,7 +300,7 @@ impl DaemonRuntime {
     }
 
     /// Executes a CLI-native control action on an Agent (defaults to focused Agent).
-    /// Updates stored `model` when `CliControlAction::SetModel` succeeds.
+    /// Updates stored `model` and/or `effort` when `SetModel` or `SetEffort` succeeds.
     pub async fn control_agent_cli(
         &self,
         agent_id: Option<&str>,
@@ -311,15 +311,48 @@ impl DaemonRuntime {
         self.auto_focus_if_explicit(agent_id, &agent).await?;
         self.backend().control(&agent, &action).await?;
 
-        if let CliControlAction::SetModel(model) = action {
-            let now = Utc::now().to_rfc3339();
-            let updated = self
-                .store()
-                .update_agent_model(&agent.id, &model, &now)?
-                .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
-            self.notify_changed();
-            return Ok(updated);
+        match action {
+            CliControlAction::SetModel(model) => {
+                let (probed_model, probed_effort) =
+                    self.backend().probe_model_info(&agent).await.unwrap_or((None, None));
+                let new_model = probed_model.unwrap_or(model);
+                let new_effort = probed_effort
+                    .or_else(|| hypersession_terminal::infer_effort_from_model_name(&new_model));
+                let now = Utc::now().to_rfc3339();
+                let updated = self
+                    .store()
+                    .update_agent_model_and_effort(
+                        &agent.id,
+                        Some(&new_model),
+                        new_effort.as_deref(),
+                        true,
+                        &now,
+                    )?
+                    .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
+                self.notify_changed();
+                return Ok(updated);
+            }
+            CliControlAction::SetEffort(raw_effort) => {
+                let (probed_model, probed_effort) =
+                    self.backend().probe_model_info(&agent).await.unwrap_or((None, None));
+                let new_effort = probed_effort.unwrap_or_else(|| {
+                    hypersession_terminal::format_updated_effort(agent.effort.as_deref(), &raw_effort)
+                });
+                let now = Utc::now().to_rfc3339();
+                let updated = self
+                    .store()
+                    .update_agent_model_and_effort(
+                        &agent.id,
+                        probed_model.as_deref(),
+                        Some(&new_effort),
+                        false,
+                        &now,
+                    )?
+                    .ok_or_else(|| DaemonError::AgentNotFound(agent.id.clone()))?;
+                self.notify_changed();
+                return Ok(updated);
+            }
+            _ => Ok(agent),
         }
-        Ok(agent)
     }
 }

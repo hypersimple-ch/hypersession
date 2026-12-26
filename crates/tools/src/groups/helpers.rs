@@ -17,6 +17,9 @@ pub(crate) fn compact_agent_json(agent: &Agent) -> Value {
     if let Some(model) = agent.model.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("model".to_string(), json!(model));
     }
+    if let Some(effort) = agent.effort.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("effort".to_string(), json!(effort));
+    }
     if let Some(summary) = agent.last_summary.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("last_summary".to_string(), json!(summary));
     }

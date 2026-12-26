@@ -28,6 +28,7 @@ fn sample_agent(id: &str, name: &str, status: AgentStatus, summary: Option<&str>
         worktree_path: None,
         branch_name: Some("feat/test".to_string()),
         model: None,
+        effort: None,
         status,
         previous_status: None,
         attention_since: None,
@@ -229,7 +230,7 @@ fn build_session_config_reads_live_store_state_and_history() {
     assert_eq!(cfg.tools, tools);
     assert!(cfg.instructions.contains("Current Focus: Nav (w1)"));
     assert!(cfg.instructions.contains("Active Agents:"));
-    assert!(cfg.instructions.contains("Nav [FOCUS] (id=w1, status=needs_input"));
+    assert!(cfg.instructions.contains("Nav [FOCUS] (id=w1, cli=omp, status=needs_input"));
     assert!(!cfg.instructions.contains("Pending Attention Queue:"));
     assert!(cfg.instructions.contains("How is Nav doing?"));
     assert!(cfg.instructions.contains("Session resumed from idle standby"));
@@ -552,7 +553,7 @@ fn prompt_lists_restore_agent_and_renders_interrupted_previous_status() {
         "prompt missing interrupted previous_status context:\n{rendered}"
     );
     assert!(
-        rendered.contains("Docs (id=w-int2, status=interrupted, repo="),
+        rendered.contains("Docs (id=w-int2, cli=omp, status=interrupted, repo="),
         "prompt should omit previous_status when absent:\n{rendered}"
     );
     assert!(
@@ -747,4 +748,27 @@ fn ultra_brief_profile_emits_live_clarification_and_shared_prompt_hygiene_rules(
         PromptClarificationMode::Live,
     );
     assert_eq!(overridden.instructions, live);
+}
+
+#[test]
+fn active_agents_include_cli_model_and_effort_when_present() {
+    let mut with_meta = sample_agent("a1", "Riri", AgentStatus::Running, None);
+    with_meta.cli = AgentCli::Agy;
+    with_meta.model = Some("Orchestrator (Neon/Helium)".into());
+    with_meta.effort = Some("planner=medium, executor=low".into());
+
+    let without_meta = sample_agent("a2", "Fifi", AgentStatus::Idle, None);
+
+    let ctx = PromptContext {
+        agents: vec![with_meta, without_meta],
+        focused_agent_id: Some("a1".into()),
+        ..Default::default()
+    };
+    let out = UltraBriefBilingualProfile.build_instructions(&ctx);
+
+    assert!(out.contains("cli=agy"), "{out}");
+    assert!(out.contains("model=Orchestrator (Neon/Helium)"), "{out}");
+    assert!(out.contains("effort=planner=medium, executor=low"), "{out}");
+    assert!(out.contains("cli=omp, status=idle, repo=/tmp/repo"), "{out}");
+    assert!(out.contains("14. Model & Effort (Thinking Level):"), "{out}");
 }

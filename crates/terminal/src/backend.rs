@@ -199,6 +199,11 @@ pub trait AgentBackend: Send + Sync {
 
     async fn list_models(&self, agents: &[Agent]) -> Result<Vec<String>, TransportError>;
 
+    /// Best-effort live probe of an Agent's current `(model, effort)` after controls or sync.
+    async fn probe_model_info(&self, _agent: &Agent) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
     async fn read_context(
         &self,
         agent: &Agent,
@@ -529,10 +534,56 @@ impl AgentBackend for KittyAgentBackend {
             _ => false,
         };
 
-        let discovered = discover_agents(&self.discovery_paths, &kitty_windows)
-            .into_iter()
-            .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
-            .collect();
+        let mut discovered: Vec<DiscoveredAgent> =
+            discover_agents(&self.discovery_paths, &kitty_windows)
+                .into_iter()
+                .filter(|item| !is_window_closed(&item.kitty_socket, item.kitty_window_id))
+                .collect();
+
+        for item in &mut discovered {
+            match item.cli {
+                AgentCli::Agy => {
+                    let live = if let (Some(sock), Some(wid)) =
+                        (item.kitty_socket.as_deref(), item.kitty_window_id)
+                        && reachable_sockets.contains(sock)
+                    {
+                        self.transport
+                            .get_text(sock, wid, 8)
+                            .await
+                            .ok()
+                            .and_then(|screen| {
+                                crate::adapters::parse_agy_statusline_model_and_effort(&screen)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((model, effort)) = live.or_else(|| {
+                        self.agy_settings_path
+                            .as_deref()
+                            .and_then(crate::transcripts::read_agy_settings_model_and_effort)
+                    }) {
+                        item.model = Some(model);
+                        item.effort = effort;
+                    }
+                }
+                AgentCli::Omp => {
+                    if let Some(sessions_dir) = default_omp_sessions_dir() {
+                        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                        if let Some(path) = resolve_omp_transcript_path(
+                            &sessions_dir,
+                            &item.cwd,
+                            item.session_id.as_deref(),
+                            home_dir.as_deref(),
+                        ) && let Some((model, effort)) =
+                            crate::transcripts::read_omp_model_and_effort(&path)
+                        {
+                            item.model = model;
+                            item.effort = effort;
+                        }
+                    }
+                }
+            }
+        }
 
         let is_window_open_reachable = |socket: &Option<String>, window_id: Option<u64>| match (
             socket,
@@ -761,6 +812,46 @@ impl AgentBackend for KittyAgentBackend {
             }
         }
         Ok(models)
+    }
+
+    async fn probe_model_info(&self, agent: &Agent) -> Option<(Option<String>, Option<String>)> {
+        match agent.cli {
+            AgentCli::Agy => {
+                let live = if let (Some(sock), Some(wid)) =
+                    (agent.kitty_socket.as_deref(), agent.kitty_window_id)
+                {
+                    self.transport
+                        .get_text(sock, wid, 8)
+                        .await
+                        .ok()
+                        .and_then(|screen| {
+                            crate::adapters::parse_agy_statusline_model_and_effort(&screen)
+                        })
+                } else {
+                    None
+                };
+                live.or_else(|| {
+                    self.agy_settings_path
+                        .as_deref()
+                        .and_then(crate::transcripts::read_agy_settings_model_and_effort)
+                })
+                .map(|(m, e)| (Some(m), e))
+            }
+            AgentCli::Omp => {
+                let path = agent.transcript_path.clone().or_else(|| {
+                    let sessions_dir = default_omp_sessions_dir()?;
+                    let cwd = agent.worktree_path.as_deref().unwrap_or(&agent.repo_path);
+                    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                    resolve_omp_transcript_path(
+                        &sessions_dir,
+                        cwd,
+                        agent.session_id.as_deref(),
+                        home_dir.as_deref(),
+                    )
+                })?;
+                crate::transcripts::read_omp_model_and_effort(&path)
+            }
+        }
     }
 
     async fn read_context(

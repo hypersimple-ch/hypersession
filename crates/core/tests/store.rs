@@ -23,6 +23,7 @@ fn sample_agent(id: &str, cli: AgentCli, pid: u32, start_time: Option<u64>) -> A
         worktree_path: None,
         branch_name: Some("main".into()),
         model: Some("gpt-5".into()),
+        effort: None,
         status: AgentStatus::Running,
         previous_status: None,
         attention_since: None,
@@ -1569,4 +1570,92 @@ fn resolve_agent_enforces_unified_precedence_and_error_modes() {
         store.resolve_agent(Some("ghost"), ResolveMode::LiveOnly),
         Err(StoreError::AgentNotFound(name)) if name == "ghost"
     ));
+}
+
+#[test]
+fn effort_persists_and_migrates_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // Create a legacy DB without the `effort` column.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                cli TEXT NOT NULL,
+                name TEXT NOT NULL,
+                adopted INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER NOT NULL,
+                proc_start_time INTEGER,
+                kitty_socket TEXT,
+                kitty_window_id INTEGER,
+                session_id TEXT,
+                session_name TEXT,
+                transcript_path TEXT,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch_name TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                previous_status TEXT,
+                attention_since TEXT,
+                last_summary TEXT,
+                needs_from_user TEXT,
+                pending_question_json TEXT,
+                last_turn_source TEXT,
+                last_cursor TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    let mut agent = sample_agent("a-eff", AgentCli::Agy, 4242, Some(100));
+    agent.model = Some("Orchestrator (Neon/Helium)".into());
+    agent.effort = Some("planner=medium, executor=medium".into());
+    store.upsert_agent(&agent).unwrap();
+
+    let loaded = store.get_agent("a-eff").unwrap().unwrap();
+    assert_eq!(loaded.effort.as_deref(), Some("planner=medium, executor=medium"));
+
+    // Updating only effort preserves model.
+    let updated = store
+        .update_agent_model_and_effort(
+            "a-eff",
+            None,
+            Some("planner=high, executor=medium"),
+            false,
+            "2026-12-25T12:00:00Z",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.model.as_deref(), Some("Orchestrator (Neon/Helium)"));
+    assert_eq!(updated.effort.as_deref(), Some("planner=high, executor=medium"));
+
+    // Updating model with clear_effort = true and effort = None clears effort to NULL.
+    let cleared = store
+        .update_agent_model_and_effort(
+            "a-eff",
+            Some("Gemini Neon"),
+            None,
+            true,
+            "2026-12-25T12:01:00Z",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.model.as_deref(), Some("Gemini Neon"));
+    assert_eq!(cleared.effort, None);
+
+    // Re-opening is idempotent.
+    let reopened = Store::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_agent("a-eff").unwrap().unwrap().model.as_deref(),
+        Some("Gemini Neon")
+    );
 }

@@ -573,6 +573,7 @@ async fn e2e_multi_agent_voice_tools_turn_boundary_silent_sync_and_ctl() {
         worktree_path: None,
         branch_name: None,
         model: None,
+        effort: None,
         status: AgentStatus::Running,
         previous_status: None,
         attention_since: None,

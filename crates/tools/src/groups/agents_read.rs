@@ -37,7 +37,7 @@ impl Tool for ListAgentsTool {
         ToolSpec {
             name: "list_agents".to_string(),
             group: GROUP_AGENTS_READ.to_string(),
-            description: "List active (or all) Agents with status, branch, Focus, summary, and needsFromUser.".to_string(),
+            description: "List active (or all) Agents with cli, model, effort (thinking level), status, branch, Focus, summary, and needsFromUser.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

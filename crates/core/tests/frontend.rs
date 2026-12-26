@@ -104,6 +104,7 @@ fn sample_snapshot() -> FrontendSnapshot {
             worktree_path: None,
             branch_name: Some("main".into()),
             model: None,
+            effort: None,
             status: AgentStatus::Running,
             previous_status: None,
             attention_since: None,

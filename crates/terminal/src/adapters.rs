@@ -310,6 +310,23 @@ pub async fn control_agy_with_delay(
                 .await;
             }
 
+            // If the live AGY status bar already shows Orchestrator, go straight to the
+            // interactive /model picker instead of sending a doomed `/effort` command.
+            if let Ok(pre_screen) = transport.get_text(sock, wid, 8).await
+                && let Some((model, _)) = parse_agy_statusline_model_and_effort(&pre_screen)
+                && model.to_ascii_lowercase().starts_with("orchestrator")
+            {
+                return set_agy_orchestrator_effort(
+                    transport,
+                    sock,
+                    wid,
+                    OrchestratorEffortTarget::Planner,
+                    effort_str,
+                    settle_delay,
+                )
+                .await;
+            }
+
             send_slash_command(transport, sock, wid, &format!("/effort {effort_str}")).await?;
 
             if !settle_delay.is_zero() {
@@ -443,6 +460,7 @@ async fn send_plan_toggle(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EffortLevel {
+    Minimal,
     Low,
     Medium,
     High,
@@ -453,10 +471,11 @@ enum EffortLevel {
 impl EffortLevel {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "xhigh" | "extra" | "extra-high" | "extra_high" => Some(Self::XHigh),
+            "xhigh" | "x-high" | "extra" | "extra-high" | "extra_high" => Some(Self::XHigh),
             "max" => Some(Self::Max),
             _ => None,
         }
@@ -464,6 +483,7 @@ impl EffortLevel {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -535,14 +555,195 @@ fn screen_reports_orchestrator_effort_unadjustable(screen: &str) -> bool {
 }
 
 fn screen_shows_effort_response(screen: &str) -> bool {
-    let tail = last_non_empty_lines(screen, 12)
-        .join("\n")
-        .to_ascii_lowercase();
-    tail.contains("> /effort") || tail.contains("effort")
+    let lower = screen.to_ascii_lowercase();
+    let tail_owned;
+    let slice = if let Some(idx) = lower.rfind("> /effort") {
+        &lower[idx..]
+    } else {
+        tail_owned = last_non_empty_lines(screen, 12)
+            .join("\n")
+            .to_ascii_lowercase();
+        &tail_owned
+    };
+    slice.contains("effort set to")
+        || slice.contains("effort isn't adjustable")
+        || slice.contains("effort isn\u{2019}t adjustable")
+        || slice.contains("not adjustable")
+        || slice.contains("unknown effort")
+        || slice.contains("invalid effort")
+        || slice.contains("⎿")
 }
 
 fn screen_shows_model_picker(screen: &str) -> bool {
     screen.contains("Switch Model") || screen.contains("tab Next Field")
+}
+
+fn is_valid_effort_token(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "x-high" | "max"
+    )
+}
+
+fn has_agy_statusline_marker(line: &str) -> bool {
+    line.contains("[accept-edits]")
+        || line.contains("[plan]")
+        || line.contains("[auto]")
+        || line.contains("[ask]")
+        || line.contains("%─")
+        || line.contains("1M─")
+        || line.contains("k─")
+}
+
+/// Parses the active model and optional effort/thinking level from the bottom AGY status bar.
+pub fn parse_agy_statusline_model_and_effort(screen: &str) -> Option<(String, Option<String>)> {
+    for line in last_non_empty_lines(screen, 4).into_iter().rev() {
+        let trimmed = line.trim();
+        let has_marker = has_agy_statusline_marker(trimmed);
+
+        if let Some(orch_idx) = trimmed.rfind("Orchestrator (") {
+            let candidate = trimmed[orch_idx..].trim();
+            if let Some(open) = candidate.rfind('(')
+                && let Some(close) = candidate.rfind(')')
+                && open < close
+            {
+                let inner = candidate[open + 1..close].trim();
+                let before = candidate[..open].trim();
+                if let Some((p, e)) = inner.split_once('/')
+                    && is_valid_effort_token(p)
+                    && is_valid_effort_token(e)
+                {
+                    let model = if before.is_empty() {
+                        "Orchestrator".to_string()
+                    } else {
+                        before.to_string()
+                    };
+                    let effort = format!(
+                        "planner={}, executor={}",
+                        p.trim().to_ascii_lowercase(),
+                        e.trim().to_ascii_lowercase()
+                    );
+                    return Some((model, Some(effort)));
+                }
+                if is_valid_effort_token(inner) && !before.is_empty() {
+                    let effort = format!("planner={}", inner.to_ascii_lowercase());
+                    return Some((before.to_string(), Some(effort)));
+                }
+            }
+            if has_marker {
+                return Some((candidate.to_string(), None));
+            }
+        }
+
+        if !has_marker {
+            continue;
+        }
+
+        // Standalone model segment on the right side of the status bar, separated by 2+ spaces.
+        if let Some(segment) = trimmed
+            .rsplit("  ")
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            && let Some(open) = segment.rfind('(')
+            && let Some(close) = segment.rfind(')')
+            && open < close
+            && segment[close + 1..].trim().is_empty()
+        {
+            let inner = segment[open + 1..close].trim();
+            let model_name = segment[..open].trim();
+            if !model_name.is_empty() && is_valid_effort_token(inner) {
+                return Some((
+                    model_name.to_string(),
+                    Some(inner.to_ascii_lowercase()),
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Infers a standalone effort/thinking level from a model name or alias.
+/// Returns `None` for Orchestrator models or when no level suffix is present.
+pub fn infer_effort_from_model_name(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("orchestrator") {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')'))
+        && open < close
+        && trimmed[close + 1..].trim().is_empty()
+    {
+        let inner = trimmed[open + 1..close].trim().to_ascii_lowercase();
+        if is_valid_effort_token(&inner) {
+            return Some(inner);
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-x-high", "-max"] {
+        if lower.ends_with(suffix) {
+            return Some(suffix.trim_start_matches('-').to_string());
+        }
+    }
+    None
+}
+
+fn parse_role_effort_map(previous: Option<&str>) -> (Option<String>, Option<String>) {
+    let mut planner = None;
+    let mut executor = None;
+    if let Some(prev) = previous {
+        for part in prev.split(',') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("planner=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    planner = Some(v.to_string());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("executor=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    executor = Some(v.to_string());
+                }
+            }
+        }
+    }
+    (planner, executor)
+}
+
+/// Formats the updated `Agent::effort` string after a `SetEffort` action,
+/// preserving the untouched role when an AGY Orchestrator agent stores `planner=..., executor=...`.
+pub fn format_updated_effort(previous: Option<&str>, raw_effort: &str) -> String {
+    let (role, level_raw) = parse_effort_spec(raw_effort);
+    let level = level_raw.trim().to_ascii_lowercase();
+    let has_role_prefix =
+        previous.is_some_and(|p| p.contains("planner=") || p.contains("executor="));
+
+    match role {
+        Some(OrchestratorEffortTarget::Both) => {
+            format!("planner={level}, executor={level}")
+        }
+        Some(OrchestratorEffortTarget::Planner) => {
+            let (_, executor) = parse_role_effort_map(previous);
+            match executor {
+                Some(exec) => format!("planner={level}, executor={exec}"),
+                None => format!("planner={level}"),
+            }
+        }
+        Some(OrchestratorEffortTarget::Executor) => {
+            let (planner, _) = parse_role_effort_map(previous);
+            match planner {
+                Some(plan) => format!("planner={plan}, executor={level}"),
+                None => format!("executor={level}"),
+            }
+        }
+        None if has_role_prefix => {
+            let (_, executor) = parse_role_effort_map(previous);
+            match executor {
+                Some(exec) => format!("planner={level}, executor={exec}"),
+                None => format!("planner={level}"),
+            }
+        }
+        None => level,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,11 +779,19 @@ fn parse_effort_from_role_line(line: &str) -> Option<(EffortLevel, bool)> {
 }
 
 fn parse_orchestrator_picker_state(screen: &str) -> Option<OrchestratorPickerState> {
-    let section = if let Some(idx) = screen.rfind("Orchestrator") {
-        let after = &screen[idx..];
-        after.split("Keyboard:").next().unwrap_or(after)
+    // Isolate the /model picker dialog BEFORE searching for "Orchestrator" so the
+    // bottom AGY status bar (`Orchestrator (Neon/Helium) (medium/medium)`) never shadows it.
+    let picker_region = if let Some(start) = screen.rfind("Switch Model") {
+        let after_header = &screen[start..];
+        after_header.split("Keyboard:").next().unwrap_or(after_header)
+    } else if let Some(kb) = screen.rfind("Keyboard:") {
+        &screen[..kb]
     } else {
-        return None;
+        screen
+    };
+    let section = match picker_region.rfind("Orchestrator") {
+        Some(idx) => &picker_region[idx..],
+        None => return None,
     };
 
     let effort_lines: Vec<&str> = section
@@ -629,7 +838,7 @@ async fn set_agy_orchestrator_effort(
 ) -> Result<(), TransportError> {
     let target_effort = EffortLevel::parse(effort_str).ok_or_else(|| {
         TransportError::Other(format!(
-            "unsupported effort level '{effort_str}' (expected low, medium, high, xhigh, or max)"
+            "unsupported effort level '{effort_str}' (expected minimal, low, medium, high, xhigh, or max)"
         ))
     })?;
 
@@ -642,7 +851,7 @@ async fn set_agy_orchestrator_effort(
         if !settle_delay.is_zero() {
             tokio::time::sleep(settle_delay).await;
         }
-        let screen = transport.get_text(socket, window_id, 35).await?;
+        let screen = transport.get_text(socket, window_id, 60).await?;
         if let Some(state) = parse_orchestrator_picker_state(&screen) {
             initial_state = Some(state);
             break;
@@ -710,7 +919,7 @@ async fn adjust_orchestrator_roles(
                 if !settle_delay.is_zero() {
                     tokio::time::sleep(settle_delay).await;
                 }
-                let screen = transport.get_text(socket, window_id, 35).await?;
+                let screen = transport.get_text(socket, window_id, 60).await?;
                 if let Some(next_state) = parse_orchestrator_picker_state(&screen) {
                     *state = next_state;
                     if state.focused_effort_role == Some(role) {
@@ -746,7 +955,7 @@ async fn adjust_orchestrator_roles(
             if !settle_delay.is_zero() {
                 tokio::time::sleep(settle_delay).await;
             }
-            let screen = transport.get_text(socket, window_id, 35).await?;
+            let screen = transport.get_text(socket, window_id, 60).await?;
             let next_state = parse_orchestrator_picker_state(&screen).ok_or_else(|| {
                 TransportError::Other(format!(
                     "lost Orchestrator /model picker while adjusting {role} effort"

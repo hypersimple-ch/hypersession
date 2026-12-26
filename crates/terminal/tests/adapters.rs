@@ -863,3 +863,213 @@ async fn control_agy_set_effort_role_prefix_on_standalone_presses_escape_and_err
     assert_eq!(st.sent_keys.last().map(String::as_str), Some("Escape"));
     assert!(!st.in_picker);
 }
+
+#[test]
+fn agy_statusline_and_effort_helpers_parse_accurately() {
+    use hypersession_terminal::{
+        format_updated_effort, infer_effort_from_model_name, parse_agy_statusline_model_and_effort,
+    };
+
+    let orch_screen = "\
+some output\n\
+────────────────────────────────────────────────────────\n\
+[accept-edits]  ─23%─────|─────1M─   Orchestrator (Neon/Helium) (medium/medium)\n\
+✦ Fix Q&A > 📁 …/hypersession-1 ⎇ agent/dobby\n";
+    assert_eq!(
+        parse_agy_statusline_model_and_effort(orch_screen),
+        Some((
+            "Orchestrator (Neon/Helium)".to_string(),
+            Some("planner=medium, executor=medium".to_string()),
+        ))
+    );
+
+    let single_orch_screen =
+        "[accept-edits]  ─10%─────|─────1M─   Orchestrator (Neon/Helium) (high)\n";
+    assert_eq!(
+        parse_agy_statusline_model_and_effort(single_orch_screen),
+        Some((
+            "Orchestrator (Neon/Helium)".to_string(),
+            Some("planner=high".to_string()),
+        ))
+    );
+
+    let standalone_screen =
+        "[plan]  ─5%─────|─────1M─   Gemini Neon (high)\n";
+    assert_eq!(
+        parse_agy_statusline_model_and_effort(standalone_screen),
+        Some(("Gemini Neon".to_string(), Some("high".to_string())))
+    );
+
+    let prose = "The user mentioned Gemini Neon (high) in a regular sentence.\n";
+    assert_eq!(parse_agy_statusline_model_and_effort(prose), None);
+
+    assert_eq!(
+        infer_effort_from_model_name("gemini-4-neon-high"),
+        Some("high".to_string())
+    );
+    assert_eq!(
+        infer_effort_from_model_name("Claude Opus 5.5 (Medium)"),
+        Some("medium".to_string())
+    );
+    assert_eq!(infer_effort_from_model_name("gemini-pro-orchestrator-neon"), None);
+    assert_eq!(infer_effort_from_model_name("Orchestrator (Neon)"), None);
+
+    assert_eq!(
+        format_updated_effort(Some("planner=medium, executor=medium"), "planner:high"),
+        "planner=high, executor=medium"
+    );
+    assert_eq!(
+        format_updated_effort(Some("planner=medium, executor=medium"), "executor:low"),
+        "planner=medium, executor=low"
+    );
+    assert_eq!(
+        format_updated_effort(Some("planner=medium, executor=medium"), "both:xhigh"),
+        "planner=xhigh, executor=xhigh"
+    );
+    assert_eq!(
+        format_updated_effort(Some("planner=medium, executor=medium"), "high"),
+        "planner=high, executor=medium"
+    );
+    assert_eq!(format_updated_effort(Some("low"), "high"), "high");
+}
+
+struct PickerWithStatusBarTransport {
+    state: Mutex<PickerWithStatusBarState>,
+}
+
+struct PickerWithStatusBarState {
+    in_picker: bool,
+    pending_open_picker: bool,
+    tab_index: usize,
+    planner_idx: usize,
+    executor_idx: usize,
+    sent_texts: Vec<String>,
+    sent_keys: Vec<String>,
+}
+
+impl PickerWithStatusBarTransport {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PickerWithStatusBarState {
+                in_picker: false,
+                pending_open_picker: false,
+                tab_index: 0,
+                planner_idx: 1,
+                executor_idx: 1,
+                sent_texts: Vec::new(),
+                sent_keys: Vec::new(),
+            }),
+        }
+    }
+
+    fn render(&self, st: &PickerWithStatusBarState) -> String {
+        let levels = ["low", "medium", "high", "xhigh"];
+        let p = levels[st.planner_idx];
+        let e = levels[st.executor_idx];
+        let status_bar = format!(
+            "[accept-edits]  ─23%─────|─────1M─   Orchestrator (Neon/Helium) ({p}/{e})\n"
+        );
+        if !st.in_picker {
+            return format!(">\n{status_bar}");
+        }
+        let planner_line = if st.tab_index == 1 {
+            format!("   Gemini Neon           1 of 3    Effort  ◂ ●━━◉──○──○ ▸ [{p}]")
+        } else {
+            format!("  Planner      Gemini Neon           1 of 3    Effort    ●━━◉──○──○    {p}")
+        };
+        let executor_line = if st.tab_index == 3 {
+            format!("   Gemini Helium         1 of 4    Effort  ◂ ●━━◉──○──○ ▸ [{e}]")
+        } else {
+            format!("  Executor     Gemini Helium         1 of 4    Effort    ●━━◉──○──○    {e}")
+        };
+        format!(
+            "Switch Model\n\n> Orchestrator      (current)\n{planner_line}\n{executor_line}\n\nKeyboard: ↑/↓ Navigate  tab Next Field  enter Select  esc Go Back\n{status_bar}"
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl TerminalTransport for PickerWithStatusBarTransport {
+    async fn discover_sockets(&self) -> Result<Vec<String>, TransportError> { Ok(Vec::new()) }
+    async fn list_windows(&self, _socket: &str) -> Result<Vec<KittyWindowInfo>, TransportError> { Ok(Vec::new()) }
+    async fn focus_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> { Ok(()) }
+    async fn close_window(&self, _socket: &str, _window_id: u64) -> Result<(), TransportError> { Ok(()) }
+    async fn get_text(&self, _socket: &str, _window_id: u64, _lines: usize) -> Result<String, TransportError> {
+        let st = self.state.lock().unwrap();
+        Ok(self.render(&st))
+    }
+    async fn send_text(&self, _socket: &str, _window_id: u64, text: &str, _bp: bool) -> Result<(), TransportError> {
+        let mut st = self.state.lock().unwrap();
+        st.sent_texts.push(text.to_string());
+        if text == "/model" {
+            st.pending_open_picker = true;
+        }
+        Ok(())
+    }
+    async fn send_key(&self, _socket: &str, _window_id: u64, keys: &[&str]) -> Result<(), TransportError> {
+        let mut st = self.state.lock().unwrap();
+        for key in keys {
+            st.sent_keys.push((*key).to_string());
+            if *key == "Enter" && st.pending_open_picker {
+                st.pending_open_picker = false;
+                st.in_picker = true;
+                st.tab_index = 0;
+                continue;
+            }
+            if !st.in_picker { continue; }
+            match *key {
+                "Tab" => st.tab_index = (st.tab_index + 1) % 4,
+                "Right" => match st.tab_index {
+                    1 if st.planner_idx < 3 => st.planner_idx += 1,
+                    3 if st.executor_idx < 3 => st.executor_idx += 1,
+                    _ => {}
+                },
+                "Left" => match st.tab_index {
+                    1 if st.planner_idx > 0 => st.planner_idx -= 1,
+                    3 if st.executor_idx > 0 => st.executor_idx -= 1,
+                    _ => {}
+                },
+                "Enter" | "Escape" => st.in_picker = false,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    async fn launch_tab(&self, _s: &str, _c: &Path, _t: Option<&str>, _cmd: &[String]) -> Result<u64, TransportError> { Ok(1) }
+    async fn omp_ipc_request(&self, pid: u32, _r: &OmpIpcRequest) -> Result<OmpIpcResponse, TransportError> {
+        Err(TransportError::OmpIpcUnavailable(pid))
+    }
+}
+
+#[tokio::test]
+async fn control_agy_set_effort_ignores_orchestrator_in_status_bar_and_skips_slash_effort() {
+    let t = PickerWithStatusBarTransport::new();
+    control_agy_with_delay(
+        &t,
+        target(600),
+        &CliControlAction::SetEffort("high".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    {
+        let st = t.state.lock().unwrap();
+        assert_eq!(st.sent_texts, vec!["/model"]);
+        assert_eq!(st.planner_idx, 2);
+        assert_eq!(st.executor_idx, 1);
+    }
+
+    control_agy_with_delay(
+        &t,
+        target(600),
+        &CliControlAction::SetEffort("executor:low".into()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    {
+        let st = t.state.lock().unwrap();
+        assert_eq!(st.planner_idx, 2);
+        assert_eq!(st.executor_idx, 0);
+    }
+}

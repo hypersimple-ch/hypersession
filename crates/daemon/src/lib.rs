@@ -635,6 +635,14 @@ impl DaemonRuntime {
                     next.session_name = item.session_name.clone();
                     dirty = true;
                 }
+                if item.model.is_some() && next.model != item.model {
+                    next.model = item.model.clone();
+                    dirty = true;
+                }
+                if item.effort.is_some() && next.effort != item.effort {
+                    next.effort = item.effort.clone();
+                    dirty = true;
+                }
                 if next.name != item.name && next.adopted {
                     next.name = item.name.clone();
                     dirty = true;
@@ -673,6 +681,12 @@ impl DaemonRuntime {
                 if item.session_name.is_some() {
                     next.session_name = item.session_name.clone();
                 }
+                if item.model.is_some() {
+                    next.model = item.model.clone();
+                }
+                if item.effort.is_some() {
+                    next.effort = item.effort.clone();
+                }
                 if next.adopted {
                     next.name = item.name.clone();
                 }
@@ -709,7 +723,8 @@ impl DaemonRuntime {
                     repo_path,
                     worktree_path,
                     branch_name,
-                    model: None,
+                    model: item.model.clone(),
+                    effort: item.effort.clone(),
                     status: item.status,
                     previous_status: None,
                     attention_since: None,

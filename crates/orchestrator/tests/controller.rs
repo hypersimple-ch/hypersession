@@ -47,6 +47,7 @@ fn sample_agent(id: &str, name: &str) -> Agent {
         worktree_path: None,
         branch_name: Some("main".to_string()),
         model: None,
+        effort: None,
         status: AgentStatus::Running,
         previous_status: None,
         attention_since: None,

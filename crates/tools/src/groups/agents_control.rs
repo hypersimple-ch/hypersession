@@ -400,11 +400,11 @@ impl Tool for ControlAgentCliTool {
                         "enum": ["set_model", "set_effort", "set_plan_mode", "compact", "clear"],
                         "description": "CLI control action to execute."
                     },
-                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode." },
+                    "value": { "type": "string", "description": "Optional value for set_model, set_effort, or set_plan_mode. For set_effort, pass a single level: minimal, low, medium, high, xhigh, or max (never combined values like 'high-medium')." },
                     "role": {
                         "type": "string",
                         "enum": ["planner", "executor", "both"],
-                        "description": "Optional Orchestrator role for set_effort on AGY (defaults to planner when Orchestrator is active)."
+                        "description": "Optional Orchestrator role for set_effort on AGY (defaults to planner when Orchestrator is active). Call set_effort separately for planner and executor when they need different levels."
                     }
                 },
                 "required": ["action"]

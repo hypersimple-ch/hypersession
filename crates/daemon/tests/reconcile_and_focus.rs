@@ -28,6 +28,8 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Running,
             source: DescriptorSource::Hypersession,
         },
@@ -43,6 +45,8 @@ async fn reconcile_adopts_archives_and_switch_focus_is_logical() {
             ipc_socket: None,
             session_id: Some("conv-2".into()),
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::NeedsInput,
             source: DescriptorSource::SessionBridge,
         },
@@ -240,6 +244,8 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -255,6 +261,8 @@ async fn reconcile_adoption_resolves_git_metadata_for_main_and_linked_worktrees(
             ipc_socket: None,
             session_id: Some("conv-main".into()),
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::SessionBridge,
         },
@@ -323,6 +331,8 @@ async fn reconcile_does_not_readopt_archived_agent_still_tearing_down() {
         ipc_socket: None,
         session_id: None,
         session_name: None,
+        model: None,
+        effort: None,
         status: AgentStatus::Idle,
         source: DescriptorSource::SessionBridge,
     }];
@@ -373,6 +383,8 @@ async fn reconcile_updates_session_name_on_spawned_and_adopted_agents() {
             ipc_socket: None,
             session_id: Some("conv-3001".into()),
             session_name: Some("Refactor TUI".into()),
+            model: None,
+            effort: None,
             status: AgentStatus::Running,
             source: DescriptorSource::Hypersession,
         },
@@ -388,6 +400,8 @@ async fn reconcile_updates_session_name_on_spawned_and_adopted_agents() {
             ipc_socket: None,
             session_id: Some("sess-3002".into()),
             session_name: Some("Initial Title".into()),
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -571,6 +585,8 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
             ipc_socket: None,
             session_id: Some("sess-alpha".into()),
             session_name: Some("Alpha Work".into()),
+            model: None,
+            effort: None,
             status: AgentStatus::Running,
             source: DescriptorSource::Hypersession,
         },
@@ -586,6 +602,8 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
             ipc_socket: None,
             session_id: Some("sess-beta".into()),
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::NeedsInput,
             source: DescriptorSource::SessionBridge,
         },
@@ -601,6 +619,8 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
             ipc_socket: None,
             session_id: Some("sess-gamma".into()),
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Running,
             source: DescriptorSource::SessionBridge,
         },
@@ -739,6 +759,8 @@ async fn interrupted_lifecycle_guards_briefing_shutdown_and_reattachment() {
         ipc_socket: None,
         session_id: Some("sess-alpha".into()),
         session_name: Some("Alpha Resumed".into()),
+        model: None,
+        effort: None,
         status: AgentStatus::Running,
         source: DescriptorSource::Hypersession,
     }];
@@ -827,6 +849,8 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -842,6 +866,8 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -857,6 +883,8 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::SessionBridge,
         },
@@ -872,6 +900,8 @@ async fn reconcile_preserves_waiting_statuses_across_idle_discovery_and_promotes
             ipc_socket: None,
             session_id: None,
             session_name: None,
+            model: None,
+            effort: None,
             status: AgentStatus::Idle,
             source: DescriptorSource::Hypersession,
         },
@@ -1101,6 +1131,8 @@ async fn reconcile_promotes_wrapper_pid_by_kitty_window_and_skips_stale_dead_ver
         kitty_focused: Some(false),
         session_id: Some("sess-dumbo".into()),
         session_name: Some("Child Title".into()),
+        model: None,
+        effort: None,
         status: AgentStatus::Running,
         ipc_socket: None,
     }];
@@ -1359,6 +1391,8 @@ async fn fresh_agy_in_same_kitty_window_after_clean_exit_is_adopted() {
         ipc_socket: None,
         session_id: Some("sess-fresh-rec".into()),
         session_name: Some("Fresh Reconciled".into()),
+        model: None,
+        effort: None,
         status: AgentStatus::Idle,
         source: DescriptorSource::SessionBridge,
     }];
@@ -1441,6 +1475,8 @@ async fn reconcile_does_not_reattach_concurrently_archived_interrupted_agent() {
         ipc_socket: None,
         session_id: Some("sess-int".into()),
         session_name: Some("Resumed".into()),
+        model: None,
+        effort: None,
         status: AgentStatus::Running,
         source: DescriptorSource::Hypersession,
     }];
@@ -1494,6 +1530,8 @@ async fn reconcile_running_clears_stale_question_metadata_and_leaves_attention_q
         ipc_socket: None,
         session_id: Some("sess-scooby".into()),
         session_name: Some("Scooby".into()),
+        model: None,
+        effort: None,
         status: AgentStatus::Running,
         source: DescriptorSource::Hypersession,
     }];
@@ -1538,4 +1576,56 @@ async fn reconcile_running_clears_stale_question_metadata_and_leaves_attention_q
             .iter()
             .any(|i| i.agent_id == "agy-scooby")
     );
+}
+
+#[tokio::test]
+async fn reconcile_propagates_model_and_effort_without_overwriting_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daemon.db");
+    let sock = dir.path().join("daemon.sock");
+    let mut env = std::collections::HashMap::new();
+    env.insert("DB_PATH".into(), db.to_string_lossy().into_owned());
+    env.insert(
+        "HYPERSESSION_SOCKET".into(),
+        sock.to_string_lossy().into_owned(),
+    );
+    let cfg = AppConfig::from_map(&env).unwrap();
+    let store = Arc::new(Store::open(&db).unwrap());
+    let backend = Arc::new(FakeAgentBackend::default());
+    *backend.discovered.lock().unwrap() = vec![DiscoveredAgent {
+        cli: AgentCli::Agy,
+        pid: 9202,
+        proc_start_time: Some(92020),
+        name: "Riri".into(),
+        cwd: dir.path().to_path_buf(),
+        kitty_socket: Some("unix:/tmp/k1".into()),
+        kitty_window_id: Some(70),
+        kitty_focused: Some(false),
+        ipc_socket: None,
+        session_id: Some("sess-riri".into()),
+        session_name: Some("Riri".into()),
+        model: Some("Orchestrator (Neon/Helium)".into()),
+        effort: Some("planner=medium, executor=medium".into()),
+        status: AgentStatus::Idle,
+        source: DescriptorSource::Hypersession,
+    }];
+    let runtime = Arc::new(DaemonRuntime::with_backend(&cfg, store.clone(), backend.clone()));
+
+    let rep = runtime.reconcile_agents().await.unwrap();
+    assert_eq!(rep.adopted.len(), 1);
+    let id = &rep.adopted[0];
+    let adopted = store.get_agent(id).unwrap().unwrap();
+    assert_eq!(adopted.model.as_deref(), Some("Orchestrator (Neon/Helium)"));
+    assert_eq!(adopted.effort.as_deref(), Some("planner=medium, executor=medium"));
+
+    // Subsequent reconcile returning None keeps previously stored model/effort.
+    {
+        let mut list = backend.discovered.lock().unwrap();
+        list[0].model = None;
+        list[0].effort = None;
+    }
+    runtime.reconcile_agents().await.unwrap();
+    let kept = store.get_agent(id).unwrap().unwrap();
+    assert_eq!(kept.model.as_deref(), Some("Orchestrator (Neon/Helium)"));
+    assert_eq!(kept.effort.as_deref(), Some("planner=medium, executor=medium"));
 }

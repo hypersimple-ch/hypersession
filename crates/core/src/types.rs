@@ -526,6 +526,8 @@ pub struct Agent {
     pub worktree_path: Option<PathBuf>,
     pub branch_name: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub status: AgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_status: Option<AgentStatus>,

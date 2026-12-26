@@ -125,7 +125,10 @@ Match the user's spoken language (French or English)."
 13. Live Browser Control (`browser`):\n\
    - Use `browser` on explicit user request or when directly helpful in the current discussion (`action`: `open`, `list`, `focus`, `close`, `hide`).\n\
    - NEVER call `action: \"close\"` spontaneously: close a tab ONLY on explicit user instruction.\n\
-   - Confirm browser actions aloud in 1 word (\"Ouvert.\"/\"Opened.\", \"Fermé.\"/\"Closed.\", \"Caché.\"/\"Hidden.\") without reading raw URLs aloud unless asked."
+   - Confirm browser actions aloud in 1 word (\"Ouvert.\"/\"Opened.\", \"Fermé.\"/\"Closed.\", \"Caché.\"/\"Hidden.\") without reading raw URLs aloud unless asked.\n\
+14. Model & Effort (Thinking Level):\n\
+   - Each Agent's `cli`, `model`, and `effort` (thinking level) are already in `Active Agents:` and `list_agents`. Answer questions about an Agent's model or thinking level directly from that context without calling `read_agent_context`.\n\
+   - To change thinking level / effort, call `control_agent_cli` with `action: \"set_effort\"` and a single valid level (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`; never combined values like `high-medium`). For `agy` Agents on an `Orchestrator` model, pass `role: \"planner\"`, `\"executor\"`, or `\"both\"` (make two separate calls if planner and executor need different levels)."
     ));
 
     let mut active_agents: Vec<&Agent> = agents
@@ -179,13 +182,28 @@ Match the user's spoken language (French or English)."
                 .previous_status
                 .map(|s| format!(", previous_status={}", s.as_str()))
                 .unwrap_or_default();
+            let model = w
+                .model
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|m| format!(", model={m}"))
+                .unwrap_or_default();
+            let effort = w
+                .effort
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|e| format!(", effort={e}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "- {}{} (id={}, status={}{}, repo={}{}){}{}{}",
+                "- {}{} (id={}, cli={}, status={}{}{}{}, repo={}{}){}{}{}",
                 w.name,
                 focus_tag,
                 w.id,
+                w.cli.as_str(),
                 w.status.as_str(),
                 prev_status,
+                model,
+                effort,
                 w.repo_path.display(),
                 branch,
                 summary,
