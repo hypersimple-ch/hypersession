@@ -16,7 +16,7 @@ use crate::backend::{
 };
 use crate::discovery::DiscoveredAgent;
 use crate::questions::{
-    is_other_option, match_item_multi_options, match_question_option,
+    ScreenQuestionState, is_other_option, match_item_multi_options, match_question_option,
 };
 use crate::skills::SkillEntry;
 use crate::transcripts::read_transcript_tail;
@@ -70,6 +70,7 @@ pub struct FakeAgentBackend {
     pub transcript: Mutex<Option<(PathBuf, Vec<TranscriptEntry>)>>,
     pub fallback_answer_mode: Mutex<bool>,
     pub answer_results: Mutex<VecDeque<AnswerQuestionResult>>,
+    pub screen_question_states: Mutex<HashMap<String, ScreenQuestionState>>,
     pub on_close: Mutex<Option<CloseHook>>,
     pub reconcile_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub reconcile_release: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -267,6 +268,18 @@ impl AgentBackend for FakeAgentBackend {
     async fn cancel(&self, agent: &Agent) -> Result<(), TransportError> {
         self.cancels.lock().unwrap().push(agent.id.clone());
         Ok(())
+    }
+
+    async fn inspect_pending_question_screen(
+        &self,
+        agent: &Agent,
+        _question: &PendingQuestion,
+    ) -> Option<ScreenQuestionState> {
+        self.screen_question_states
+            .lock()
+            .unwrap()
+            .get(&agent.id)
+            .cloned()
     }
 
     async fn control(

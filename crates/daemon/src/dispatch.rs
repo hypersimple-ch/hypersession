@@ -148,6 +148,63 @@ impl DaemonRuntime {
         let mut agent = self.store().resolve_agent(agent_id, ResolveMode::Default)?;
         ensure_agent_live(&agent)?;
         if agent.status == AgentStatus::NeedsInput
+            && let Some(mut question) = agent.pending_question.clone()
+            && mode != DispatchMode::Interrupt
+        {
+            match self
+                .backend()
+                .inspect_pending_question_screen(&agent, &question)
+                .await
+            {
+                Some(hypersession_terminal::ScreenQuestionState::ShowingItem(screen_idx))
+                    if screen_idx != question.current_index =>
+                {
+                    question.sync_to_index(screen_idx);
+                    let needs = question.current_item().map(|it| {
+                        format!(
+                            "Question {}/{}: {}",
+                            question.current_index + 1,
+                            question.total_questions(),
+                            it.question
+                        )
+                    });
+                    let now = Utc::now().to_rfc3339();
+                    if let Some(updated) = self.store().sync_manual_question_progress(
+                        &agent.id,
+                        &question,
+                        needs.as_deref(),
+                        &now,
+                    )? {
+                        agent = updated;
+                    }
+                    self.notify_changed();
+                }
+                Some(hypersession_terminal::ScreenQuestionState::Dismissed) => {
+                    let manual_summary = self
+                        .format_manual_question_answer_summary(&agent, None)
+                        .await;
+                    let now = Utc::now().to_rfc3339();
+                    self.store().record_question_answered_with_summary(
+                        &agent.id,
+                        manual_summary.as_deref(),
+                        &now,
+                    )?;
+                    self.notify_changed();
+                    let has_text = message.map(str::trim).is_some_and(|s| !s.is_empty());
+                    if !has_text {
+                        return Err(DaemonError::InvalidInput(
+                            "pending question was already answered or dismissed manually in the terminal; Agent is now running".to_string(),
+                        ));
+                    }
+                    if let Some(refreshed) = self.store().get_agent(&agent.id)? {
+                        agent = refreshed;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if agent.status == AgentStatus::NeedsInput
             && let Some(question) = agent.pending_question.clone()
             && mode != DispatchMode::Interrupt
         {

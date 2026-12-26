@@ -191,7 +191,7 @@ fn extract_xml_tag<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
-fn extract_agy_recorded_answer(content: &str) -> Option<String> {
+pub(crate) fn extract_agy_recorded_answer(content: &str) -> Option<String> {
     let mut answers = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();

@@ -286,11 +286,23 @@ impl DaemonRuntime {
                 self.notify_changed();
                 Ok(Some(ev))
             }
-            AgentEvent::QuestionAnswered { cli, pid } => {
+            AgentEvent::QuestionAnswered { cli, pid, answer } => {
                 let Some(agent) = find_agent_for_event(&agents, cli, pid) else {
                     return Ok(None);
                 };
-                if self.store.record_question_answered(&agent.id, &now)?.is_some() {
+                let updated = if agent.status == AgentStatus::NeedsInput {
+                    let manual_summary = self
+                        .format_manual_question_answer_summary(&agent, answer.as_deref())
+                        .await;
+                    self.store.record_question_answered_with_summary(
+                        &agent.id,
+                        manual_summary.as_deref(),
+                        &now,
+                    )?
+                } else {
+                    self.store.record_question_answered(&agent.id, &now)?
+                };
+                if updated.is_some() {
                     self.notify_changed();
                 }
                 Ok(None)
@@ -438,6 +450,55 @@ impl DaemonRuntime {
         }
 
         Ok((decision, prompt))
+    }
+
+    /// Formats a concise single-line summary when the user answers a pending question
+    /// manually in the terminal, using `explicit_answer` if present or best-effort
+    /// transcript lookup for the latest `ask_question`/`ask` tool result.
+    /// Returns `None` when no answer text is available so any existing `last_summary` is preserved.
+    pub(crate) async fn format_manual_question_answer_summary(
+        &self,
+        agent: &Agent,
+        explicit_answer: Option<&str>,
+    ) -> Option<String> {
+        let answer_text = explicit_answer
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty());
+
+        let resolved = match answer_text {
+            Some(a) => Some(a),
+            None => self
+                .backend
+                .read_context(agent, 4)
+                .await
+                .ok()
+                .and_then(|ctx| match ctx {
+                    AgentContext::Transcript { entries, .. } => entries
+                        .into_iter()
+                        .rev()
+                        .find(|e| {
+                            e.role == TranscriptRole::ToolResult
+                                && matches!(
+                                    e.tool_name.as_deref(),
+                                    Some("ask_question") | Some("ask")
+                                )
+                                && !e.text.trim().is_empty()
+                        })
+                        .map(|e| e.text.split_whitespace().collect::<Vec<_>>().join(" ")),
+                    _ => None,
+                }),
+        };
+
+        resolved.map(|ans| {
+            let compact = if ans.chars().count() > 240 {
+                let mut s: String = ans.chars().take(239).collect();
+                s.push('…');
+                s
+            } else {
+                ans
+            };
+            format!("User answered manually ({compact}); Agent resumed.")
+        })
     }
 
     /// Marks the active turn source for `(cli, pid)` directly on the persisted live Agent row.

@@ -728,6 +728,78 @@ impl DaemonRuntime {
             }
         }
 
+        // Sync manually navigated or dismissed pending questions for live NeedsInput agents.
+        for agent in fresh_existing.iter().cloned() {
+            if agent.status != AgentStatus::NeedsInput {
+                continue;
+            }
+            let Some(mut pq) = agent.pending_question.clone() else {
+                continue;
+            };
+            match self
+                .backend
+                .inspect_pending_question_screen(&agent, &pq)
+                .await
+            {
+                Some(hypersession_terminal::ScreenQuestionState::ShowingItem(idx))
+                    if idx != pq.current_index =>
+                {
+                    pq.sync_to_index(idx);
+                    let needs = pq.current_item().map(|it| {
+                        format!(
+                            "Question {}/{}: {}",
+                            pq.current_index + 1,
+                            pq.total_questions(),
+                            it.question
+                        )
+                    });
+                    if self
+                        .store
+                        .sync_manual_question_progress(&agent.id, &pq, needs.as_deref(), &now)?
+                        .is_some()
+                    {
+                        report.updated.push(agent.id);
+                    }
+                }
+                Some(hypersession_terminal::ScreenQuestionState::ShowingSubmitConfirmation) => {
+                    let needs =
+                        Some("Review and submit answers (confirm in terminal or reply to submit)");
+                    if agent.needs_from_user.as_deref() != needs
+                        && self
+                            .store
+                            .sync_manual_question_progress(&agent.id, &pq, needs, &now)?
+                            .is_some()
+                    {
+                        report.updated.push(agent.id);
+                    }
+                }
+                Some(hypersession_terminal::ScreenQuestionState::Dismissed) => {
+                    let past_grace = chrono::DateTime::parse_from_rfc3339(&pq.created_at)
+                        .map(|ts| {
+                            Utc::now().signed_duration_since(ts.with_timezone(&Utc))
+                                >= chrono::Duration::seconds(3)
+                        })
+                        .unwrap_or(false);
+                    if past_grace {
+                        let manual_summary =
+                            self.format_manual_question_answer_summary(&agent, None).await;
+                        if self
+                            .store
+                            .record_question_answered_with_summary(
+                                &agent.id,
+                                manual_summary.as_deref(),
+                                &now,
+                            )?
+                            .is_some()
+                        {
+                            report.updated.push(agent.id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Archive cleanly exited agents and mark unexpected stops as Interrupted.
         let clean_set: std::collections::HashSet<&str> = liveness
             .cleanly_exited_agent_ids

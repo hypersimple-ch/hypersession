@@ -701,7 +701,41 @@ function registerHypersessionBridge(pi: ExtensionAPI): void {
     lastCtx = ctx;
     state = "working";
     publishDescriptor();
-    emitAgentEvent({ type: "question_answered", cli: "omp", pid });
+    const extractText = (value: unknown): string | undefined => {
+      if (typeof value === "string") {
+        const trimmed = value.replace(/\s+/g, " ").trim();
+        return trimmed ? trimmed.slice(0, 500) : undefined;
+      }
+      if (Array.isArray(value)) {
+        const parts = value
+          .map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object" && "text" in item) {
+              const t = (item as Record<string, unknown>).text;
+              return typeof t === "string" ? t : "";
+            }
+            return "";
+          })
+          .map((s) => s.replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        return parts.length > 0 ? parts.join("; ").slice(0, 500) : undefined;
+      }
+      if (value && typeof value === "object") {
+        const rec = value as Record<string, unknown>;
+        for (const key of ["answer", "answers", "output", "content", "text"]) {
+          const found = extractText(rec[key]);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+    const ev = event as Record<string, unknown>;
+    const answer = extractText(ev.content) ?? extractText(ev.result) ?? extractText(ev.details);
+    emitAgentEvent(
+      answer
+        ? { type: "question_answered", cli: "omp", pid, answer }
+        : { type: "question_answered", cli: "omp", pid },
+    );
   });
 
   pi.on("agent_end", (event, ctx) => {

@@ -355,6 +355,29 @@ impl PendingQuestion {
         self.current_index < self.total_questions()
     }
 
+    /// Synchronizes `current_index` to match a manually navigated question index on screen,
+    /// padding or truncating `answered` as needed and syncing legacy fields.
+    /// Returns `true` if `current_index` changed.
+    pub fn sync_to_index(&mut self, target_index: usize) -> bool {
+        let clamped = target_index.min(self.total_questions());
+        if clamped == self.current_index {
+            return false;
+        }
+        if self.questions.is_empty() {
+            self.questions = self.effective_questions();
+        }
+        if clamped > self.current_index {
+            while self.answered.len() < clamped {
+                self.answered.push("(answered manually)".to_string());
+            }
+        } else {
+            self.answered.truncate(clamped);
+        }
+        self.current_index = clamped;
+        self.sync_legacy_fields();
+        true
+    }
+
     /// Formats a 0-based option index inside `item` as `"1. Label"` (appending `" (Recommended)"`
     /// only when `item.recommended == Some(idx)` and the label doesn't already mention it).
     pub fn format_option_label(item: &QuestionItem, idx: usize) -> String {
@@ -705,6 +728,8 @@ pub enum AgentEvent {
     QuestionAnswered {
         cli: AgentCli,
         pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
     },
     TurnCompleted {
         cli: AgentCli,
