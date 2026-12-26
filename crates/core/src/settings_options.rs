@@ -127,6 +127,42 @@ impl Default for SettingsOptionCatalog {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummarizerBackend {
+    Gemini,
+    Openai,
+    Custom,
+}
+
+fn classify_summarizer_backend(api_url: &str) -> SummarizerBackend {
+    match endpoint_host(api_url) {
+        Some(host) if host.eq_ignore_ascii_case("generativelanguage.googleapis.com") => {
+            SummarizerBackend::Gemini
+        }
+        Some(host) if host.eq_ignore_ascii_case("api.openai.com") => SummarizerBackend::Openai,
+        _ => SummarizerBackend::Custom,
+    }
+}
+
+fn push_unique_choice(
+    out: &mut Vec<OptionChoice>,
+    seen: &mut HashSet<String>,
+    raw_id: &str,
+    raw_label: &str,
+) {
+    let id = raw_id.trim();
+    if id.is_empty() || !seen.insert(id.to_string()) {
+        return;
+    }
+    let label_part = raw_label.trim();
+    let label = if !label_part.is_empty() && label_part != id {
+        format!("{id} ({label_part})")
+    } else {
+        id.to_string()
+    };
+    out.push(OptionChoice::owned(id.to_string(), label));
+}
+
 impl SettingsOptionCatalog {
     pub fn static_defaults() -> Self {
         Self {
@@ -148,14 +184,10 @@ impl SettingsOptionCatalog {
     }
 
     pub fn summarizer_models_for(&self, api_url: &str) -> Vec<OptionChoice> {
-        match endpoint_host(api_url) {
-            Some(host) if host.eq_ignore_ascii_case("generativelanguage.googleapis.com") => {
-                self.gemini_summarizer_models.clone()
-            }
-            Some(host) if host.eq_ignore_ascii_case("api.openai.com") => {
-                self.openai_summarizer_models.clone()
-            }
-            _ => {
+        match classify_summarizer_backend(api_url) {
+            SummarizerBackend::Gemini => self.gemini_summarizer_models.clone(),
+            SummarizerBackend::Openai => self.openai_summarizer_models.clone(),
+            SummarizerBackend::Custom => {
                 let mut combined = GEMINI_SUMMARIZER_MODEL_FALLBACK_OPTIONS.to_vec();
                 combined.extend_from_slice(OPENAI_SUMMARIZER_MODEL_FALLBACK_OPTIONS);
                 combined
@@ -201,28 +233,14 @@ pub async fn discover_settings_options_with(
 ) -> SettingsOptionCatalog {
     let client = reqwest::Client::builder().timeout(opts.timeout).build().ok();
 
-    let host_is = |url: &str, expected: &str| {
-        endpoint_host(url).is_some_and(|h| h.eq_ignore_ascii_case(expected))
-    };
+    let summarizer_backend = classify_summarizer_backend(&config.summarizer_api_url);
+    let summarizer_key = clean_opt(config.summarizer_api_key.as_deref());
 
     let elevenlabs_key = clean_opt(config.elevenlabs_api_key.as_deref());
-    let openai_key = clean_opt(config.openai_api_key.as_deref()).or_else(|| {
-        if host_is(&config.summarizer_api_url, "api.openai.com") {
-            clean_opt(config.summarizer_api_key.as_deref())
-        } else {
-            None
-        }
-    });
-    let gemini_key = clean_opt(config.gemini_api_key.as_deref()).or_else(|| {
-        if host_is(
-            &config.summarizer_api_url,
-            "generativelanguage.googleapis.com",
-        ) {
-            clean_opt(config.summarizer_api_key.as_deref())
-        } else {
-            None
-        }
-    });
+    let openai_key = clean_opt(config.openai_api_key.as_deref())
+        .or_else(|| (summarizer_backend == SummarizerBackend::Openai).then_some(summarizer_key).flatten());
+    let gemini_key = clean_opt(config.gemini_api_key.as_deref())
+        .or_else(|| (summarizer_backend == SummarizerBackend::Gemini).then_some(summarizer_key).flatten());
 
     let el_base = opts
         .elevenlabs_api_base_url_override
@@ -294,17 +312,7 @@ fn parse_agy_models(stdout: &str) -> Vec<OptionChoice> {
         let Some((raw_id, raw_label)) = line.split_once('\t') else {
             continue;
         };
-        let id = raw_id.trim();
-        if id.is_empty() || !seen.insert(id.to_string()) {
-            continue;
-        }
-        let label_part = raw_label.trim();
-        let label = if !label_part.is_empty() && label_part != id {
-            format!("{id} ({label_part})")
-        } else {
-            id.to_string()
-        };
-        out.push(OptionChoice::owned(id.to_string(), label));
+        push_unique_choice(&mut out, &mut seen, raw_id, raw_label);
     }
     out
 }
@@ -346,17 +354,7 @@ fn parse_omp_models(stdout: &str) -> Vec<OptionChoice> {
         if entry.provider.trim().eq_ignore_ascii_case("openrouter") {
             continue;
         }
-        let selector = entry.selector.trim();
-        if selector.is_empty() || !seen.insert(selector.to_string()) {
-            continue;
-        }
-        let name = entry.name.trim();
-        let label = if !name.is_empty() && name != selector {
-            format!("{selector} ({name})")
-        } else {
-            selector.to_string()
-        };
-        out.push(OptionChoice::owned(selector.to_string(), label));
+        push_unique_choice(&mut out, &mut seen, &entry.selector, &entry.name);
     }
     out
 }

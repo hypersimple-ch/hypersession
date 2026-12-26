@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hypersession_core::config::{
     MAX_GEMINI_VAD_SILENCE_DURATION_MS, MAX_VOICE_SPEED, MIN_GEMINI_VAD_SILENCE_DURATION_MS,
@@ -20,6 +22,18 @@ pub const VOICE_SPEED_STEP: f32 = 0.05;
 
 /// Larger step increment used when adjusting `voice_speed` with `Shift+Left`/`Shift+Right`.
 pub const VOICE_SPEED_LARGE_STEP: f32 = 0.25;
+
+/// Process-wide monotonic counter for background settings discovery requests
+/// so late responses from a closed Settings session cannot collide with a reopened one.
+static NEXT_DISCOVERY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn picker_max_index(field: SettingsField, opts_len: usize) -> usize {
+    if field.is_strict_option() {
+        opts_len.saturating_sub(1)
+    } else {
+        opts_len
+    }
+}
 
 /// Number of items skipped by `Shift+Left`/`Shift+Right` and `PageUp`/`PageDown`.
 const OPTION_JUMP_STEP: isize = 10;
@@ -652,9 +666,10 @@ impl SettingsState {
     }
 
     pub fn begin_discovery(&mut self) -> u64 {
-        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        let generation = NEXT_DISCOVERY_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.discovery_generation = generation;
         self.discovering = true;
-        self.discovery_generation
+        generation
     }
 
     pub fn apply_discovered_catalog(
@@ -670,13 +685,7 @@ impl SettingsState {
         if let Some(field) = self.option_picker.as_ref().map(|p| p.field) {
             let max_idx = self
                 .options_for(field)
-                .map(|opts| {
-                    if field.is_strict_option() {
-                        opts.len().saturating_sub(1)
-                    } else {
-                        opts.len()
-                    }
-                })
+                .map(|opts| picker_max_index(field, opts.len()))
                 .unwrap_or(0);
             if let Some(picker) = self.option_picker.as_mut()
                 && picker.selected > max_idx
@@ -702,36 +711,14 @@ impl SettingsState {
                     .agent_models_for(self.config.default_agent_cli)
                     .to_vec(),
             ),
-            SettingsField::TuiFocusShortcut => Some(TUI_FOCUS_SHORTCUT_OPTIONS.to_vec()),
-            SettingsField::VoiceSpeed => Some(VOICE_SPEED_OPTIONS.to_vec()),
-            SettingsField::VoiceIdleSleepMs => Some(VOICE_IDLE_SLEEP_MS_OPTIONS.to_vec()),
-            SettingsField::ElevenlabsRealtimeModel => {
-                Some(ELEVENLABS_REALTIME_MODEL_OPTIONS.to_vec())
-            }
             SettingsField::ElevenlabsRealtimeVoice => Some(self.catalog.elevenlabs_voices.clone()),
-            SettingsField::ElevenlabsLanguage => Some(ELEVENLABS_LANGUAGE_OPTIONS.to_vec()),
-            SettingsField::ElevenlabsApiBaseUrl => Some(ELEVENLABS_API_BASE_URL_OPTIONS.to_vec()),
             SettingsField::OpenaiRealtimeModel => Some(self.catalog.openai_realtime_models.clone()),
-            SettingsField::OpenaiRealtimeVoice => Some(OPENAI_REALTIME_VOICE_OPTIONS.to_vec()),
             SettingsField::GeminiLiveModel => Some(self.catalog.gemini_live_models.clone()),
-            SettingsField::GeminiLiveVoice => Some(GEMINI_LIVE_VOICE_OPTIONS.to_vec()),
-            SettingsField::GeminiLanguage => Some(GEMINI_LANGUAGE_OPTIONS.to_vec()),
-            SettingsField::GeminiThinkingLevel => Some(GEMINI_THINKING_LEVEL_OPTIONS.to_vec()),
-            SettingsField::GeminiVadSilenceDurationMs => {
-                Some(GEMINI_VAD_SILENCE_DURATION_MS_OPTIONS.to_vec())
-            }
-            SettingsField::GeminiApiBaseUrl => Some(GEMINI_API_BASE_URL_OPTIONS.to_vec()),
-            SettingsField::SummarizerApiUrl => Some(SUMMARIZER_API_URL_OPTIONS.to_vec()),
             SettingsField::SummarizerModel => Some(
                 self.catalog
                     .summarizer_models_for(&self.config.summarizer_api_url),
             ),
-            SettingsField::GeminiCustomVocabulary
-            | SettingsField::ProjectRoots
-            | SettingsField::ElevenlabsApiKey
-            | SettingsField::OpenaiApiKey
-            | SettingsField::GeminiApiKey
-            | SettingsField::SummarizerApiKey => None,
+            other => other.options().map(<[OptionChoice]>::to_vec),
         }
     }
 
@@ -1060,6 +1047,14 @@ impl SettingsState {
                 self.config.gemini_language = opt;
             }
             SettingsField::GeminiThinkingLevel => {
+                if !GEMINI_THINKING_LEVEL_OPTIONS
+                    .iter()
+                    .any(|choice| choice.value.as_ref() == trimmed)
+                {
+                    return Err(format!(
+                        "invalid gemini_thinking_level: '{trimmed}' (expected one of: unset, minimal, low, medium, high)"
+                    ));
+                }
                 self.config.gemini_thinking_level = opt;
             }
             SettingsField::GeminiVadSilenceDurationMs => {
@@ -1180,11 +1175,7 @@ pub fn handle_settings_key_event(state: &mut SettingsState, key: KeyEvent) -> Se
         let field = picker.field;
         let opts = state.options_for(field).unwrap_or_default();
         let is_strict = field.is_strict_option();
-        let max_idx = if is_strict {
-            opts.len().saturating_sub(1)
-        } else {
-            opts.len()
-        };
+        let max_idx = picker_max_index(field, opts.len());
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 state.option_picker = None;
@@ -1701,10 +1692,10 @@ fn render_option_picker(
 ) {
     let opts = state.options_for(picker.field).unwrap_or_default();
     let is_strict = picker.field.is_strict_option();
-    let total_items = if is_strict {
-        opts.len()
+    let total_items = if opts.is_empty() && is_strict {
+        0
     } else {
-        opts.len() + 1
+        picker_max_index(picker.field, opts.len()) + 1
     };
     let modal_w = area.width.saturating_sub(8).clamp(36, 72);
     let desired_h = (total_items as u16).saturating_add(4);
